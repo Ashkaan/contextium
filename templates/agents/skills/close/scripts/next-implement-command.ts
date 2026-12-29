@@ -50,6 +50,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { listRows } from "./roadmap.ts";
 import { isDir, isFile } from "./trunk.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -206,10 +207,11 @@ async function main(): Promise<void> {
           break;
         }
       }
-      // `monitor` only says every open row is a dated wait or depends on one, so
-      // "work complete" is true only when no planned or in-progress row is left
-      // behind the watch: a project with 18 planned rows waiting on a meeting
+      // "work complete" only when no planned or in-progress row is left behind
+      // the watch: a project with 18 planned rows waiting on a meeting
       // read "work complete", and looked closed.
+      // Such a project derives blocked, so the count is 0 on a synced README; it
+      // stays for a README not yet re-synced.
       let waiting = 0;
       if (isFile(`${projectDir}/ROADMAP.md`)) {
         const rm = sibling(`${SCRIPT_DIR}/roadmap.ts`, [projectDir], "pipe");
@@ -287,6 +289,7 @@ async function main(): Promise<void> {
     }
   else process.stderr.write(`next-implement-command: rows-taken.ts exited ${rt.rc}; printed as without it\n`);
   const rowFields = hereLines(rows).map((l) => l.split("\t"));
+
   const ordered = [
     ...rowFields.filter((f) => f[2] === "yes" && lowerAscii(f[1] ?? "") === "in-progress"),
     ...rowFields.filter((f) => f[2] === "yes" && lowerAscii(f[1] ?? "") === "planned"),
@@ -300,6 +303,7 @@ async function main(): Promise<void> {
       comments.push(...holders.map((title) => `# ${id} is ${doing} in thread "${title}"`));
       continue;
     }
+
     if (sub === "manual") {
       comments.push(`# ${slug} ${id} is a manual step: ${feat}`);
       continue;
@@ -309,9 +313,14 @@ async function main(): Promise<void> {
       continue;
     }
     const s = stateOf(sub);
-    // Awaiting /close's `done` flip: say so, rather than fall through to a
-    // `/project` for a row whose work is finished.
+    // An open question goes back to planning, even past a complete report.
+    // Otherwise it awaits /close's `done` flip: say so, rather than fall
+    // through to a `/project` for a row whose work is finished.
     if (s === "complete") {
+      if (sibling(`${SCRIPT_DIR}/open-clarifications.ts`, [`${projectDir}/${sub}`]).rc === 1) {
+        needsPlanning = true;
+        continue;
+      }
       comments.push(`# ${slug} ${id}'s spec is complete — run /close to flip the row to done`);
       continue;
     }

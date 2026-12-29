@@ -26,12 +26,12 @@
 // main to be behind and is read as it is.
 //
 // Composition only: no formatting decision lives here that was not already
-// specified in SKILL.md § "Lapsed monitor windows". Zero lapsed windows print
+// specified in SKILL.md § "Lapsed checks". Zero lapsed checks print
 // NOTHING — the block's absence is the all-clear.
 //
 // Usage:
 //   .agents/skills/project/scripts/render-index.ts
-//   .agents/skills/project/scripts/render-index.ts --json   # the same rows as JSON, in the same order, nothing else
+//   .agents/skills/project/scripts/render-index.ts --json   # project rows by stored status, for lane routing
 //
 // Exit code: 0 unless the index generator itself fails (then its status).
 //
@@ -64,10 +64,10 @@ const die = (msg: string, code = 1): never => {
 };
 
 /** Every project README.md and ROADMAP.md, the only files either half reads with
- *  --expired-only (the plans for check-staleness.ts's OVERDUE rows, 2026-11-20).
+ *  --expired-only (the plans for check-staleness.ts's OVERDUE rows).
  *  One pathspec, `R*.md`, not one per name: `git archive` refuses a pathspec that
- *  matches nothing, so a tree with no plan table failed, and `*.md` tripled the
- *  copy with notes nothing reads (16.7 MB against 5.7 MB, 2026-11-20). */
+ *  matches nothing, so a tree with no plan table failed, and `*.md` would
+ *  copy notes nothing reads. */
 const PROJECT_FILES = [":(glob)projects/*/*/R*.md"];
 
 const git = (repo: string, args: string[]) =>
@@ -258,7 +258,7 @@ async function main(): Promise<void> {
     } else if (row.startsWith("NOWINDOW:")) {
       ranked.push({ age: -1, line: `- ${f[1] ?? ""} — monitor with no monitoring-until date` });
     } else if (row.startsWith("OVERDUE:")) {
-      // A dated check on one row of an active or blocked project; its words may hold colons.
+      // A dated check on one row of an Active or Blocked project; its words may hold colons.
       const m = /^OVERDUE:([^:]+):([^:]+):watch=([0-9-]+):days-overdue=([0-9]+):(.*)$/.exec(row);
       if (m) {
         const [, ref, id, due, days, what] = m;

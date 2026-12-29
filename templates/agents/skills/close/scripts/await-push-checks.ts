@@ -15,6 +15,9 @@
 // READS, through `gh api` (the host's login; no token is read here):
 //   repos/<repo>/commits/<sha>/check-runs and /status, every page of each
 //   repos/<repo>/commits/<sha>            a first parent, for the empty case
+//   repos/<repo>/actions/runs             the commit's own workflow runs, before
+//                                         a verdict: one still in line has no
+//                                         check run yet
 //   repos/<repo>/actions/runs, contents   which workflows an ancestor ran, and
 //                                         whether each filters pushes by path
 //   repos/<repo>, commits/<branch>, compare   the trunk tip, for a cancel
@@ -55,7 +58,24 @@
 //     build that skips docs) — means one was expected here. A workflow
 //     whose push trigger was removed since expects nothing; a filter or an
 //     `on:` this cannot read expects one. A status alone expects nothing: it marks a
-//     build, it does not start one.
+//     build, it does not start one. When one was expected and none started,
+//     but the trunk tip contains this commit and reported checks of its own,
+//     the tip's checks decide, owing what this one was owed: GitHub can drop
+//     a push's runs outright while a later push deploys this commit. A
+//     broken trigger still fails: a tip it broke reports nothing.
+//   - A RUN STILL IN LINE HAS NO JOB, SO NO CHECK RUN. GitHub creates a run's
+//     job when the run ahead of it in its concurrency group ends, so a push
+//     made seconds after another can have every run `pending`, and nothing
+//     reported on it, for minutes. So where a verdict is about to be given,
+//     and only there, the commit's workflow runs are read too, and any whose
+//     status is not `completed` holds it. The commit is read again after the
+//     runs read that found none, since a run's job is there before the run
+//     ends, and a run seen in line is followed by a quiet interval of its own.
+//     A run can stay in line for days during an outage, so while one is, and
+//     all this commit did report has passed, a trunk tip that contains it and
+//     whose own run of each same workflow succeeded decides, owing what this
+//     one was owed, within this commit's limit: any other check there proves
+//     no deploy.
 //   - A CANCEL, OR A MARK THAT ERRORED OR REFUSED. A newer push cancels an
 //     older run still building (a workflow's concurrency group); a status in
 //     state `error` is a marker that could not judge (a deployer's "internal
@@ -70,6 +90,7 @@
 // Caller: .agents/skills/close/scripts/land.ts (`pollDeploy`), the only one.
 // Test: await-push-checks.test.ts, the program against a fake GitHub.
 
+import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 import { execFile } from "node:child_process";
 import process from "node:process";
 
@@ -106,7 +127,7 @@ function usage(msg: string): never {
   process.stderr.write(
     `await-push-checks: ${msg}\nusage: await-push-checks.ts --repo <owner/name> --sha <sha> [--first-seen-timeout s] [--finish-timeout s] [--quiet s] [--interval s]\n`,
   );
-  process.exit(2);
+  exit(2);
 }
 
 function parseArgs(argv: string[]): Opts {
@@ -458,19 +479,53 @@ function starts(filter: { kind: "paths" | "ignore"; patterns: RegExp[] }, files:
   return f ?? null;
 }
 
+/** One workflow run GitHub holds for a commit, whether or not it has a job.
+ *  `path` is its workflow file, without the `@ref` GitHub may add. */
+interface WorkflowRun {
+  path: string;
+  name: string;
+  event: string;
+  status: string;
+  conclusion: string;
+}
+
+/** Every workflow run of <sha>. A list that is not as long as its own
+ *  `total_count` is a failed read: the run left out may be the one in line. */
+async function workflowRuns(repo: string, sha: string): Promise<Read<WorkflowRun[]>> {
+  const what = `repos/${repo}/actions/runs`;
+  const r = await gh(`${what}?head_sha=${sha}&per_page=${PER_PAGE}`);
+  if (!r.ok) return r;
+  const list = isObj(r.value) ? r.value.workflow_runs : undefined;
+  const total = isObj(r.value) ? r.value.total_count : undefined;
+  if (!Array.isArray(list) || typeof total !== "number") return { ok: false, why: `${what}: malformed answer` };
+  const out: WorkflowRun[] = [];
+  for (const run of list) {
+    if (!isObj(run) || !str(run.path) || !str(run.name) || !str(run.event) || !str(run.status)) {
+      return { ok: false, why: `${what}: malformed run` };
+    }
+    out.push({
+      path: run.path.replace(/@.*$/, ""),
+      name: run.name,
+      event: run.event,
+      status: run.status,
+      conclusion: str(run.conclusion) ? run.conclusion : "",
+    });
+  }
+  if (out.length !== total) return { ok: false, why: `${what}: ${out.length} of ${total} runs read` };
+  return { ok: true, value: out };
+}
+
+/** Any status but `completed`, one GitHub adds later included. */
+const unfinished = (runs: WorkflowRun[]): WorkflowRun[] => runs.filter((r) => r.status !== "completed");
+const notFinished = (runs: WorkflowRun[]): string[] => runs.map((r) => `${r.name} has not finished (${r.status})`);
+
 /** The workflows <ancestor>'s push ran, read at <sha>: the first that this
  *  push would start too — no path filter, or a filter a changed file passes —
  *  is why a run was expected. */
 async function pushWorkflowExpected(repo: string, ancestor: string, sha: string): Promise<Read<string | null>> {
-  const r = await gh(`repos/${repo}/actions/runs?head_sha=${ancestor}&per_page=100`);
-  if (!r.ok) return r;
-  const runs = isObj(r.value) ? r.value.workflow_runs : undefined;
-  if (!Array.isArray(runs)) return { ok: false, why: `repos/${repo}/actions/runs: malformed answer` };
-  const paths = new Set<string>();
-  for (const run of runs) {
-    if (!isObj(run) || !str(run.path)) return { ok: false, why: `repos/${repo}/actions/runs: malformed run` };
-    if (run.event === "push") paths.add(run.path.replace(/@.*$/, ""));
-  }
+  const runs = await workflowRuns(repo, ancestor);
+  if (!runs.ok) return runs;
+  const paths = new Set(runs.value.filter((run) => run.event === "push").map((run) => run.path));
   let files: string[] | null = null;
   for (const path of paths) {
     const f = await gh(`repos/${repo}/contents/${path}?ref=${sha}`);
@@ -537,19 +592,45 @@ async function laterTip(repo: string, sha: string): Promise<string | null> {
   return own.ok && own.value.length > 0 ? tipSha : null;
 }
 
+/** What a run is a run of. One file can hold a job only a push starts, so its
+ *  scheduled run says nothing about the push's. */
+const started = (r: WorkflowRun): string => `${r.path}\0${r.event}`;
+
+/** The trunk tip that settles <sha> while runs of it are in line, and those
+ *  runs: laterTip's, when its own run of each of their workflows, on
+ *  the same event, succeeded.
+ *  <sha>'s runs are read after the tip's, since another can queue during the
+ *  lookup. A list that cannot be read settles nothing yet. */
+async function tipThatRan(repo: string, sha: string): Promise<{ tip: string; held: WorkflowRun[] } | null> {
+  const tip = await laterTip(repo, sha);
+  if (tip === null) return null;
+  const its = await workflowRuns(repo, tip);
+  const own = its.ok ? await workflowRuns(repo, sha) : its;
+  if (!its.ok || !own.ok) {
+    const why = its.ok ? (own.ok ? "" : own.why) : `the later commit ${short(tip)}: ${its.why}`;
+    process.stderr.write(`await-push-checks: ${why}\n`);
+    return null;
+  }
+  const ran = new Set(its.value.filter((r) => r.status === "completed" && r.conclusion === "success").map(started));
+  const held = unfinished(own.value);
+  return held.length > 0 && held.every((r) => ran.has(started(r))) ? { tip, held } : null;
+}
+
 type Watch =
   | { kind: "pass" }
   | { kind: "fail"; line: string; supersedable: boolean; owed?: Check[] }
-  | { kind: "later"; tip: string; line: string; owed: Check[] }
+  | { kind: "later"; tip: string; line: string; owed: Check[]; endsAt?: number }
   | { kind: "empty"; line: string; code: 1 | 3 };
 
 const sleep = (s: number): Promise<void> => new Promise((r) => setTimeout(r, s * 1000));
 
 /** <owed> is what an abandoned commit was still owed. The later commit that
  *  carries its deploy owes those marks too: its own walk starts a commit
- *  further back, and can end before the ancestor that carried them. */
-async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Check[]): Promise<Watch> {
+ *  further back, and can end before the ancestor that carried them.
+ *  <latest> is when an earlier commit's own limit ends this one's too. */
+async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Check[], latest: number): Promise<Watch> {
   const start = Date.now();
+  const endsAt = Math.min(start + o.finishSec * 1000, latest);
   const elapsed = (): number => (Date.now() - start) / 1000;
   const seen = new Map<string, Check>();
   const printed = new Set<string>();
@@ -557,6 +638,20 @@ async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Ch
   let everRead = false;
   let near: Near | undefined;
   let tipAskedAt = 0;
+  /** An empty commit's verdict, held until the ordinary read after its lookups is empty too. */
+  let emptyVerdict: Watch | undefined;
+  /** When a read last showed a workflow run of this commit in line. */
+  let heldAt = 0;
+  /** When the first runs read after that showed none: the quiet interval counts from here. */
+  let clearAt = 0;
+  /** A runs read found none in line, and nothing has changed since. */
+  let runsClear = false;
+  /** The tip found for a run in line, held until the ordinary read after its
+   *  lookup shows nothing new here: this commit's own run may have ended. */
+  let laterVerdict: Watch | undefined;
+  /** Past the limit a commit that had a run in line, or was followed from one
+   *  that did, gives no verdict but the limit's. */
+  const overdue = (): boolean => (heldAt > 0 || Number.isFinite(latest)) && Date.now() >= endsAt;
   let fresh = new Set<string>();
   for (;;) {
     const r = await readCommit(o.repo, sha);
@@ -568,7 +663,11 @@ async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Ch
       for (const c of r.value) {
         const prev = seen.get(c.key);
         if (prev !== undefined && c.id < prev.id) continue;
-        if (prev === undefined || prev.id !== c.id || prev.done !== c.done) lastChange = Date.now();
+        if (prev === undefined || prev.id !== c.id || prev.done !== c.done) {
+          lastChange = Date.now();
+          runsClear = false;
+          laterVerdict = undefined;
+        }
         seen.set(c.key, c);
       }
       for (const c of seen.values()) {
@@ -578,7 +677,7 @@ async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Ch
         say(`${label(c, seen.values())}: ${c.outcome}${c.url ? ` (${c.url})` : ""}`);
       }
       const all = [...seen.values()];
-      if (near === undefined && (all.length > 0 || elapsed() >= o.firstSeenSec)) {
+      if (near === undefined && !overdue() && (all.length > 0 || elapsed() >= o.firstSeenSec)) {
         // The walk takes a while: read the commit again before any verdict,
         // so nothing that appeared meanwhile is missed.
         const n = await nearestReporting(o.repo, sha);
@@ -594,17 +693,53 @@ async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Ch
       // hosted deploy (Cloudflare Pages) runs on every push, as the empty-commit
       // rule below already assumes, so lint passing alone must not hide a deploy
       // trigger that broke.
-      if (near !== undefined && all.length > 0) {
-        const want = new Map([...(near?.marks ?? []), ...(near?.deployRuns ?? []), ...owed].map((c) => [c.key, c]));
-        missing = [...want.values()].filter((c) => !seen.has(c.key));
-      }
+      const want = new Map([...(near?.marks ?? []), ...(near?.deployRuns ?? []), ...owed].map((c) => [c.key, c]));
+      const unseen = [...want.values()].filter((c) => !seen.has(c.key));
+      if (near !== undefined && all.length > 0) missing = unseen;
       const settled =
         !why &&
         all.length > 0 &&
-        all.every((c) => c.done && fresh.has(`${c.key}\t${c.id}`)) &&
+        all.every((c) => (c.done || c.app === "") && fresh.has(`${c.key}\t${c.id}`)) &&
         (Date.now() - lastChange) / 1000 >= o.quietSec;
-      if (settled) {
-        const bad = all.filter((c) => !passed(c));
+      const empty = !why && all.length === 0 && near !== undefined && elapsed() >= o.firstSeenSec;
+      if (laterVerdict !== undefined) {
+        if ((settled || empty) && Date.now() < endsAt) return laterVerdict;
+        laterVerdict = undefined;
+      }
+      if ((settled || empty) && !runsClear && !overdue()) {
+        const own = await workflowRuns(o.repo, sha);
+        if (own.ok) {
+          if (unfinished(own.value).length > 0) {
+            heldAt = Date.now();
+            clearAt = 0;
+            emptyVerdict = undefined;
+            if (all.every(passed) && (Date.now() - tipAskedAt) / 1000 >= o.quietSec) {
+              tipAskedAt = Date.now();
+              const later = await tipThatRan(o.repo, sha);
+              if (later !== null && Date.now() < endsAt) {
+                // All this commit reported has passed, so it is owed what it has not seen.
+                const line = notFinished(later.held).join("; ");
+                laterVerdict = { kind: "later", tip: later.tip, owed: unseen, line, endsAt };
+                continue;
+              }
+            }
+          } else if (heldAt === 0 || (Date.now() - (clearAt ||= Date.now())) / 1000 >= o.quietSec) {
+            // A run that ended after the read above has its job by now: the
+            // commit is read again before any verdict. Inside the quiet
+            // interval after a run in line the runs are asked for each time,
+            // since another can queue meanwhile.
+            runsClear = true;
+            continue;
+          }
+        } else {
+          why = own.why;
+          emptyVerdict = undefined;
+        }
+      }
+      const decide = runsClear && !overdue();
+      if (settled && decide) {
+        const waiting = all.filter((c) => !c.done);
+        const bad = all.filter((c) => c.done && !passed(c));
         if (bad.length > 0) {
           return {
             kind: "fail",
@@ -615,37 +750,67 @@ async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Ch
             supersedable: bad.every((c) => (c.app !== "" && c.outcome === "cancelled") || isMarkProblem(c)),
             // A mark that errored or refused is still owed by the commit that
             // settles it, and must pass there.
-            owed: [...missing, ...bad.filter(isMarkProblem)],
+            owed: [...missing, ...waiting, ...bad.filter(isMarkProblem)],
           };
         }
-        if (missing.length === 0) return { kind: "pass" };
+        if (missing.length === 0 && waiting.length === 0) return { kind: "pass" };
         // The deployer marks only the newest build: a later trunk commit
         // that contains this one carries its deploy, and decides.
         if ((Date.now() - tipAskedAt) / 1000 >= o.quietSec) {
           tipAskedAt = Date.now();
           const tip = await laterTip(o.repo, sha);
           if (tip !== null) {
-            return { kind: "later", tip, owed: missing, line: `${missing.map((c) => c.name).join(", ")} not reported` };
+            return {
+              kind: "later",
+              tip,
+              owed: [...missing, ...waiting],
+              line: [
+                ...(missing.length ? [`${missing.map((c) => c.name).join(", ")} not reported`] : []),
+                ...waiting.map((c) => `${c.name} pending`),
+              ].join("; "),
+            };
           }
         }
       }
-      if (!why && all.length === 0 && near !== undefined && elapsed() >= o.firstSeenSec) {
+      if (near !== undefined && empty && decide) {
+        // The verdict below stands only on the ordinary read after its
+        // lookups, which records whatever appeared meanwhile in `seen` like
+        // any other read: a run of its own (a failed deploy above all) is
+        // judged on this commit, never passed by a tip, and stays judged even
+        // if a later read is empty. A failed read is a failed read. The runs are
+        // asked for again too: one queued during the lookups has no job to show.
+        if (emptyVerdict !== undefined) return emptyVerdict;
         const e = await expectation(o.repo, sha, near);
-        const still = e.ok ? await readCommit(o.repo, sha) : e;
-        if (e.ok && still.ok && still.value.length === 0) {
-          if (e.value === null) return { kind: "empty", code: 3, line: `no deploy reported for ${o.repo}` };
-          return { kind: "empty", code: 1, line: `expected a deploy for ${o.repo} and none started (${e.value})` };
+        if (e.ok) {
+          if (e.value === null) emptyVerdict = { kind: "empty", code: 3, line: `no deploy reported for ${o.repo}` };
+          else {
+            const line = `expected a deploy for ${o.repo} and none started (${e.value})`;
+            // GitHub dropped this push's runs, but a later trunk push that holds
+            // this commit deployed: its checks decide (rule AN EMPTY COMMIT).
+            const tip = await laterTip(o.repo, sha);
+            emptyVerdict = tip !== null ? { kind: "later", tip, owed: unseen, line } : { kind: "empty", code: 1, line };
+          }
+          runsClear = false;
+          continue;
         }
-        if (!still.ok) why = still.why;
+        why = e.why;
+        runsClear = false;
       }
     } else {
       why = r.why;
+      runsClear = false;
+      laterVerdict = undefined;
+      // A held empty verdict stands only on a read that confirms it: after a
+      // failed one the lookups run again, since the trunk tip may have moved.
+      emptyVerdict = undefined;
     }
     if (why) process.stderr.write(`await-push-checks: ${why}\n`);
     if (!everRead && why && elapsed() >= o.firstSeenSec) {
       return { kind: "fail", line: `cannot read checks for ${sha}: ${why}`, supersedable: false };
     }
-    if (elapsed() >= o.finishSec) {
+    if (Date.now() >= endsAt) {
+      const own = why ? null : await workflowRuns(o.repo, sha);
+      if (own !== null && !own.ok) why = own.why;
       if (why) return { kind: "fail", line: `cannot read checks for ${sha}: ${why}`, supersedable: false };
       const all = [...seen.values()];
       const left = [
@@ -654,6 +819,7 @@ async function watch(o: Opts, sha: string, say: (line: string) => void, owed: Ch
           .filter((c) => passed(c) && !fresh.has(`${c.key}\t${c.id}`))
           .map((c) => `${label(c, all)} no longer reported`),
         ...missing.map((c) => `${c.name} never reported`),
+        ...(own?.ok ? notFinished(unfinished(own.value)) : []),
       ];
       return {
         kind: "fail",
@@ -672,23 +838,27 @@ async function main(): Promise<void> {
   };
   let sha = o.sha;
   let owed: Check[] = [];
+  let latest = Number.POSITIVE_INFINITY;
   for (let tries = 0; ; tries++) {
-    const w = await watch(o, sha, say, owed);
-    if (w.kind === "pass") process.exit(0);
+    const w = await watch(o, sha, say, owed, latest);
+    if (w.kind === "pass") exit(0);
     if (w.kind === "empty") {
       say(w.line);
-      process.exit(w.code);
+      // A later commit was followed for the checks it had reported: one that
+      // reports none now settles nothing, so it cannot say none were due.
+      exit(sha === o.sha ? w.code : 1);
     }
     const later =
       w.kind === "later" ? w.tip : w.supersedable && tries < SETTLE_TRIES ? await laterTip(o.repo, sha) : null;
     if (later === null || tries >= SETTLE_TRIES) {
       say(w.line);
-      process.exit(1);
+      exit(1);
     }
     say(`${short(sha)} superseded by ${short(later)}, whose checks decide (${w.line})`);
     sha = later;
     owed = w.kind === "later" ? w.owed : (w.owed ?? []);
+    if (w.kind === "later" && w.endsAt !== undefined) latest = w.endsAt;
   }
 }
 
-await main();
+await runToExit(main);

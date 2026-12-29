@@ -37,6 +37,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PACK = path.join(HERE, "blast-radius.ts");
@@ -71,7 +72,7 @@ function run(args: string[], env: Record<string, string> = {}): Run {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", PACK, ...args], {
     encoding: "utf8",
     env: { ...process.env, BLAST_RADIUS_PARSER_ROOTS: PARSER_ROOT, ...env },
-    timeout: 120_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: r.stdout.replace(/\n+$/, ""), err: r.stderr };
 }

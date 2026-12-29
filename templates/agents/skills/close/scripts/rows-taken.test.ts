@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "./tests/sqlite-child.ts";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "rows-taken.ts");
 const TMP = mkdtempSync(join(tmpdir(), "rows-taken-test-"));
@@ -98,7 +99,7 @@ function scenario(name: string) {
       cwd: own,
       encoding: "utf8",
       env: { ...process.env, T3CODE_HOME: home, CONTEXT_WRITE_ROOT: own, ...env },
-      timeout: 30_000,
+      timeout: CHILD_LIMIT_MS,
     });
     return { rc: r.status, out: r.stdout, err: r.stderr };
   };

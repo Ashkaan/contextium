@@ -14,7 +14,7 @@
 // scrolls inside it and holds 40 skipped rows, a `content-visibility: hidden`
 // block, then a footer.
 //
-// Run: node --experimental-strip-types .agents/skills/run.ts qa/scripts/screenshot-scrollbox.test.ts
+// Run: node --test --experimental-strip-types .agents/skills/qa/scripts/screenshot-scrollbox.test.ts
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -56,7 +56,10 @@ const PAGE =
   `<div class="secret"><i></i></div>` +
   `<div style="height:${FOOTER}px"></div></body>`;
 
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
 const tmp = mkdtempSync(join(tmpdir(), "qa-scrollbox-"));
+process.env.TMPDIR = tmp;
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 function run(args: string[], env: NodeJS.ProcessEnv): Promise<{ rc: number | null; out: string }> {

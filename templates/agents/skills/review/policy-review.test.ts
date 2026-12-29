@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "policy-review.ts");
@@ -83,7 +84,7 @@ function run(args: string[], env: Record<string, string> = {}): { rc: number | n
       POLICY_CHAIN_RESOLVER: `${TMP}/resolve-model.sh`,
       ...env,
     },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, all: `${r.stdout}${r.stderr}` };
 }
@@ -162,4 +163,46 @@ test("the shipped policy carries the reviewers' rows", (t) => {
   for (const kind of ["adversarial-review", "judgment"]) {
     assert.ok(rows[kind], `live policy has no '${kind}' row — reviewers would break`);
   }
+});
+
+// ── The spec fidelity check excludes its writers ──
+// The `judgment` row judges someone's spec, so like adversarial review it never
+// runs on the writer's vendor and refuses without provenance.
+function markerStub(name: string, answer: boolean): { bin: string; marker: string } {
+  const bin = join(TMP, `${name}-vendor`);
+  const marker = join(TMP, `${name}-ran`);
+  rmSync(marker, { force: true });
+  writeFileSync(bin, `#!/bin/sh\ncat >/dev/null\ntouch "${marker}"\n${answer ? "echo NO_FINDINGS" : "exit 1"}\n`);
+  chmodSync(bin, 0o755);
+  return { bin, marker };
+}
+
+test("judgment excludes a Grok writer: the Grok slot never runs and Claude is reached", () => {
+  const grok = markerStub("judgment-grok-writer", true);
+  const r = run(["judgment", ARTIFACT, BRIEF], { POLICY_CHAIN_AUTHOR_VENDORS: "grok", GROK_BIN: grok.bin });
+  assert.equal(r.rc, 3, r.all);
+  assert.match(r.all, /excluded grok\/grok: artifact author/);
+  assert.equal(existsSync(grok.marker), false, "the writer's own vendor ran");
+});
+
+test("judgment excludes a Claude writer: Grok answers, and when Grok and Codex fail Claude is never reached", () => {
+  const grok = markerStub("judgment-claude-writer-grok", true);
+  const ok = run(["judgment", ARTIFACT, BRIEF], { POLICY_CHAIN_AUTHOR_VENDORS: "claude", GROK_BIN: grok.bin });
+  assert.equal(ok.rc, 0, ok.all);
+  assert.match(ok.all, /answered: grok\//);
+  const bad = markerStub("judgment-claude-writer-bad", false);
+  const failed = run(["judgment", ARTIFACT, BRIEF], {
+    POLICY_CHAIN_AUTHOR_VENDORS: "claude",
+    GROK_BIN: bad.bin,
+    CODEX_BIN: bad.bin,
+  });
+  assert.equal(failed.rc, 1, failed.all);
+  assert.doesNotMatch(failed.all, /reached the claude slot/);
+});
+
+test("judgment without provenance exits 2 before any vendor call", () => {
+  const grok = markerStub("judgment-no-provenance", true);
+  const r = run(["judgment", ARTIFACT, BRIEF], { POLICY_CHAIN_AUTHOR_VENDORS: "", GROK_BIN: grok.bin });
+  assert.equal(r.rc, 2, r.all);
+  assert.equal(existsSync(grok.marker), false, "a vendor ran without provenance");
 });

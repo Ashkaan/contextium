@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "peer-sweep.ts");
 const TMP = mkdtempSync(join(tmpdir(), "peer-sweep-test-"));
@@ -43,7 +44,7 @@ function run(repo: string, ...args: string[]): Run {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
     env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
-    timeout: 30000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: r.stdout, err: r.stderr };
 }

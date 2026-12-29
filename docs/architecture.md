@@ -2,7 +2,7 @@
 
 Contextium is a methodology, not a framework you import. It turns one git repo — your workbench —
 into the place every project, every record of the work, and every skill your AI tool runs all live.
-The whole thing is markdown and small shell scripts. You can read every file, change any of it, and
+The whole thing is markdown and scripts. You can read every file, change any of it, and
 move to a different tool tomorrow without asking anyone's permission.
 
 Everything shared lives once. The working agreement is `AGENTS.md` at the root, a link to
@@ -25,7 +25,7 @@ empty and fills in as you use it.
 | `AGENTS.md` | A link to `.agents/AGENTS.md`, the working agreement every session reads first |
 | `.agents/skills/` | The eleven skills, each with its scripts and the templates it writes; `review/` is the reviewer chain |
 | `.agents/agents/` | Agent prompts the skills dispatch in a fresh context |
-| `.agents/checks/` | The checks `/close` runs before it commits |
+| `.agents/checks/` | The checks `/close` runs before it pushes |
 | `.agents/hooks/` | The pre-tool guards and the close's end-of-turn check, plus `claude-hooks.json`: those hooks in the shape Claude Code, Codex and Grok Build read, with your workbench's path and your own hooks filled in by the installer |
 | `.agents/hooks.json` | The guards in Antigravity's shape; present only while Antigravity is wired |
 | `.agents/gemini-settings.json` | Gemini CLI's settings: `AGENTS.md` as its context file, and the guards; present only while Gemini CLI is wired |
@@ -218,9 +218,9 @@ its own database; elsewhere the tool's session id, or one generated and remember
 `/close` walks that ledger, so it lands every worktree the session wrote to, including one for another
 repo it touched.
 
-`land.ts` does the landing, per worktree: it runs the checks, commits, merges the trunk into the
-worktree (so a conflict stays in the session's own copy, not the shared one), pushes, and removes the
-worktrees it made. It refuses to land a repo with no `origin`. Before it merges it registers a merge
+`land.ts` does the landing, per worktree: it commits, merges the trunk into the worktree (so a
+conflict stays in the session's own copy, not the shared one), runs the checks on the merged tree,
+pushes, and removes the worktrees it made. It refuses to land a repo with no `origin`. Before it merges it registers a merge
 driver for `ROADMAP.md`, `roadmap-merge.ts`, in the repo's `.git/info/attributes`: two sessions that
 each flipped their own row merge cell by cell instead of conflicting, and `land.ts` re-derives the
 README's `next:` from the merged table. The same cell changed two ways is still a conflict, and a
@@ -245,14 +245,19 @@ package's `lint`, `typecheck` or `check`, and `test` scripts or make targets —
 file to keep. If the change touched a web app, `/qa` has to finish on the exact tree that ships before
 the session can close.
 
-Before each commit, `land.ts` runs the workbench checks over what the session changed:
-`check-decision-records.ts`, `check-skills.ts` on any skill folder that moved,
+Before it lands anything, the close runs `.agents/skills/close/scripts/verify.ts`: the checks and tests of
+every folder the session changed, each suite with an empty temp folder it must leave empty, and the
+review receipt of every code change. A folder that passed is not run again until its own files, or
+code it imports or names, change.
+
+Before each push, `land.ts` runs the workbench checks over what the session changed, on the tree with
+the trunk merged in: `check-decision-records.ts`,
 `check-integration-manifest.ts` on any integration README that moved (its front matter, against the
 schema in `integrations/README.md`), `check-scripts.ts` on any script under `.agents/` that moved
 (it must carry a test, and the test must run it rather than import it; a script Contextium shipped
 passes until you edit it, since its tests live in the Contextium repo), `check-secrets.ts` and
 `check-standards-refs.ts` from `.agents/checks/`, and the journal checker from the close skill. A
-violation refuses the close with every failing line printed. This replaces the git hooks earlier
+skill's shape is checked by `/author`, where the skill is written, not here. A violation refuses the close with every failing line printed. This replaces the git hooks earlier
 versions shipped: a hook only fires in a clone whose hooks path points at it, and these run on every
 landing because landing is the only way work reaches the trunk.
 
@@ -321,7 +326,8 @@ re-reading everything each round makes the reviewer re-decide settled code and t
 fixes into the next round's findings. Every must-fix or should-fix gets a short id, and each later
 round must judge every open one by that id — fixed, disproved or still open — so a finding closes only
 on a verdict, never by being left out. The loop is one first review and up to three repairs, each
-reviewed, the third repair's review being the one final review; the script enforces it. A finding
+reviewed, the third repair's review being the one final review, then up to three closing rounds that
+check only the known bugs and what the fixes broke; the script enforces it. A finding
 judged open after two repairs in a row prints `STILL OPEN`, and the build changes its approach
 instead of patching again. Improvements the reviewer suggests come back as `IDEA:` lines and never
 hold the build; they are listed in the report and become one improvements row on the roadmap.
@@ -392,7 +398,7 @@ entries greppable. The schema is `.agents/skills/close/references/journal-entry.
 Decision records answer why the system is the way it is. A choice that would be expensive to reverse
 gets a file in `decisions/`, in [MADR](https://adr.github.io/madr/)'s minimal format: the problem, the
 options considered, the one chosen and why. An `accepted` record quotes the words that accepted it,
-dated; a record that cannot is `proposed`. `/close` checks the format before it commits, so a
+dated; a record that cannot is `proposed`. `/close` checks the format before it pushes, so a
 discussion cannot be written down as a decision. Records live in the narrowest folder containing
 everyone who could act against them — the repo root for a repo-wide choice, a project folder for one
 inside a project — and `decisions/README.md` is the one place the format is written.

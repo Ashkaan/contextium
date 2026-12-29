@@ -28,16 +28,40 @@
 // that cannot be opened (its folder missing) throws the open's own error:
 // creating the folder is the caller's business.
 //
+// WHERE A LOCK LIVES. Every writer of one record must open the same lock file,
+// so a cross-process lock's path never comes from the temp folder: programs on
+// one host start with different TMPDIRs, and two writers that build the path
+// from it take two locks and can overwrite each other. A lock lives in its
+// tool's folder of the home cache, `homeLockPath(tool, name)` →
+// `~/.cache/<tool>/locks/<name>`, and a lock kept per record is named from the
+// record's `canonicalPath`, which is the same before and after the record
+// exists. A test that runs a writer gives it a scratch HOME, so tests leave no
+// lock files in the real home cache.
+//
 // Consumers: .agents/skills/implement-audit/scripts/audit-dedupe.ts (the review
 // record's per-repo write).
+//
+// WAITERS. `flockWaiters` reads the kernel's /proc/locks (Linux) for the flock
+// requests blocked on a file, and `untilFlockWaiter` waits, bounded, for one:
+// a test that must know a contender is waiting before it releases or writes
+// asks the kernel instead of sleeping a fixed time.
 //
 // Import:
 //   import { LockError, withLock } from "../../packages/file-lock/file-lock.ts";
 
 import { spawnSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { constants as osConstants } from "node:os";
-import { join } from "node:path";
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, constants as osConstants } from "node:os";
+import { isAbsolute, join } from "node:path";
 
 export interface LockOptions {
   /** Give up after this many seconds (`flock -w`). Absent: wait as long as it takes. */
@@ -97,6 +121,86 @@ export function holdLock(path: string, opts: Pick<LockOptions, "waitSeconds"> = 
     release();
     closeSync(fd);
   };
+}
+
+/**
+ * Where a lock file lives: `<home>/.cache/<tool>/locks/<name>`, the folder
+ * created. Every writer of one record must open the same file, so the path
+ * depends only on the home folder (one user on one host) and never on TMPDIR,
+ * which programs on one host set differently. `tool` and
+ * `name` are single path components; anything else throws. A folder that
+ * cannot be made throws mkdir's own error, naming it.
+ */
+export function homeLockPath(tool: string, name: string): string {
+  for (const [what, v] of [
+    ["tool", tool],
+    ["name", name],
+  ] as const) {
+    if (v === "" || v.includes("/") || v.includes("..") || v.includes("\0")) {
+      throw new Error(`lock ${what} must be one path component, got ${JSON.stringify(v)}`);
+    }
+  }
+  const dir = join(homedir(), ".cache", tool, "locks");
+  mkdirSync(dir, { recursive: true });
+  return join(dir, name);
+}
+
+/**
+ * A record path in the one form every writer computes, to key its lock by: the
+ * real path of the nearest folder above it that exists, plus the rest of the
+ * path as given. So a record keys the same before and after it is created,
+ * under a symlinked folder too; a symlink at the record itself is not followed
+ * (writers replace a record by rename, which turns that name into a file, so
+ * following it would change the key between writes). A relative path is taken
+ * from the working folder. A `..` is resolved by the file system, never by the
+ * text: after a symlinked folder it means that folder's real parent, as it does
+ * to the writer that opens the path. Throws when a folder above it exists but
+ * cannot be resolved (permissions, a symlink loop).
+ */
+export function canonicalPath(path: string): string {
+  const abs = isAbsolute(path) ? path : `${process.cwd()}/${path}`;
+  // "." and empty components change nothing; ".." stays for realpath to resolve.
+  const parts = abs.split("/").filter((p) => p !== "" && p !== ".");
+  // The last component is never resolved, unless it is "..", which names a folder.
+  const last = parts.length > 0 && parts[parts.length - 1] !== ".." ? (parts.pop() as string) : "";
+  for (let keep = parts.length; ; keep--) {
+    try {
+      return join(realpathSync(`/${parts.slice(0, keep).join("/")}`), ...parts.slice(keep), last);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (keep === 0 || (code !== "ENOENT" && code !== "ENOTDIR")) throw e;
+    }
+  }
+}
+
+/**
+ * How many flock requests are blocked on `path` now: the `->` FLOCK lines of
+ * /proc/locks on the file's device and inode (`major:minor:inode`, the first
+ * two in hex). Throws when the file or /proc/locks cannot be read.
+ */
+export function flockWaiters(path: string): number {
+  const st = statSync(path, { bigint: true });
+  const major = ((st.dev >> 8n) & 0xfffn) | ((st.dev >> 32n) & ~0xfffn);
+  const minor = (st.dev & 0xffn) | ((st.dev >> 12n) & ~0xffn);
+  const id = `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}:${st.ino}`;
+  return readFileSync("/proc/locks", "utf8")
+    .split("\n")
+    .filter((l) => {
+      const f = l.trim().split(/\s+/);
+      return f[1] === "->" && f[2] === "FLOCK" && f[6] === id;
+    }).length;
+}
+
+/**
+ * Resolve once a flock request is blocked on `path`; reject after `limitMs`
+ * with an error naming `what` and the file.
+ */
+export async function untilFlockWaiter(path: string, limitMs: number, what: string): Promise<void> {
+  const deadline = Date.now() + limitMs;
+  while (flockWaiters(path) === 0) {
+    if (Date.now() >= deadline) throw new Error(`${what} was not waiting on ${path} within ${limitMs} ms`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
 }
 
 /** Open the lock file and take flock on it (or, with no flock to run, the

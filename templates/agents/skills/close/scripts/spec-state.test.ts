@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "spec-state.ts");
 const tmp = mkdtempSync(join(tmpdir(), "spec-state-test-"));
@@ -24,7 +25,7 @@ const put = (rel: string, body = ""): void => {
 function run(project: string): string {
   const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", SUT, join(tmp, project)], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return `${r.stdout}${r.stderr}`;
 }

@@ -14,13 +14,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const GEN = join(dirname(fileURLToPath(import.meta.url)), "project-remaining-work.ts");
 const TMP = mkdtempSync(join(tmpdir(), "project-remaining-work-test-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
 function gen(d: string): { rc: number | null; out: string } {
-  const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", GEN, d], { encoding: "utf8", timeout: 60_000 });
+  const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", GEN, d], { encoding: "utf8", timeout: CHILD_LIMIT_MS });
   return { rc: r.status, out: r.stdout.replace(/\n+$/, "") };
 }
 /** The value of the first `<key>: ` line. */
@@ -58,7 +59,7 @@ test("a failed spec scan is work-remains", () => {
   const d = mkproj("2026-01-01_crashed-scanner", "active");
   const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", join(scripts, "project-remaining-work.ts"), d], {
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.equal(field("verdict", r.stdout), "work-remains", "a crashed spec scan vetoes completion");
   assert.equal(field("spec-state-error", r.stdout), "spec-state.ts exited 3", "…naming the scanner's failure");

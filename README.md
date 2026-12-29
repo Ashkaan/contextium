@@ -45,8 +45,8 @@ five things:
    quote the words that accepted it.
 
 4. **Standards backed by checks.** The judgment rules a change is measured against live in
-   `AGENTS.md` § Standards. The ones that can be checked are: before every commit it makes, `/close`
-   runs the decision-record, journal, skill, integration-manifest, standards-citation and secrets
+   `AGENTS.md` § Standards. The ones that can be checked are: before every push it makes, `/close`
+   runs the decision-record, journal, script, integration-manifest, standards-citation and secrets
    checks. In the tools where
    it is wired, a pre-tool guard stops a write into the checkout your sessions share and a change to
    host infrastructure you haven't approved. On Claude Code and Codex an end-of-turn check refuses a
@@ -78,7 +78,7 @@ all wired until you drop one with `--drop-tool`.
 
 Cursor and VS Code + Copilot are described from their documentation. Every other row was checked by
 running the tool against an installed workbench, each with a control run that shows the difference:
-Gemini CLI 0.61.0, Antigravity 1.2.13, Grok Build 1.0.41, Codex 0.158.0 and Claude Code 2.1.283. Gemini
+Gemini CLI 0.61.0, Antigravity 1.2.13, Grok Build 1.0.116, Codex 0.180.0 and Claude Code 2.1.358. Gemini
 CLI loads the workbench's settings — `AGENTS.md`, the skills and the guards — only in a trusted folder,
 so wiring it adds the workbench to `~/.gemini/trustedFolders.json`; `--skip-trust` does not load them,
 and a headless run elsewhere needs `GEMINI_CLI_TRUST_WORKSPACE=true`.
@@ -96,8 +96,10 @@ and a headless run elsewhere needs `GEMINI_CLI_TRUST_WORKSPACE=true`.
   your `agent=`, and any other model that edited it. When no such reviewer is installed, the review still runs, in a fresh-context agent of
   your own, and its recorded line says `claude-fallback (fresh context, NOT independent)`. A weaker
   review is fine; a weaker review reported as a strong one is not.
-- **Each review runs once and leaves a record.** `/implement-audit` reviews each content once — its
-  verdict is reused only while the content it read is unchanged — later rounds read only the fixes, and it stops at a clean round, or at round ten at the latest. Each
+- **Each review runs once and leaves a record.** `/implement-audit` reviews each content once, and its
+  verdict is reused only while the content it read is unchanged. Later rounds read only the fixes. It
+  stops at a clean round, after three repairs and up to three closing rounds at the latest, and the
+  close refuses code no review covers. Each
   reviewer writes its verdict where the work lives — `spec-audit:` into the spec's `plan.md`, `implement-audit:` into the
   row's `report.md` — and the journal quotes it.
 - **The skills ship with their machinery, not a description of it.** Stage detection, roadmap edits,

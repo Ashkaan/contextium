@@ -1,14 +1,17 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // check-journal-entry.ts — refuse a journal session entry that does not follow
 // close/references/journal-entry.md: front matter a reader cannot parse
-// (F1–F5), and a body outside the schema (F6–F8).
+// (F1–F5), and a body outside the schema (F6–F14).
 //
 // Usage:
 //   check-journal-entry.ts [session-files...]
+//   check-journal-entry.ts --since <ref> <session-file>...
 //   # no args: scan all staged journal/YYYY-MM-DD/*.md files via git diff --cached
+//   # --since: also read the files F13 answers name, and the skills F14 asks a run
+//   #          line for, against what changed since <ref>
 //
 // Exit: 0 if clean, 1 on any violation, and 1 when the staged files cannot be
-// read (a failed read is never "nothing staged").
+// read (a failed read is never "nothing staged"); 2 on a usage error.
 //
 // It is only ever handed THIS thread's own entry — by `journal-file.ts --check`
 // during /close § 3 and by `land.ts` before the push — so entries written
@@ -94,7 +97,29 @@
 //        the user's or anyone's, carries a calendar date on or after the
 //        entry's: a close carries nothing meant for this session, and a step
 //        is set for a later one by a date or a row. Binds from F12_FROM.
-//   F6–F9 and F12 skip `0000-*.md`, as F5 does, and skip lines inside a ``` or ~~~
+//   F13 — every kept **Corrections** bullet is answered, in order, by one
+//        `- correction → check <path>:<line>` or `- correction → one-off: <why>`
+//        line under **Changes** (journal-entry.md § Corrections), and none is a
+//        bare option pick (`- "1a"`). A `check` path is relative to the repo
+//        root and never a `.md`: an instruction is not a check. With --since,
+//        which only land.ts passes, the named file exists, holds that line and
+//        is among the paths changed since <ref>, unless the same pair stood at
+//        the same position in the entry at <ref> (a re-close). "Every
+//        correction becomes a check": a correction only quoted is made again.
+//        Binds from F13_FROM; without --since no file is read, so an entry
+//        right when it landed never turns red when its check later moves.
+//   F14 — every skill whose files this landing changed is run once, and says so:
+//        one `- skill-run: <skill> — \`<command>\` → <what came back>` line
+//        under **Findings** (journal-entry.md § Findings), or for a change to
+//        prose alone `- skill-run: <skill> not-run — <why>`. A change to a script
+//        (a `.ts`/`.sh` outside `tests/`, `references/`, `assets/`, `state/`
+//        and `*.test.*`) cannot be `not-run`; one to tests or `state/` alone
+//        needs no line. The skills are read only with --since (land.ts passes
+//        it): every `.agents/skills/<name>/` path changed since <ref> whose `SKILL.md`
+//        still exists. Without it only each line's shape and section are read.
+//        "Use it like a real person": a test runs a script on a fixture and
+//        never shows the skill doing its job. Binds from F14_FROM.
+//   F6–F9, F12, F13 and F14 skip `0000-*.md`, as F5 does, and skip lines inside a ``` or ~~~
 //   fence — an entry quoting an old entry is not writing a section.
 //
 // Schema SSOT is close/references/journal-entry.md. The two lists below are
@@ -114,7 +139,7 @@ import { calendarDay } from "./roadmap.ts";
 import { isFile } from "./trunk.ts";
 import { closeSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 
@@ -193,6 +218,10 @@ const F9_FROM = "2026-10-18T07:30";
 const F10_FROM = "2026-10-19T15:11";
 /** F12: an entry written before keeps its `- act:` lines. */
 const F12_FROM = "2026-10-21T11:08";
+/** F13: an entry written before is not read for answers. */
+const F13_FROM = "2026-12-08T00:00";
+/** F14: an entry written before is not asked for skill-run lines. */
+const F14_FROM = "2026-12-07T21:09";
 const HALT =
   "an open decision does not ride the close — ask it in the reply as a numbered list, recommendation first, and halt; the verb closes after the user answers (auto-close-gate.md precondition (iii))";
 
@@ -295,13 +324,281 @@ function parkedCheck(l: string, n: number, report: (n: number, id: string, msg: 
     );
 }
 
+// ─── F13: every correction is answered by a check or a reason ────────
+// "Every correction becomes a check": a correction only quoted is made again,
+// so each kept **Corrections** bullet is answered, in order, by one
+// `correction →` line under **Changes** — the grammar is journal-entry.md
+// § Corrections. A `check` names a test, hook or lint this landing changed; the
+// files are read only with `--since`, which only land.ts passes, so an entry
+// right when it landed never turns red when its check later moves.
+
+/** One column-0 body line outside a fence, by section. */
+type BodyLine = { n: number; text: string };
+
+/** What F13 (and F14 after it) knows about the landing an entry rides:
+ *  the repo holding the entry, the ref the landing is measured from, the paths
+ *  changed since it, and the entry's correction-and-answer pairs as they stood
+ *  there (`<position>\0<correction>\0<answer>`). */
+type Landing = { root: string | null; since: string | null; changed: Set<string> | null; landed: Set<string> };
+
+const NO_LANDING: Landing = { root: null, since: null, changed: null, landed: new Set() };
+
+const ANSWER = /^- correction (?:→|->) (?:check (\S+):([1-9][0-9]*)|one-off: \S.*)$/;
+const BARE_PICK =
+  /^- ["“]\s*(?:[0-9]+\s*[).:]?\s*)?[a-z](?:\s*[,;]?\s+(?:[0-9]+\s*[).:]?\s*)?[a-z])*\s*[.!]?\s*["”]\s*$/i;
+
+/** The kept corrections and the well-formed answers, each in order. */
+function correctionPairs(bySection: Map<string, BodyLine[]>): {
+  kept: BodyLine[];
+  answers: (BodyLine & { path: string | null; line: number })[];
+  malformed: BodyLine[];
+} {
+  const kept = (bySection.get("Corrections") ?? []).filter((l) => l.text.startsWith("- "));
+  const answers: (BodyLine & { path: string | null; line: number })[] = [];
+  const malformed: BodyLine[] = [];
+  for (const l of bySection.get("Changes") ?? []) {
+    if (!/^- correction\b/.test(l.text)) continue;
+    const m = ANSWER.exec(l.text);
+    if (!m) malformed.push(l);
+    else answers.push({ ...l, path: m[1] ?? null, line: Number(m[2] ?? 0) });
+  }
+  return { kept, answers, malformed };
+}
+
+const pairKey = (i: number, kept: BodyLine[], answer: BodyLine): string =>
+  `${i}\0${kept[i]?.text ?? ""}\0${answer.text}`;
+
+function correctionsCheck(
+  bySection: Map<string, BodyLine[]>,
+  landing: Landing,
+  report: (n: number, id: string, msg: string) => void,
+  when: string,
+): void {
+  if (when < F13_FROM) return;
+  const { kept, answers, malformed } = correctionPairs(bySection);
+  for (const l of kept)
+    if (BARE_PICK.test(l.text))
+      report(
+        l.n,
+        "F13",
+        'a bare option pick is not the user\'s words — drop it if it only answered a question, or keep it with its label: `- "1b" — <the option\'s label>`',
+      );
+  for (const l of malformed)
+    report(
+      l.n,
+      "F13",
+      `not an answer line: \`${l.text}\` — write \`- correction → check <path>:<line>\` or \`- correction → one-off: <why no check in this repo answers it>\` (journal-entry.md § Corrections)`,
+    );
+  answers.forEach((a, i) => {
+    if (a.path === null) return;
+    if (a.path.startsWith("/") || a.path.split("/").includes("..")) {
+      report(a.n, "F13", `a check path is relative to the repo root, with no \`..\`: ${a.path}`);
+      return;
+    }
+    if (/\.md$/i.test(a.path)) {
+      report(
+        a.n,
+        "F13",
+        `${a.path} is markdown: an instruction is not a check — name the test, hook or lint that fails without the fix, or answer \`one-off:\` with why none can`,
+      );
+      return;
+    }
+    if (landing.since === null || landing.landed.has(pairKey(i, kept, a))) return;
+    if (landing.root === null) {
+      report(a.n, "F13", "cannot resolve the repo holding this entry, so the check it names cannot be read");
+      return;
+    }
+    if (landing.changed === null) return;
+    const rel = posix.normalize(a.path);
+    const file = join(landing.root, rel);
+    if (!isFile(file)) {
+      report(a.n, "F13", `${rel} does not exist in ${landing.root}`);
+      return;
+    }
+    const n = linesOf(file).length;
+    if (n < a.line) {
+      report(a.n, "F13", `${rel} has ${n} line(s), so line ${a.line} is past the end`);
+      return;
+    }
+    if (!landing.changed.has(rel))
+      report(
+        a.n,
+        "F13",
+        `this landing did not change ${rel} (since ${landing.since}) — a check that existed unchanged is the one that missed it; name the check this landing added or fixed, or answer \`one-off:\``,
+      );
+  });
+  if (kept.length !== answers.length) {
+    const at = kept[answers.length]?.n ?? answers[kept.length]?.n ?? 0;
+    report(
+      at,
+      "F13",
+      `${kept.length} correction(s) and ${answers.length} \`correction →\` line(s) — answer each correction, in order, under **Changes:** (journal-entry.md § Corrections)`,
+    );
+  }
+}
+
+/** git in <dir>; null on failure, with the last stderr line in `why`. No
+ *  buffer cap a large entry or a long change list could reach: past one, the
+ *  read fails and would be taken for an answer it never gave. */
+function gitOut(dir: string, args: string[]): { out: string | null; why: string } {
+  const r = spawnSync("git", ["-C", dir, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 1 << 30,
+  });
+  if (r.status === 0) return { out: r.stdout ?? "", why: "" };
+  const err = String(r.stderr ?? r.error?.message ?? "").replace(/\n+$/, "");
+  return { out: null, why: err.slice(err.lastIndexOf("\n") + 1) || `git exited ${r.status}` };
+}
+
+/** The landing an entry rides, from the entry's own path (never a staged
+ *  scratch copy). With <since>, the paths changed since it — tracked diff plus
+ *  untracked, as land.ts lists them — and the entry's pairs as they stood there. */
+function landingOf(journalPath: string, since: string | null, issues: string[], when: string): Landing {
+  // F13 and F14 bind from their own times: before both, nothing about the
+  // landing is read, so nothing about it can fail.
+  if (when < F13_FROM && when < F14_FROM) return NO_LANDING;
+  const ids = [when >= F13_FROM ? "F13" : "", when >= F14_FROM ? "F14" : ""].filter((i) => i !== "").join("/");
+  const top = gitOut(dirname(resolve(journalPath)), ["rev-parse", "--show-toplevel"]);
+  const root = top.out === null ? null : top.out.replace(/\n+$/, "");
+  if (since === null || root === null) return { root, since, changed: null, landed: new Set() };
+  const d = gitOut(root, ["diff", "-z", "--name-only", "--no-renames", since]);
+  const u = d.out === null ? d : gitOut(root, ["ls-files", "-z", "--others", "--exclude-standard"]);
+  if (d.out === null || u.out === null) {
+    issues.push(`${journalPath}: ${ids} — could not list what changed since ${since}: ${(d.out === null ? d : u).why}`);
+    return { root, since, changed: null, landed: new Set() };
+  }
+  const changed = new Set(`${d.out}${u.out}`.split("\0").filter((p) => p !== ""));
+  const landed = new Set<string>();
+  // The entry as it stood at <ref> is F13's re-close question alone.
+  if (when < F13_FROM) return { root, since, changed, landed };
+  const rel = relative(realpathSync(root), realpathSync(resolve(journalPath)));
+  // No entry at <ref> is a first landing; an entry there that will not read is
+  // a failure, never taken for none — that would ask a re-close to change a
+  // check its first landing shipped.
+  const old = gitOut(root, ["show", `${since}:${rel}`]);
+  if (old.out === null && gitOut(root, ["cat-file", "-e", `${since}:${rel}`]).out !== null)
+    issues.push(`${journalPath}: F13 — could not read this entry as it stood at ${since}: ${old.why}`);
+  if (old.out !== null) {
+    const lines = old.out.split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    const bySection = new Map<string, BodyLine[]>();
+    bodyChecks(lines, journalPath, "", NO_LANDING, bySection);
+    const { kept, answers } = correctionPairs(bySection);
+    answers.forEach((a, i) => {
+      landed.add(pairKey(i, kept, a));
+    });
+  }
+  return { root, since, changed, landed };
+}
+
+// ─── F14: a changed skill is run once before it lands ────────────────
+// "Use it like a real person": a test runs a script on a fixture and never
+// shows the skill doing its job. So a thread that changes a skill runs it once on a real input and says
+// so in one Findings line per skill — the grammar is journal-entry.md
+// § Findings. Which skills changed is git's answer, read only with --since.
+
+/** Where the skill folders sit, relative to the repo root. One string,
+ *  so a workbench whose skills live elsewhere changes it here. */
+const SKILLS_DIR = ".agents/skills/";
+const SKILL_RUN = ".agents/skills/close/references/journal-entry.md § Findings";
+const RUN_LINE = /^- skill-run: ([a-z0-9][a-z0-9-]*) (?:—|-) .*`[^`]+`.* (?:→|->) \S/;
+const NOT_RUN_LINE = /^- skill-run: ([a-z0-9][a-z0-9-]*) not-run (?:—|-) \S/;
+
+/** How a changed path under `.agents/skills/<name>/` counts: a script needs a run, prose
+ *  a line (a run or not-run), and a test or `state/` file nothing. Not a script:
+ *  the folders .agents/checks/check-scripts.ts does not call
+ *  scripts, `assets/`, and `state/`, which is data a session writes. */
+function skillChangeKind(rest: string): "script" | "prose" | "none" {
+  const parts = rest.split("/");
+  if (parts[0] === "state" || parts.includes("tests") || /\.test\./.test(parts[parts.length - 1] ?? "")) return "none";
+  if (/\.(ts|sh)$/.test(rest) && !parts.includes("references") && !parts.includes("assets")) return "script";
+  return "prose";
+}
+
+function skillRunCheck(
+  bySection: Map<string, BodyLine[]>,
+  landing: Landing,
+  report: (n: number, id: string, msg: string) => void,
+  when: string,
+): void {
+  if (when < F14_FROM) return;
+  const lines: { n: number; skill: string; ran: boolean }[] = [];
+  for (const [section, list] of bySection)
+    for (const l of list) {
+      if (!/^- skill-run:/.test(l.text)) continue;
+      if (section !== "Findings") {
+        report(l.n, "F14", `a skill-run line belongs under **Findings:**, not **${section}:** (${SKILL_RUN})`);
+        continue;
+      }
+      const ran = RUN_LINE.exec(l.text);
+      const notRun = ran ? null : NOT_RUN_LINE.exec(l.text);
+      if (!ran && !notRun) {
+        report(
+          l.n,
+          "F14",
+          `not a skill-run line: \`${l.text}\` — write \`- skill-run: <skill> — <the command in backticks> → <what came back>\`, or for a change to prose alone \`- skill-run: <skill> not-run — <why>\` (${SKILL_RUN})`,
+        );
+        continue;
+      }
+      lines.push({ n: l.n, skill: (ran ?? notRun)?.[1] ?? "", ran: ran !== null });
+    }
+  if (landing.since === null || landing.root === null || landing.changed === null) return;
+  const root = landing.root;
+  const skillExists = (name: string): boolean => isFile(join(root, SKILLS_DIR, name, "SKILL.md"));
+  for (const l of lines)
+    if (!skillExists(l.skill))
+      report(
+        l.n,
+        "F14",
+        `${SKILLS_DIR}${l.skill}/SKILL.md does not exist — a skill-run line names a skill (${SKILL_RUN})`,
+      );
+  const changed = new Map<string, { kind: "script" | "prose"; path: string }>();
+  for (const p of [...landing.changed].sort()) {
+    if (!p.startsWith(SKILLS_DIR)) continue;
+    const [name = "", ...rest] = p.slice(SKILLS_DIR.length).split("/");
+    if (rest.length === 0 || !skillExists(name)) continue;
+    const kind = skillChangeKind(rest.join("/"));
+    if (kind === "none") continue;
+    const had = changed.get(name);
+    if (!had || (had.kind === "prose" && kind === "script")) changed.set(name, { kind, path: p });
+  }
+  const at = (bySection.get("Findings") ?? [])[0]?.n ?? 0;
+  for (const [skill, { kind, path }] of changed) {
+    const mine = lines.filter((l) => l.skill === skill);
+    if (mine.length === 0)
+      report(
+        at,
+        "F14",
+        `this landing changed ${SKILLS_DIR}${skill} (${path}) and the entry has no skill-run line for it — run the skill once on a real input and write \`- skill-run: ${skill} — <the command in backticks> → <what came back>\`${kind === "prose" ? `, or \`- skill-run: ${skill} not-run — <why>\` for a change to prose alone` : ""} under **Findings:** (${SKILL_RUN})`,
+      );
+    else if (kind === "script")
+      // Every not-run line for a script change is refused, a run line beside
+      // it or not: the record must not say both.
+      for (const l of mine.filter((m) => !m.ran))
+        report(
+          l.n,
+          "F14",
+          `a script change is run: this landing changed ${path}, so ${SKILLS_DIR}${skill} is run once on a real input, not \`not-run\` (${SKILL_RUN})`,
+        );
+  }
+}
+
 // ─── F6 + F7: the body's sections and the Decisions bullets ──────────
 // One pass over the body (after the closing `---`). A fence opener flips
 // `fence` and an unclosed fence runs to the end of the file, so quoted
 // text is never read as a section. The length is counted in CHARACTERS (code
 // points), never bytes, and needs no locale: a `rejected:` line usually
 // carries an em-dash, and a byte count would refuse a 499-character line.
-function bodyChecks(lines: string[], file: string, when = ""): string[] {
+// Every column-0 line it walks outside a fence is kept in <bySection> under its
+// section, and the rules that compare sections (F13) run once after the loop.
+function bodyChecks(
+  lines: string[],
+  file: string,
+  when = "",
+  landing: Landing = NO_LANDING,
+  bySection: Map<string, BodyLine[]> = new Map(),
+): string[] {
   const out: string[] = [];
   const allowed = new Set(SECTION_LABELS.split("|"));
   const report = (n: number, id: string, msg: string): void => {
@@ -354,6 +651,11 @@ function bodyChecks(lines: string[], file: string, when = ""): string[] {
         parkedCheck(inline, n, report);
       continue;
     }
+    if (section !== "" && !/^[ \t]/.test(l)) {
+      const kept = bySection.get(section) ?? [];
+      kept.push({ n, text: l });
+      bySection.set(section, kept);
+    }
     if (section === "Blocked") {
       if (when >= F9_FROM) blockedCheck(l, n, report, when);
       continue;
@@ -363,11 +665,7 @@ function bodyChecks(lines: string[], file: string, when = ""): string[] {
     if (section !== "Decisions") continue;
     if (new RegExp(`^${SP}*$`).test(l)) continue;
     if (/^[ \t]/.test(l)) {
-      report(
-        n,
-        "F7",
-        "a Decisions bullet wraps onto an indented line — each bullet is one line, because a grep for what was turned down reads a line that STARTS with `rejected:`",
-      );
+      report(n, "F7", "a Decisions bullet wraps onto an indented line — keep the decision and its reason on one line");
       continue;
     }
     if (new RegExp(`^- \\[[^\\]]+\\]\\([^)]+\\)${SP}*$`).test(l)) continue;
@@ -387,6 +685,8 @@ function bodyChecks(lines: string[], file: string, when = ""): string[] {
       "a Decisions bullet is neither a link nor a `rejected:` line — link the file that holds the choice (a decisions/ record, spec.md § Clarifications, research.md, report.md § Deviations) with nothing after the link, or write `- rejected: <what was not done> — <why>` on one line; a one-off session small choice goes under **Changes:**",
     );
   }
+  correctionsCheck(bySection, landing, report, when);
+  skillRunCheck(bySection, landing, report, when);
   return out;
 }
 
@@ -498,7 +798,22 @@ function structureChecks(lines: string[], file: string): string[] {
 }
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+
+  // --since <ref> runs only on named entries: staged mode reads the index copy
+  // while git's changed list reads the working tree, so the two never mix.
+  let since: string | null = null;
+  let args = argv;
+  if (argv[0] === "--since") {
+    since = argv[1] ?? "";
+    args = argv.slice(2);
+    if (since === "" || since.startsWith("-") || args.length === 0) {
+      process.stderr.write(
+        "usage: check-journal-entry.ts [--since <ref> <session-file>...] | [session-files...] — --since needs the entry's path\n",
+      );
+      exit(2);
+    }
+  }
 
   // ─── Collect files to scan ──────────────────────────────────────────────
   let STAGED_MODE = false;
@@ -533,7 +848,7 @@ async function main(): Promise<void> {
   // a scratch folder removed on the way out.
   const SCRATCH = STAGED_MODE ? mkdtempSync(join(tmpdir(), "check-journal-entry-")) : "";
   try {
-    scanAll(files, STAGED_MODE, SCRATCH);
+    scanAll(files, STAGED_MODE, SCRATCH, since);
   } finally {
     if (SCRATCH !== "") rmSync(SCRATCH, { recursive: true, force: true });
   }
@@ -565,7 +880,7 @@ function scanTarget(f: string, staged: boolean, scratch: string): string {
   return dest;
 }
 
-function scanAll(files: string[], staged: boolean, scratch: string): void {
+function scanAll(files: string[], staged: boolean, scratch: string, since: string | null = null): void {
   const issues: string[] = [];
 
   for (const journalPath of files) {
@@ -637,7 +952,7 @@ function scanAll(files: string[], staged: boolean, scratch: string): void {
           );
         }
       }
-      issues.push(...bodyChecks(lines, journalPath, when));
+      issues.push(...bodyChecks(lines, journalPath, when, landingOf(journalPath, since, issues, when)));
     }
 
     // Reported against the file actually read — in staged mode, the copy
@@ -673,6 +988,12 @@ function scanAll(files: string[], staged: boolean, scratch: string): void {
       "     delete the label. F7 (a Decisions bullet): replace prose with a link to the",
       "     file that holds the choice, or a one-line 'rejected: <what> — <why>'.",
       "     F8 (root_cause_status): pick one of the four values.",
+      "     F13 (a correction): answer each kept correction, in order, under **Changes:**",
+      "     with '- correction → check <path>:<line>' (a test, hook or lint this landing",
+      "     added or fixed) or '- correction → one-off: <why no check here answers it>'.",
+      "     F14 (a changed skill): run it once on a real input and write, under **Findings:**,",
+      "     '- skill-run: <skill> — <the command in backticks> → <what came back>', or for a",
+      "     change to prose alone '- skill-run: <skill> not-run — <why>'.",
       "  5. Schema: close/references/journal-entry.md",
       "",
     ];

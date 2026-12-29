@@ -143,7 +143,9 @@ async function main(): Promise<void> {
     //             exit 2.
     //   checks  → .agents/checks/<name>.ts : a check, fails with exit 1, with
     //             <name>.test.ts beside it. What fires a check is a close gate
-    //             in land.ts, not this script.
+    //             in land.ts, when it meets the admission rule in
+    //             references/hook.md Step 5; otherwise it runs by hand. Never
+    //             this script.
     const checks = placement === "checks";
     const rel = checks ? `.agents/checks/${name}.ts` : `.agents/hooks/${name}.ts`;
     const tmpl = join(templateDir, checks ? "hook-precommit.template.ts" : "hook-tooluse.template.ts");

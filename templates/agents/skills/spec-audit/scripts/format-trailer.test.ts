@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "format-trailer.ts");
 
@@ -21,7 +22,7 @@ function run(...args: string[]) {
     encoding: "utf8",
     // Node 22 prints a type-stripping warning on stderr, which these cases read.
     env: { ...process.env, NODE_NO_WARNINGS: "1" },
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { rc: r.status, stdout: r.stdout, out: r.stdout.replace(/\n+$/, ""), err: r.stderr };

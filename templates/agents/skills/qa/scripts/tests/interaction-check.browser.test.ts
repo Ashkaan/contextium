@@ -19,8 +19,17 @@
 //   .agents/skills/qa/scripts/tests/interaction-check.test.ts
 
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer as createHttpServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -28,10 +37,16 @@ import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { qaPlaywrightNodeModules } from "../lib.ts";
+import { CHILD_LIMIT_MS, waitUntil } from "../../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MODULE = join(HERE, "..", "interaction-check.browser.ts");
 const SITE = join(HERE, "fixtures", "interaction-site");
+
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
+const TMP = mkdtempSync(join(tmpdir(), "ic-browser-"));
+process.env.TMPDIR = TMP;
 
 process.env.QA_NO_INSTALL = "1";
 const NODE_MODULES = qaPlaywrightNodeModules();
@@ -40,7 +55,6 @@ if (SKIP) process.stdout.write("interaction-check.browser.test.ts: SKIP — no P
 
 let PORT = 0;
 let server: ChildProcess | undefined;
-const TMP = mkdtempSync(join(tmpdir(), "interaction-browser-test-"));
 const SERVER_LOG = join(TMP, "server.log");
 
 function freePort(): Promise<number> {
@@ -66,14 +80,13 @@ before(async () => {
     stdio: ["ignore", "ignore", log],
   });
   closeSync(log);
-  for (let i = 0; i < 50; i++) {
+  await waitUntil(async () => {
     try {
-      if ((await fetch(`http://127.0.0.1:${PORT}/good/`)).ok) break;
+      return (await fetch(`http://127.0.0.1:${PORT}/good/`)).ok;
     } catch {
-      // not up yet
+      return false; // not up yet
     }
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  }, "the fixture server");
 });
 after(() => {
   server?.kill();
@@ -98,7 +111,7 @@ function check(
       env: { ...process.env, QA_PW_PARENT: dirname(NODE_MODULES ?? "") },
       // A run that never exits is a failure to report, not a suite that hangs:
       // a held form navigation used to wedge the run for good.
-      timeout: 120_000,
+      timeout: CHILD_LIMIT_MS,
     });
     // EPIPE from a child that exits without reading is reported by its exit code.
     child.stdin.on("error", () => {});
@@ -114,6 +127,35 @@ function check(
   });
 }
 const serverLog = () => readFileSync(SERVER_LOG, "utf8");
+
+/** Runs a program of the check on its own, stdin closed → exit code, stdout and stderr apart. */
+function launch(argv: string[], env: NodeJS.ProcessEnv): Promise<{ rc: number | null; out: string; err: string }> {
+  return new Promise((res) => {
+    const child = spawn(process.execPath, ["--experimental-strip-types", ...argv], {
+      env: { ...process.env, QA_PW_PARENT: dirname(NODE_MODULES ?? ""), ...env },
+      timeout: CHILD_LIMIT_MS,
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end();
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", (rc) => res({ rc, out, err }));
+  });
+}
+
+/** interaction-check.ts's argv for `pages`, stamping a new one-file repo's tree. */
+function stamping(): (base: string, pages: string) => string[] {
+  const repo = mkdtempSync(join(TMP, "repo-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args]);
+  git("init", "-q");
+  writeFileSync(join(repo, "a.txt"), "a");
+  git("add", ".");
+  git("commit", "-qm", "a");
+  return (base, pages) => [join(HERE, "..", "interaction-check.ts"), "--url", base, "--pages", pages, "--repo", repo];
+}
 
 describe("interaction-check.browser.ts", { skip: SKIP, concurrency: 4 }, () => {
   // Answers at the click: the label changes before any server reply.
@@ -162,6 +204,24 @@ describe("interaction-check.browser.ts", { skip: SKIP, concurrency: 4 }, () => {
   test("an attribute the hover set is not feedback", async () => assert.equal((await check("/hoverattr/")).rc, 9));
   // Only fades the button: a class change alone is not feedback.
   test("a button that only fades is not feedback", async () => assert.equal((await check("/greys/")).rc, 9));
+  test("gives a moving button time to become actionable before timing its feedback", async () => {
+    const r = await check("/slow-actionability/");
+    assert.equal(r.rc, 0, r.out);
+    assert.match(r.out, /pressed 1 of 1 button/);
+  });
+
+  test("a hover transition alone does not count as feedback from a click", async () => {
+    const r = await check("/slow-actionability/inert.html");
+    assert.equal(r.rc, 9, r.out);
+    assert.match(r.out, /INTERACTION \/slow-actionability\/inert\.html no-feedback "Save"/);
+    assert.match(r.out, /pressed 1 of 1 button\(s\)/);
+  });
+  test("a press style that ends with the press does not count as feedback from a click", async () => {
+    const r = await check("/slow-actionability/active.html");
+    assert.equal(r.rc, 9, r.out);
+    assert.match(r.out, /INTERACTION \/slow-actionability\/active\.html no-feedback "Save"/);
+    assert.match(r.out, /pressed 1 of 1 button\(s\)/);
+  });
   // A fixed overlay covers the only button, so it can never be pressed.
   test("a button no click can reach is an unpressed finding, not a silent pass", async () => {
     const r = await check("/overlay/");
@@ -295,6 +355,105 @@ describe("interaction-check.browser.ts", { skip: SKIP, concurrency: 4 }, () => {
     const r = await check("/no-such-page.html");
     assert.equal(r.rc, 1, r.out);
     assert.match(r.out, /HTTP 404/);
+  });
+  // An app's not-found screen answers 404 at any unknown address, drawn in its own frame.
+  test("a route that answers 404 by design (expect) is checked, not unloadable; another code still is", async () => {
+    const base = `http://127.0.0.1:${PORT}`;
+    const ok = await check("/no-such-page.html", base, JSON.stringify({ expect: { "/no-such-page.html": 404 } }));
+    assert.equal(ok.rc, 0, ok.out);
+    assert.doesNotMatch(ok.out, /unloadable/);
+    const other = await check("/no-such-page.html", base, JSON.stringify({ expect: { "/no-such-page.html": 500 } }));
+    assert.equal(other.rc, 1, other.out);
+    assert.match(other.out, /INTERACTION \/no-such-page\.html unloadable HTTP 404/);
+  });
+  // A base with a path and a route without its slash name the same page as screenshot.ts reads it.
+  test("an expected 404 under a base with a path, the route given without its slash, is checked", async () => {
+    const r = await check(
+      "no-such-page.html",
+      `http://127.0.0.1:${PORT}/sub/`,
+      JSON.stringify({ expect: { "/no-such-page.html": 404 } }),
+    );
+    assert.equal(r.rc, 0, r.out);
+    assert.doesNotMatch(r.out, /unloadable/);
+  });
+  // A named route answers exactly its code, from itself.
+  test("a route named 404 that answers 200, or reaches its 404 through a redirect, is unloadable", async () => {
+    const { createServer } = await import("node:http");
+    const server = createServer((req, res) => {
+      if (req.url === "/moved") return void res.writeHead(302, { location: "/gone" }).end();
+      // /qa/gone2 is the not-found page under a base with a path; /gone2 at the root answers 200. A route
+      // read into a base's query (/qa/?preview=1/gone3) answers 404, the page itself (/qa/gone3) 200.
+      if (req.url === "/qa/?preview=1/gone3")
+        return void res.writeHead(404, { "content-type": "text/html" }).end("<main><p>x</p></main>");
+      res
+        .writeHead(req.url === "/gone" || req.url === "/qa/gone2" ? 404 : 200, { "content-type": "text/html" })
+        .end("<main><p>page</p></main>");
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", () => done()));
+    const address = server.address();
+    const base = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+    try {
+      const shell = await check("/shell", base, JSON.stringify({ expect: { "/shell": 404 } }));
+      assert.equal(shell.rc, 1, shell.out);
+      assert.match(shell.out, /HTTP 200 from .*\/shell, expected 404 \(--expect-status\)/);
+      const moved = await check("/moved", base, JSON.stringify({ expect: { "/moved": 404 } }));
+      assert.equal(moved.rc, 1, moved.out);
+      assert.match(moved.out, /through a redirect/);
+      // Round 3: a base with a path loads the route under it, as screenshot.ts does, so /gone2 means /qa/gone2 in both.
+      const under = await check("/gone2", `${base}/qa/`, JSON.stringify({ expect: { "/gone2": 404 } }));
+      assert.equal(under.rc, 0, under.out);
+      // Round 3: the allowance is the named route's alone; another route reaching the same URL gets none.
+      const alias = await check("/gone /nested/../gone", base, JSON.stringify({ expect: { "/gone": 404 } }));
+      assert.equal(alias.rc, 1, alias.out);
+      assert.match(alias.out, /INTERACTION \/nested\/\.\.\/gone unloadable HTTP 404/);
+      assert.doesNotMatch(alias.out, /INTERACTION \/gone unloadable/);
+      // Final review: a base's query never absorbs the route; the page itself is what the allowance is held to.
+      const query = await check("/gone3", `${base}/qa/?preview=1`, JSON.stringify({ expect: { "/gone3": 404 } }));
+      assert.equal(query.rc, 1, query.out);
+      assert.match(query.out, /HTTP 200 from .*\/qa\/gone3, expected 404/);
+      // Final review: a scheme-relative route is the page it names, as the wrapper's guard reads it, not one under the base.
+      const elsewhere = await check(`//127.0.0.1:${PORT}/no-such-page.html`, base);
+      assert.equal(elsewhere.rc, 1, elsewhere.out);
+      assert.match(elsewhere.out, /unloadable HTTP 404/);
+    } finally {
+      server.close();
+    }
+  });
+  test("a page named 404 that then goes elsewhere on its own is unloadable, and says where it went", async () => {
+    const gone = (script: string) => `<main><p>Not here</p></main><script>setTimeout(()=>{${script}},200)</script>`;
+    let flips = 0;
+    const server = createHttpServer((req, res) => {
+      const say = (status: number, body: string) =>
+        void res.writeHead(status, { "content-type": "text/html" }).end(body);
+      if (req.url === "/gone") return say(404, gone('location.replace("/home")'));
+      if (req.url === "/gone-too") return say(404, gone('location.replace("/other-gone")'));
+      if (req.url === "/routed") return say(404, gone('history.replaceState({},"","/home")'));
+      if (req.url === "/flip") return ++flips % 2 ? say(404, gone("location.reload()")) : say(200, "<p>Home</p>");
+      if (req.url === "/kept") return say(404, gone('history.replaceState({},"","/kept?seen=1#top")'));
+      return say(req.url === "/home" ? 200 : 404, "<main><p>Home</p></main>");
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", () => done()));
+    const at = server.address();
+    const base = `http://127.0.0.1:${typeof at === "object" && at ? at.port : 0}`;
+    const left = ["/gone", "/gone-too", "/routed", "/flip"];
+    try {
+      const expect = Object.fromEntries([...left, "/kept"].map((route) => [route, 404]));
+      const r = await check([...left, "/kept"].join(" "), base, JSON.stringify({ expect }));
+      assert.equal(r.rc, 1, r.out);
+      for (const [route, went] of [
+        ["/gone", "/home"],
+        ["/gone-too", "/other-gone"],
+        ["/routed", "/home"],
+        ["/flip", "/flip"],
+      ])
+        assert.ok(
+          r.out.includes(`INTERACTION ${route} unloadable the page went on to ${base}${went} after answering 404`),
+          r.out,
+        );
+      assert.doesNotMatch(r.out, /INTERACTION \/kept/);
+    } finally {
+      server.close();
+    }
   });
   // ── cut-off: at 390×844 every item in a clipping box is scrolled into view the
   // way a visitor could, and what still cannot be seen is reported, one line per
@@ -541,6 +700,13 @@ describe("interaction-check.browser.ts", { skip: SKIP, concurrency: 4 }, () => {
     assert.equal(r.rc, 9, r.out);
     assert.deepEqual(cutOffLines(r.out), [ROW8("/cutoff/")]);
     assert.match(r.out, /pressed 0 of 0 button\(s\)/);
+  });
+  test("cut-off waits for a sideways board to resize after scrolling", async () => {
+    const reachable = await check("/cutoffboard/", undefined, "", "cut-off");
+    assert.equal(reachable.rc, 0, reachable.out);
+    const clipped = await check("/cutoffboard/?fixed=1", undefined, "", "cut-off");
+    assert.equal(clipped.rc, 9, clipped.out);
+    assert.match(clipped.out, /Tall lane detail/);
   });
   test("checks=cut-off on a route that does not load is unloadable: exit 1", async () => {
     const r = await check("/no-such-page.html", undefined, "", "cut-off");
@@ -796,6 +962,634 @@ describe("an error page met while finding buttons", { skip: SKIP }, () => {
     // A beacon is delivered after the page goes; give it time to land.
     await new Promise((res) => setTimeout(res, 1_000));
     assert.deepEqual(posts, [], `a write reached the server: ${posts.join(" ")}`);
+  });
+});
+
+// A container starting or stopping on this machine makes Chrome fail every
+// request it has open, and a page that lost its script has dead buttons.
+// The server here cuts a file by sending part of it and
+// closing the connection, which NETWORK_CUT_TEST_ERROR counts as that failure.
+// Uncut, a route is loaded six times: blank, cut-off, the button list, each of
+// its two presses, covered.
+describe("when this machine's network changes", { skip: SKIP, concurrency: 3 }, () => {
+  const CUT_FILE = "net::ERR_CONTENT_LENGTH_MISMATCH";
+  const CUT_ADDRESS = "net::ERR_EMPTY_RESPONSE";
+  /** One button that answers its click and saves, one that never answers (a real finding), one opted out. */
+  const html = (route: string) =>
+    `<!doctype html><title>t</title><h1>Editor</h1><button id="save">Save</button><button id="dead">Dead</button>` +
+    `<button data-qa-feedback="opens a print dialog">Print</button><script src="/app.js?route=${route}"></script>`;
+  const APP =
+    `document.getElementById("save").onclick=(e)=>{e.target.textContent="Saving";fetch("/api/cut-save",{method:"POST",body:"x"});};` +
+    `document.body.append("ready");`;
+  interface Run {
+    rc: number | null;
+    out: string;
+    err: string;
+    loads: Record<string, number>;
+    writes: string[];
+  }
+  /** Runs `argv(base)` against a site whose files are cut when `cut` says so of the route's nth load. */
+  async function run(
+    cut: (what: "script" | "address", route: string, n: number) => boolean,
+    argv: (base: string) => string[],
+    error = CUT_FILE,
+    env: NodeJS.ProcessEnv = {},
+  ): Promise<Run> {
+    const loads: Record<string, number> = {};
+    const writes: string[] = [];
+    const site = createHttpServer((q, r) => {
+      r.setHeader("connection", "close");
+      const u = new URL(q.url ?? "/", "http://x");
+      if (q.method !== "GET") {
+        writes.push(`${q.method} ${q.url}`);
+        r.end();
+      } else if (u.pathname === "/app.js") {
+        const route = u.searchParams.get("route") ?? "";
+        const gone = cut("script", route, loads[route] ?? 0);
+        r.writeHead(200, { "content-type": "text/javascript", "content-length": APP.length });
+        if (!gone) return void r.end(APP);
+        r.write(APP.slice(0, 3));
+        setTimeout(() => r.socket?.destroy(), 30);
+      } else if (u.pathname === "/favicon.ico") {
+        r.writeHead(404);
+        r.end();
+      } else {
+        const n = (loads[u.pathname] = (loads[u.pathname] ?? 0) + 1);
+        if (cut("address", u.pathname, n)) return void r.socket?.destroy();
+        r.writeHead(200, { "content-type": "text/html" });
+        r.end(html(u.pathname));
+      }
+    });
+    await new Promise<void>((res) => site.listen(0, "127.0.0.1", () => res()));
+    const a = site.address();
+    const base = `http://127.0.0.1:${typeof a === "object" && a !== null ? a.port : 0}`;
+    try {
+      const r = await launch(argv(base), {
+        NETWORK_CUT_TEST_ERROR: error,
+        NETWORK_CUT_TEST_WAITS_MS: "0,0,0",
+        ...env,
+      });
+      return { ...r, loads, writes };
+    } finally {
+      site.closeAllConnections();
+      site.close();
+    }
+  }
+  const module = (pages: string) => (base: string) => [MODULE, base, pages];
+  const UNCUT =
+    `INTERACTION / no-feedback "Dead" changed nothing on screen within 150 ms of the click\n` +
+    `SKIPPED / "Print" opens a print dialog\n` +
+    `interaction: 1 route(s), pressed 2 of 2 button(s) (cap 25 per route), 1 finding(s), 1 skipped\n`;
+
+  test("nothing cut: six loads, one real finding", async () => {
+    const r = await run(() => false, module("/"));
+    assert.deepEqual([r.rc, r.out, r.err, r.loads], [9, UNCUT, "", { "/": 6 }]);
+    assert.deepEqual(r.writes, []);
+  });
+  for (const [load, n] of [
+    ["blank check's", 1],
+    ["button list's", 3],
+    ["first press's", 4],
+  ] as const) {
+    test(`a script cut once, on the ${load} load: that load alone is done again, and the report is the uncut one`, async () => {
+      const r = await run((what, _route, at) => what === "script" && at === n, module("/"));
+      assert.deepEqual([r.rc, r.out, r.loads], [9, UNCUT, { "/": 7 }], r.err);
+      assert.equal(r.err.match(/this machine's network changed and cut 1 file; trying again/g)?.length, 1, r.err);
+      assert.deepEqual(r.writes, []);
+    });
+  }
+  test("the page's own address cut once: loaded again, and the report is the uncut one", async () => {
+    const r = await run((what, _route, at) => what === "address" && at === 1, module("/"), CUT_ADDRESS);
+    assert.deepEqual([r.rc, r.out, r.loads], [9, UNCUT, { "/": 7 }], r.err);
+  });
+  for (const [what, error] of [
+    ["script", CUT_FILE],
+    ["address", CUT_ADDRESS],
+  ] as const) {
+    test(`the page's ${what} cut on every load: exit 1 and one line naming the network change`, async () => {
+      const r = await run((w) => w === what, module("/"), error);
+      assert.equal(r.rc, 1, r.err);
+      assert.match(
+        r.out,
+        /^INTERACTION \/ unloadable this machine's network changed during all 4 tries [^\n]*\ninteraction: 1 route\(s\), pressed 0 of 0 button\(s\) \(cap 25 per route\), 1 finding\(s\), 0 skipped\n$/,
+      );
+      assert.deepEqual(r.loads, { "/": 4 });
+      assert.deepEqual(r.writes, []);
+    });
+  }
+  test("one press cut on every load: its route stops there, and the route beside it is checked as usual", async () => {
+    const r = await run((what, route, n) => what === "script" && route === "/bad" && n >= 4, module("/bad /good"));
+    assert.equal(r.rc, 1, r.err);
+    const bad = r.out.split("\n").filter((l) => l.startsWith("INTERACTION /bad"));
+    assert.equal(bad.length, 1, r.out);
+    assert.match(bad[0] ?? "", /unloadable this machine's network changed/);
+    assert.match(r.out, /^INTERACTION \/good no-feedback "Dead"/m);
+    // Three whole loads and the press's four tries; no second press and no covered check.
+    assert.deepEqual(r.loads, { "/bad": 7, "/good": 6 });
+    assert.match(r.out, /pressed 2 of 4 button\(s\)/);
+    assert.deepEqual(r.writes, []);
+  });
+  test("through interaction-check.ts, a page cut on every load leaves no stamp", async () => {
+    const wrapper = stamping();
+    const done = join(TMP, "done");
+    const r = await run(
+      (what) => what === "script",
+      (base) => wrapper(base, "/"),
+      CUT_FILE,
+      { QA_DONE_DIR: done },
+    );
+    assert.equal(r.rc, 1, r.err);
+    assert.match(r.out, /unloadable this machine's network changed/);
+    assert.equal(existsSync(done), false, "no stamp was written");
+  });
+});
+
+// A page still loading holds as still as a finished one: on a busy machine a
+// loading screen was read as a page with no buttons, and passed. The pages here show a grey block marked aria-busy until
+// something late draws their buttons. A page with two buttons is loaded six
+// times: blank, cut-off, the button list, each press, covered. One with nothing
+// to press is listed twice, so five times.
+describe("while a page is still loading", { skip: SKIP, concurrency: 8 }, () => {
+  /** What the server does with one file: answers after `ms`, never answers, drops the connection, or cuts the file short. */
+  type Answer = { ms?: number; status?: number; type?: string; body?: string } | "never" | "drop" | "cut";
+  interface Site {
+    /** The nth load's HTML; "never" leaves the page's own address unanswered. */
+    html: (n: number, route: string) => string | "never";
+    /** How long the nth load's HTML takes to answer; at once when absent. */
+    htmlMs?: (n: number, route: string) => number;
+    /** Each file by its name in `file()`. */
+    files?: Record<string, (n: number) => Answer>;
+  }
+  interface Seen {
+    rc: number | null;
+    out: string;
+    err: string;
+    loads: Record<string, number>;
+    /** Each file asked for, with when it was answered or given up on. */
+    asked: { name: string; n: number; at: number; ended: number }[];
+    /** When each load's HTML was asked for, then when the program ended. */
+    times: number[];
+  }
+  /** A limit for the pages that never finish: long enough that a sound load on a busy machine is inside it. */
+  const LIMIT = { QA_LOADING_MS: "15000" };
+  const JS = "text/javascript";
+  const file = (name: string, n: number) => `/f/${name}?n=${n}`;
+  const TWO =
+    `<h1>Team</h1><button onclick="this.textContent='Saving'">A</button>` +
+    `<button onclick="this.textContent='Saving'">B</button>`;
+  const DRAW = `document.getElementById("m").innerHTML=${JSON.stringify(TWO)};`;
+  const PRINT = `<button data-qa-feedback="opens a print dialog">Print</button>`;
+  /** The loading screen, then whatever draws the page. */
+  const shell = (rest: string) =>
+    `<!doctype html><title>t</title><main id="m"><div aria-busy="true" style="height:40px;width:200px;background:#ccc">` +
+    `</div></main>${rest}`;
+  const importing = (name: string, n: number) => `<script>import("${file(name, n)}")</script>`;
+  const js =
+    (ms = 0): (() => Answer) =>
+    () => ({ ms, type: JS, body: DRAW });
+
+  async function run(
+    site: Site,
+    argv: (base: string) => string[] = (base) => [MODULE, base, "/"],
+    env: NodeJS.ProcessEnv = {},
+  ): Promise<Seen> {
+    const loads: Record<string, number> = {};
+    const asked: Seen["asked"] = [];
+    const times: number[] = [];
+    const server = createHttpServer((q, r) => {
+      r.setHeader("connection", "close");
+      const u = new URL(q.url ?? "/", "http://x");
+      const name = u.pathname.startsWith("/f/") ? u.pathname.slice(3) : undefined;
+      if (name === undefined) {
+        if (u.pathname === "/favicon.ico") return void r.writeHead(404).end();
+        const n = (loads[u.pathname] = (loads[u.pathname] ?? 0) + 1);
+        times.push(Date.now());
+        const html = site.html(n, u.pathname);
+        if (html !== "never")
+          setTimeout(
+            () => r.writeHead(200, { "content-type": "text/html" }).end(html),
+            site.htmlMs?.(n, u.pathname) ?? 0,
+          );
+        return;
+      }
+      const n = Number(u.searchParams.get("n"));
+      const entry = { name, n, at: Date.now(), ended: 0 };
+      asked.push(entry);
+      r.on("close", () => (entry.ended = Date.now()));
+      const a = site.files?.[name]?.(n) ?? { status: 404 };
+      if (a === "never") return;
+      if (a === "drop") return void r.socket?.destroy();
+      if (a === "cut") {
+        r.writeHead(200, { "content-type": JS, "content-length": 100 }).write("//");
+        setTimeout(() => r.socket?.destroy(), 30);
+        return;
+      }
+      setTimeout(
+        () => r.writeHead(a.status ?? 200, { "content-type": a.type ?? "application/json" }).end(a.body ?? "{}"),
+        a.ms ?? 0,
+      );
+    });
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const at = server.address();
+    try {
+      const r = await launch(argv(`http://127.0.0.1:${typeof at === "object" && at !== null ? at.port : 0}`), env);
+      times.push(Date.now());
+      return { ...r, loads, asked, times };
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+  const summary = (pressed: number, of: number, findings = 0, skipped = 0, routes = 1) =>
+    `interaction: ${routes} route(s), pressed ${pressed} of ${of} button(s) (cap 25 per route), ${findings} finding(s), ${skipped} skipped\n`;
+  const SKIPPED = `SKIPPED / "Print" opens a print dialog\n`;
+  /** The one line of a route that never finished, naming `why`. */
+  const stuckLine = (route: string, why: string) =>
+    new RegExp(`^INTERACTION ${route} unloadable the page was still loading after 15 s, [^\\n]*${why}[^\\n]*$`, "m");
+  const unloadable = (out: string) => out.split("\n").filter((l) => l.includes(" unloadable "));
+
+  for (const [what, rest] of [
+    ["script fetched by import()", (n: number) => importing("app", n)],
+    ["blocking script", (n: number) => `<script src="${file("app", n)}"></script>`],
+    ["data request", (n: number) => `<script>fetch("${file("data", n)}").then(()=>{${DRAW}})</script>`],
+    [
+      "XHR",
+      (n: number) =>
+        `<script>const x=new XMLHttpRequest();x.onload=()=>{${DRAW}};x.open("GET","${file("data", n)}");x.send()</script>`,
+    ],
+  ] as const) {
+    test(`a late ${what}, by 4 s: its two buttons are pressed`, async () => {
+      const r = await run({ html: (n) => shell(rest(n)), files: { app: js(4_000), data: () => ({ ms: 4_000 }) } });
+      assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+    });
+  }
+  test("a blocking script 32 s late on one load is waited for, past the 30 s the check once gave it", async () => {
+    const r = await run({
+      html: (n) => shell(`<script src="${file("app", n)}"></script>`),
+      files: { app: (n) => js(n === 1 ? 32_000 : 0)() },
+    });
+    assert.deepEqual([r.rc, r.out], [0, summary(2, 2)], r.err);
+  });
+  test("a stylesheet 4 s late that shows the buttons: both are pressed", async () => {
+    // Added by a script: Chrome stops reading the HTML at a stylesheet written into it, which would hide the wait.
+    const late = (n: number) =>
+      `<script>document.body.append(Object.assign(document.createElement("link"),{rel:"stylesheet",href:"${file("css", n)}"}))</script>`;
+    const r = await run({
+      html: (n) =>
+        `<!doctype html><title>t</title><style>#box{display:none}</style><p>Loading</p><div id="box">${TWO}</div>${late(n)}`,
+      files: { css: () => ({ ms: 4_000, type: "text/css", body: "#box{display:block!important}" }) },
+    });
+    assert.deepEqual([r.rc, r.out], [0, summary(2, 2)], r.err);
+  });
+
+  const stuckBesideSound: Site = {
+    html: (n, route) => (route === "/stuck" ? shell(importing("never", n)) : TWO),
+    files: { never: () => "never" },
+  };
+  test("a script never answered: one line naming it, exit 1, and the route beside it is checked as usual", async () => {
+    const r = await run(stuckBesideSound, (base) => [MODULE, base, "/stuck /sound"], LIMIT);
+    assert.equal(r.rc, 1, r.err);
+    assert.match(r.out, stuckLine("/stuck", "waiting for http://127\\.0\\.0\\.1:\\d+/f/never\\?n=2"));
+    assert.equal(r.out.split("\n").filter((l) => l.startsWith("INTERACTION")).length, 1, r.out);
+    assert.ok(r.out.endsWith(summary(2, 2, 1, 0, 2)), r.out);
+    assert.deepEqual(r.loads, { "/stuck": 2, "/sound": 6 });
+  });
+  test("through interaction-check.ts it leaves no stamp, and a clean run on that same tree leaves one", async () => {
+    const wrapper = stamping();
+    const done = join(TMP, "done-loading");
+    const env = { ...LIMIT, QA_DONE_DIR: done };
+    const stuck = await run(stuckBesideSound, (base) => wrapper(base, "/stuck /sound"), env);
+    assert.equal(stuck.rc, 1, stuck.err);
+    assert.equal(existsSync(done), false, "no stamp was written");
+    const clean = await run(stuckBesideSound, (base) => wrapper(base, "/sound"), env);
+    assert.equal(clean.rc, 0, clean.out + clean.err);
+    assert.equal(readdirSync(done).filter((f) => f.startsWith("interaction-")).length, 1);
+  });
+  for (const [what, html, why] of [
+    ["blocking script", (n: number) => shell(`<script src="${file("never", n)}"></script>`), "/f/never\\?n=1"],
+    ["own address", () => "never" as const, "waiting for http://127\\.0\\.0\\.1:\\d+/"],
+  ] as const) {
+    test(`a page whose ${what} is never answered gets the same line, not Playwright's timeout`, async () => {
+      const r = await run({ html, files: { never: () => "never" } }, undefined, LIMIT);
+      assert.equal(r.rc, 1, r.err);
+      assert.match(r.out, stuckLine("/", why));
+      assert.doesNotMatch(r.out, /page\.goto/);
+      assert.deepEqual(r.loads, { "/": 1 });
+    });
+  }
+  for (const [load, at, drawn, pressed, of, skipped] of [
+    ["first list", 3, true, 0, 0, 0],
+    ["second list", 4, false, 0, 0, 0],
+    ["first press", 4, true, 0, 2, 1],
+    ["covered check", 6, true, 2, 2, 1],
+  ] as const) {
+    test(`a script never answered on the ${load}'s load alone: one line, no unpressed, and the route stops`, async () => {
+      const r = await run(
+        {
+          html: (n) => shell(PRINT + importing("app", n)),
+          files: { app: (n) => (n === at ? "never" : { type: JS, body: drawn ? DRAW : "" }) },
+        },
+        undefined,
+        LIMIT,
+      );
+      assert.equal(r.rc, 1, r.err);
+      assert.match(r.out, stuckLine("/", `/f/app\\?n=${at}`));
+      assert.equal(unloadable(r.out).length, 1, r.out);
+      assert.ok(r.out.endsWith((skipped ? SKIPPED : "") + summary(pressed, of, 1, skipped)), r.out);
+      assert.equal(r.out.split("SKIPPED").length - 1, skipped, r.out);
+      assert.deepEqual(r.loads, { "/": at });
+    });
+  }
+  test("--checks cut-off alone fails the same way", async () => {
+    const r = await run(
+      { html: (n) => shell(importing("never", n)), files: { never: () => "never" } },
+      (base) => [MODULE, base, "/", "cut-off"],
+      LIMIT,
+    );
+    assert.equal(r.rc, 1, r.err);
+    assert.match(r.out, stuckLine("/", "/f/never\\?n=1"));
+    assert.deepEqual(r.loads, { "/": 1 });
+  });
+  for (const at of [1, 2]) {
+    test(`a page that stops answering the browser on load ${at} fails at the limit and never hangs the run`, async () => {
+      const r = await run(
+        { html: (n) => TWO + (n === at ? `<script>setTimeout(()=>{for(;;);},300)</script>` : "") },
+        undefined,
+        LIMIT,
+      );
+      assert.equal(r.rc, 1, r.err);
+      assert.match(r.out, stuckLine("/", "http://127\\.0\\.0\\.1:\\d+/"));
+      assert.deepEqual(r.loads, { "/": at });
+    });
+  }
+
+  for (const [what, html, why] of [
+    [
+      "never draws another frame stops the cut-off scan of a sideways board",
+      () =>
+        readFileSync(join(SITE, "cutoffboard", "index.html"), "utf8").replace(
+          "<title>",
+          "<script>const held=[];window.requestAnimationFrame=(draw)=>held.push(draw)</script><title>",
+        ),
+      "the cut-off check",
+    ],
+    [
+      "stops answering just after a press ends that press",
+      () => `<h1>Team</h1><button onclick="setTimeout(()=>{for(;;);},20)">Save</button>`,
+      'the press of "Save"',
+    ],
+  ] as const) {
+    test(`a page that ${what} at the limit: one line, exit 1, and the route beside it is checked as usual`, async () => {
+      const r = await run(
+        { html: (_n, route) => (route === "/stuck" ? html() : TWO) },
+        (base) => [MODULE, base, "/stuck /sound"],
+        LIMIT,
+      );
+      assert.equal(r.rc, 1, r.out + r.err);
+      const line = `INTERACTION /stuck unloadable the page had not answered ${why} 15 s after its load began, so it was not checked`;
+      assert.deepEqual(unloadable(r.out), [line], r.out);
+      assert.equal(r.loads["/sound"], 6, "the route beside it is checked whole");
+    });
+  }
+
+  for (const [what, beside, pressed] of [
+    ["alone", "", 1],
+    ["beside a working one", `<button onclick="this.textContent='Saving'">A</button>`, 2],
+  ] as const) {
+    test(`a placeholder button ${what}, replaced ten times a second for 3 s: the dead Save drawn after it is found at the first look`, async () => {
+      const r = await run({
+        html: () =>
+          `<h1>Team</h1>${beside}<main id="m"></main><script>const m=document.getElementById("m");let n=0;` +
+          `const t=setInterval(()=>{m.innerHTML=++n<30?"<button disabled>"+["Load","Wait"][n%2]+"</button>":"<button>Save</button>";` +
+          `if(n===30)clearInterval(t)},100)</script>`,
+      });
+      assert.equal(r.rc, 9, r.out + r.err);
+      assert.match(r.out, /^INTERACTION \/ no-feedback "Save" changed nothing on screen/m);
+      assert.ok(r.out.endsWith(summary(pressed, pressed, 1)), r.out);
+      assert.deepEqual(r.loads, { "/": 4 + pressed });
+    });
+  }
+  test("a button whose label never stops changing is text: judged, not failed at the limit", async () => {
+    const r = await run(
+      {
+        html: () =>
+          `<h1>Code</h1><button id="b" onclick="document.body.append('Sent')">Resend in 59</button>` +
+          `<script>let n=0;setInterval(()=>{b.textContent="Resend in "+(10+n++%50)},100)</script>`,
+      },
+      undefined,
+      LIMIT,
+    );
+    assert.deepEqual([r.rc, r.loads], [0, { "/": 5 }], r.out + r.err);
+  });
+
+  test("buttons drawn 3 s late with nothing loading, on the first list's load only: both are pressed", async () => {
+    const r = await run({ html: (n) => shell(`<script>setTimeout(()=>{${DRAW}},${n === 3 ? 3_000 : 0})</script>`) });
+    assert.deepEqual([r.rc, r.out], [0, summary(2, 2)], r.err);
+  });
+  test("a dead button drawn 1.5 s late with nothing loading, on every load: it is pressed and reported", async () => {
+    const dead = `document.getElementById("m").innerHTML="<h1>Team</h1><button>Save</button>";`;
+    const r = await run({ html: () => shell(`<script>setTimeout(()=>{${dead}},1500)</script>`) });
+    assert.equal(r.rc, 9, r.out + r.err);
+    assert.match(r.out, /^INTERACTION \/ no-feedback "Save" changed nothing on screen/m);
+    assert.ok(r.out.endsWith(summary(1, 1, 1)), r.out);
+    assert.deepEqual(r.loads, { "/": 6 });
+  });
+  test("a button drawn 1.5 s late on every load, under a link at a phone's width: the covered check sees it", async () => {
+    const late =
+      `<meta name="viewport" content="width=device-width"><style>#over{display:none}@media(max-width:400px){#over{display:block;position:fixed;inset:0;background:#fff}}</style>` +
+      `<button onclick="this.textContent='Saving'">Save</button><a id="over" href="#more">More</a>`;
+    const r = await run({
+      html: () =>
+        shell(`<script>setTimeout(()=>{document.getElementById("m").innerHTML=${JSON.stringify(late)}},1500)</script>`),
+    });
+    assert.equal(r.rc, 9, r.out + r.err);
+    assert.match(r.out, /^INTERACTION \/ covered "Save" is under "More"'s hit area at 390 px/m);
+    assert.ok(r.out.endsWith(summary(1, 1, 1)), r.out);
+  });
+  test("a page whose one button is opted out is listed twice and reported once", async () => {
+    const r = await run({ html: () => `<h1>Report</h1>${PRINT}` });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, SKIPPED + summary(0, 0, 0, 1), { "/": 5 }], r.err);
+  });
+  test("a page with no buttons passes, one load more than before", async () => {
+    const r = await run({ html: () => "<h1>Report</h1><p>Nothing to press.</p>" });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(0, 0), { "/": 5 }], r.err);
+  });
+  test("an image and a frame's own data that never answer are not waited for", async () => {
+    const r = await run({
+      html: (n) =>
+        `<h1>Book</h1><button onclick="this.textContent='Saving'">A</button><img alt="" src="${file("img", n)}">` +
+        `<iframe src="${file("frame", n)}"></iframe>`,
+      files: {
+        img: () => "never",
+        frame: (n) => ({ type: "text/html", body: `<p>Times</p><script>fetch("${file("times", n)}")</script>` }),
+        times: () => "never",
+      },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(1, 1), { "/": 5 }], r.err);
+    // The press's load: both were still open when its page closed, after the wait for stillness.
+    for (const name of ["img", "times"]) {
+      const a = r.asked.find((x) => x.name === name && x.n === 4);
+      assert.ok(a !== undefined && a.ended - a.at >= 1_000, `${name} stayed open: ${JSON.stringify(a)}`);
+    }
+  });
+  test("text that never stops: judged 8 s after the last file, however late that file was", async () => {
+    const r = await run({
+      html: (n) => shell(`<p id="t"></p><script>setInterval(()=>{t.append("x")},100)</script>${importing("app", n)}`),
+      files: { app: (n) => js(n === 3 ? 12_000 : 0)() },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+    // Each load after the blank check's ends when the next begins. The browser hears of an answer just after it is sent.
+    for (const a of r.asked.filter((x) => x.n > 1)) {
+      const judged = (r.times[a.n] ?? 0) - a.ended;
+      assert.ok(judged >= 7_900, `load ${a.n} was judged ${judged} ms after its last file`);
+    }
+  });
+  test("a script answered 404 and one whose connection drops have finished", async () => {
+    const r = await run({
+      html: (n) =>
+        `<button onclick="this.textContent='Saving'">A</button><script src="${file("gone", n)}"></script>` +
+        `<script src="${file("dropped", n)}"></script>`,
+      files: { gone: () => ({ status: 404 }), dropped: () => "drop" },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(1, 1), { "/": 5 }], r.err);
+  });
+  test("a script that asks for another half a second after it arrives: the second is waited for too", async () => {
+    const r = await run({
+      html: (n) => shell(importing("first", n)),
+      files: {
+        first: (n) => ({ type: JS, body: `setTimeout(()=>import("${file("app", n)}"),500)` }),
+        app: js(3_000),
+      },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+  });
+  test("a page that sends itself elsewhere with a request still open: the page it lands on is judged at once", async () => {
+    // The browser never says how the old page's request ended.
+    const away = (n: number) =>
+      `<script>fetch("${file("never", n)}");import("${file("never", n)}");setTimeout(()=>location.replace("/there"),300)</script>`;
+    const r = await run(
+      { html: (n, route) => (route === "/there" ? TWO : shell(away(n))), files: { never: () => "never" } },
+      undefined,
+      LIMIT,
+    );
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6, "/there": 6 }], r.err);
+  });
+  test("a page that only changes its address while its data loads is still waited for", async () => {
+    const r = await run({
+      html: (n) =>
+        shell(
+          `<script>fetch("${file("data", n)}").then(()=>{${DRAW}});setTimeout(()=>history.pushState({},"","/#here"),300)</script>`,
+        ),
+      files: { data: () => ({ ms: 3_000 }) },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+  });
+  test("a page that asks for a file on its way out: only the page it lands on is waited for", async () => {
+    // The keepalive request starts after the move to /there does, and still belongs to the page being left.
+    const away = (n: number) =>
+      `<script>location.replace("/there");setTimeout(()=>fetch("${file("never", n)}",{keepalive:true}),200)</script>`;
+    const r = await run(
+      {
+        html: (n, route) => (route === "/there" ? TWO : shell(away(n))),
+        htmlMs: (_n, route) => (route === "/there" ? 800 : 0),
+        files: { never: () => "never" },
+      },
+      undefined,
+      LIMIT,
+    );
+    assert.deepEqual([r.rc, r.out], [0, summary(2, 2)], r.err);
+    assert.ok(r.asked.length > 0, "the old page asked for its file");
+  });
+  test("a page that changes its address while a move it never makes is pending is still waited for", async () => {
+    const r = await run({
+      html: (n) =>
+        shell(
+          `<script>fetch("${file("data", n)}").then(()=>{${DRAW}});setTimeout(()=>{location.href="${file("nowhere", n)}"},100);` +
+            `setTimeout(()=>history.replaceState({},"","/#here"),400)</script>`,
+        ),
+      files: { data: () => ({ ms: 4_000 }), nowhere: () => ({ ms: 1_000, status: 204 }) },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+  });
+  test("a request that comes and goes inside one look starts the wait again", async () => {
+    // The look that would have been the last still one reads the page, then a whole request passes before it answers.
+    // Chrome reports the request's end only after the look, so the look finds it open.
+    const during = (n: number) =>
+      `<script>const real=document.querySelectorAll.bind(document);let looks=0;document.querySelectorAll=(s)=>{const seen=real(s);` +
+      `if(++looks===7){const x=new XMLHttpRequest();x.open("GET","${file("data", n)}",false);x.send();for(const t=Date.now();Date.now()-t<200;);setTimeout(()=>{${DRAW}},600)}` +
+      `return seen}</script>`;
+    const r = await run({
+      html: (n) => shell(n === 3 ? during(n) : `<script>${DRAW}</script>`),
+      files: { data: () => ({}) },
+    });
+    // Six loads: the first list, load 3, found both, with no second look.
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+    assert.equal(r.asked.length, 1);
+  });
+  test("a page whose HTML comes just before the limit is not judged after it", async () => {
+    const r = await run({ html: () => TWO, htmlMs: () => 14_500 }, undefined, LIMIT);
+    assert.equal(r.rc, 1, r.err);
+    assert.match(r.out, stuckLine("/", "http://127\\.0\\.0\\.1:\\d+/"));
+    assert.deepEqual(r.loads, { "/": 1 });
+  });
+  test("a page that polls every 3 s is judged between two polls", async () => {
+    const r = await run({
+      html: (n) => `${TWO}<script>setInterval(()=>fetch("${file("poll", n)}"),3000)</script>`,
+      files: { poll: () => ({}) },
+    });
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+  });
+  test("a page that polls without a pause fails, naming the address it keeps asking", async () => {
+    const r = await run(
+      {
+        html: (n) => `${TWO}<script>const ask=()=>fetch("${file("poll", n)}").then(ask);ask()</script>`,
+        files: { poll: () => ({ ms: 100 }) },
+      },
+      undefined,
+      LIMIT,
+    );
+    assert.equal(r.rc, 1, r.err);
+    assert.match(r.out, stuckLine("/", "/f/poll\\?n=2"));
+  });
+  test("a request that comes and goes between two looks starts the wait again", async () => {
+    const late = (n: number) =>
+      `<script>setTimeout(()=>fetch("${file("data", n)}").then(()=>setTimeout(()=>{${DRAW}},600)),1100)</script>`;
+    const r = await run({ html: (n) => shell(late(n)), files: { data: () => ({ ms: 10 }) } });
+    // Six loads: the first list found both, with no second look.
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+  });
+  test("buttons that never stop changing fail at the limit, with a line that says so", async () => {
+    const r = await run(
+      {
+        html: () =>
+          `<main id="m">${TWO}</main><script>setInterval(()=>m.append(document.createElement("button")),100)</script>`,
+      },
+      undefined,
+      LIMIT,
+    );
+    assert.equal(r.rc, 1, r.err);
+    assert.match(r.out, stuckLine("/", "its buttons kept changing"));
+    assert.ok(r.out.endsWith(summary(0, 0, 1)), r.out);
+  });
+  test("the network cut on the second look: that look alone is done again", async () => {
+    const r = await run(
+      {
+        html: (n) =>
+          `<h1>Report</h1><button data-qa-feedback="opens a print dialog">Print ${n}</button><script src="${file("app", n)}"></script>`,
+        files: { app: (n) => (n === 4 ? "cut" : { type: JS, body: "" }) },
+      },
+      undefined,
+      { NETWORK_CUT_TEST_ERROR: "net::ERR_CONTENT_LENGTH_MISMATCH", NETWORK_CUT_TEST_WAITS_MS: "0,0,0" },
+    );
+    const line = `SKIPPED / "Print 5" opens a print dialog\n`;
+    assert.deepEqual([r.rc, r.out, r.loads], [0, line + summary(0, 0, 0, 1), { "/": 6 }], r.err);
+  });
+  test("a page that finishes at once never waits to the limit: its whole run ends inside one", async () => {
+    const started = Date.now();
+    const r = await run({ html: (n) => shell(`<script src="${file("app", n)}"></script>`), files: { app: js() } });
+    const took = Date.now() - started;
+    assert.deepEqual([r.rc, r.out, r.loads], [0, summary(2, 2), { "/": 6 }], r.err);
+    assert.ok(took < 90_000, `six loads took ${took} ms`);
   });
 });
 

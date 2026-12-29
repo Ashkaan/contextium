@@ -7,8 +7,8 @@ Node start per call); the scaffold writes TypeScript, and a bash hook is
 written by hand. A
 PreToolUse/PostToolUse hook is the one shape with a register step: it fires from
 nothing until it is wired into a harness's hook manifest. A check is not wired
-here — one that must block is a close gate in
-`.agents/skills/close/scripts/land.ts`.
+here — one that must block, and meets the admission rule in Step 5, is a close
+gate in `.agents/skills/close/scripts/land.ts`.
 
 ## Step 1 — resolve shape
 
@@ -97,4 +97,4 @@ it.
 
 After wiring, re-run `verify.ts hook` — the "not wired" WARN should be gone. If you intentionally leave it unwired, the WARN is non-blocking but the hook will never fire.
 
-A check has no register step here. A check that must block becomes a close gate: `.agents/skills/close/scripts/land.ts` runs it with `--since origin/<trunk>` when a predicate over the branch's changed paths says its inputs moved, and refuses the close on a red result. A check no gate calls runs only by hand from the workbench root; say so where it is documented, because an automation nobody can see cannot be trusted.
+A check has no register step here. **The admission rule:** a check becomes a close gate only when it must block and it has caught a real problem recently, prevents lost work, or the user asked for it. Every gate costs every close its run time and its false alarms, so one that never catches anything goes. `.agents/skills/close/scripts/land.ts` then runs it once, on the merged tree, with `--since <merge base>` unless the gate names other arguments, when a predicate over the branch's changed paths says its inputs moved, and refuses the close on a red result. A check no gate calls runs only by hand from the workbench root; say so where it is documented, because an automation nobody can see cannot be trusted.

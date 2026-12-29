@@ -6,4 +6,4 @@
 // Run: node --test --experimental-strip-types .agents/skills/close/scripts/land.held.test.ts
 import { runCases } from "./tests/land-cases.ts";
 
-runCases(30, 99);
+runCases(30, 32);

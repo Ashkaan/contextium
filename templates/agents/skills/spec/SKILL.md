@@ -1,14 +1,14 @@
 ---
 name: spec
-description: Writes the spec folder for each designed roadmap row, has it audited, and closes. Use when /project hands over a design, or when work in progress turns out to need a SPEC.
+description: Writes and audits specs for designed roadmap rows or contained build requests with settled outcomes, then closes.
 allowed-tools: "Bash(.agents/skills/close/scripts/*:*) Bash(.agents/skills/spec-audit/scripts/*:*) Read Edit Write Skill Task"
 metadata:
-  peers: ".agents/skills/project/SKILL.md .agents/skills/spec-audit/SKILL.md .agents/skills/close/references/auto-close-gate.md .agents/skills/spec/references/templates/SOURCE.md .agents/skills/project/references/templates/ROADMAP.md .agents/skills/close/scripts/roadmap.ts"
+  peers: ".agents/skills/project/SKILL.md .agents/skills/spec-audit/SKILL.md .agents/skills/close/references/auto-close-gate.md .agents/skills/spec/references/templates/SOURCE.md .agents/skills/project/references/templates/README.md .agents/skills/project/references/templates/ROADMAP.md .agents/skills/close/scripts/roadmap.ts .agents/skills/close/scripts/rows-taken.ts"
 ---
 
 # /spec — write the SPEC
 
-`/spec` is the **SPEC-writing half of the Think verb**. `/project` does the thinking — goal-alignment, context-load, explore, design, row split, categorize — then hands the design to `/spec`, which writes one spec folder per designed roadmap row, gets each machine-audited, and auto-closes. Breaking it out means a SPEC can be produced ANY time one is needed: inside a full `/project` think flow, OR ad-hoc when work-in-progress turns out to need one in the moment.
+`/spec` writes one spec folder per roadmap row, gets it machine-audited, and auto-closes. It takes a design from `/project` or starts at the ad hoc entry below.
 
 ## Critical
 
@@ -18,6 +18,43 @@ metadata:
 - **Auto-close is the tail.** `step-3-auto-close` invokes `/close` itself on clean completion per the shared SSOT (`close/references/auto-close-gate.md`). The user does not type `/close`.
 - **Fresh-context boundary preserved.** `/spec`'s auto-close ENDS the session. The close prints each ready row's `/implement <slug> <row>` command, and the user runs it in a fresh session — `/spec` does NOT roll into `/implement`.
 - **Credentials in the SPEC must resolve to a named secret-store item + field.** "From the key or whatever app Y uses" is a `AGENTS.md § Standards → Read before asserting` violation — resolve the item's name + field (and its id, where the store has one) during the design (in `/project`'s explore step) and cite it explicitly. `/spec` writes what the design resolved; it does not paper over a gap. Nor does it write a task for the user's hands — a sign-in, a key, a console click: the planning session already took it (`.agents/skills/project/SKILL.md` § Critical), and a design that left one is handed back to `/project`, not written.
+
+## Ad hoc entry
+
+Use this entry when the user has asked for a contained change that needs a spec,
+their instructions settle the desired behavior, and they give enough information
+to state an observable acceptance criterion.
+Read the current entry point, callers and tests. Resolve routine technical
+choices. Apply the [credential check in `/project` Explore](../project/SKILL.md#think-step-2-explore--find-the-patterns-and-the-primitives)
+when the change needs a credential. Use
+`/project` when the outcome or scope still needs the user's agreement. When release
+clearance still needs a decision, use the production choices in
+[`/project`'s goal-alignment step](../project/SKILL.md#think-step-0-goal-alignment--agree-on-the-goal--simplest-shape)
+with the change and destination named. Carry forward the applicable release
+decision or standing authorization, including a request to see the tested
+change first. Step 1 below records it when filling `## Clarifications`.
+
+Find the owning project and apply its row-split rule in step 4 below. Before
+editing an existing open row or its spec, read its current state and run
+`node --experimental-strip-types .agents/skills/close/scripts/rows-taken.ts <project-folder>`.
+It answers in T3 Code; elsewhere, ask the user whether another session holds the
+row when its status is `in-progress`. Resolve a warning that prevents
+determining this row's owner before editing.
+
+- **Held row.** Stop this spec flow before writing, auditing or closing the
+  amendment. Give the session that holds it the user's exact request and any
+  applicable release decision: in T3 Code read that thread and send it there,
+  elsewhere hand the user the text to paste. Verify that the owner accepts the
+  amendment into its spec, tasks and audit before it closes the row. If the row
+  lands first, re-read what landed and apply the row-split rule to any behavior
+  still owed.
+- **Planned row, no holder.** Amend its spec folder here. The amended spec is
+  audited and landed like a new one before the row is built.
+
+If no project owns the outcome, use steps 1–3 of `/project` § Create for the
+folder and README. Fill `ROADMAP.md` from the template in step 4 below with one
+row, R1, then write and audit its spec here. Work too small to need a spec needs
+no project either: make the change and close.
 
 ## step-1-write-spec — write the spec folders
 
@@ -29,7 +66,7 @@ by spec-kit (the templates and their provenance are
 |---|---|---|
 | `spec.md` | [templates/spec.md](references/templates/spec.md) | `**Input**` — the user's words VERBATIM; `## Clarifications` — how we read them and the grill's ledger; User Scenarios, Edge Cases, Requirements, Success Criteria — the behavior contract |
 | `plan.md` | [templates/plan.md](references/templates/plan.md) | Simplest shape, Technical Context, Inputs / Outputs + Data sourcing, Patterns to follow, Failure modes, Validation Commands |
-| `tasks.md` | [templates/tasks.md](references/templates/tasks.md) | the task lines `/implement` executes, test tasks included — they are the E2E walk |
+| `tasks.md` | [templates/tasks.md](references/templates/tasks.md) | the task lines `/implement` executes, test tasks included, and the one `e2e-walk` block that is the E2E walk |
 | `research.md` | [templates/research.md](references/templates/research.md) | what was looked up, with sources |
 
 `report.md` is written into the same folder later, by `/implement`.
@@ -46,7 +83,7 @@ once that result exists (`.agents/skills/project/SKILL.md` § think-step-3.6-row
    print every earlier build's `## Not built` section (nothing printed: none):
 
    ```bash
-   find <project-folder> -path '*/specs/*/report.md' -exec awk '/^## /{p=($0=="## Not built")} p{print FILENAME": "$0}' {} +
+   find <project-folder> -path '*/specs/*/report.md' -exec awk '/^## /{p=($(0)=="## Not built")} p{print FILENAME": "$(0)}' {} +
    ```
 
    Fold each line that bears on this row into its spec, and list each one
@@ -59,16 +96,38 @@ once that result exists (`.agents/skills/project/SKILL.md` § think-step-3.6-row
 2. **Fill the four files from the templates.** Delete the template's
    instructions where they are answered; `N/A — brief reason` is valid for a
    section the work genuinely lacks, except `**Input**`, `## Clarifications` and
-   `### Simplest shape`, which are never removed. The grill ledger goes under
+   `### Simplest shape`, which are never removed. Delete the template's
+   `**Status**: Draft` line from spec.md with its blank line: a spec's state is
+   report.md's `spec-status:`. The grill ledger goes under
    `## Clarifications` → `### Session YYYY-MM-DD`, one row per decision,
-   including the ones adopted without asking. An ad-hoc spec with no grill says
-   `N/A — no grill (ad-hoc spec)` there.
+   including the ones adopted without asking. Apply the release ledger and
+   tested-candidate pause instructions in
+   [`/project`'s goal-alignment step](../project/SKILL.md#think-step-0-goal-alignment--agree-on-the-goal--simplest-shape)
+   even for ad hoc work. When the user wants to see the tested candidate first,
+   put a task in `tasks.md` to show the tested candidate and wait for approval
+   before invoking `/close` for the production push. Use
+   `N/A — no grill (ad-hoc spec)` only when there are no decisions to record.
+   For `### Roadmap dependencies`, start each bullet with the exact entry from
+   the row's `Depends on`, including the project slug for a cross-project entry.
+   Follow it with the output or completed outcome this row needs, using the
+   handoff or the ad hoc design context. Apply step 3 to an actual dependency
+   whose output remains unresolved and name that dependency in the question.
+   When the work adds or changes a call or wait across a service or process
+   boundary, use the Failure modes table in `plan.md` to name each credible
+   failure of that changed path and the observable response. Link each to the
+   test task in `tasks.md` that exercises the failure at the caller, citing an
+   existing test there when it already proves the response. Tell `/implement`
+   to run each new test and observe the failure before fixing it. For example,
+   if a launcher waits on a credential lookup, simulate a hung child process
+   and assert the child is gone and the launcher exits by its deadline.
 3. **Leave open items open.** Anything not settled is written in place as
    `[NEEDS CLARIFICATION: <the question>]`. That is not a failure of the spec:
    `.agents/skills/close/scripts/open-clarifications.ts` finds it, `/implement` refuses to
    start while one remains, and the project routes back to `/project` to settle
    it.
-4. **The roadmap row.** A row is an outcome the user would notice; before adding
+4. **The roadmap row.** For ad hoc work, clear the ownership check in
+   [Ad hoc entry](#ad-hoc-entry) before changing the row or spec. A row is an
+   outcome the user would notice; before adding
    one, apply `.agents/skills/project/SKILL.md` § think-step-3.6-row-split's test, and
    put work inside an open row's outcome into that row's spec instead. With no
    `ROADMAP.md` in the project, create it from
@@ -168,9 +227,14 @@ matched to the row case-insensitively. These are the same lines
 
 `/project <slug>` runs the think flow through design + row split + categorize, then its `think-step-4-dispatch-spec` invokes `/spec` with two designed rows, R1 and R2 (R2 depends on R1). `step-1` creates `ROADMAP.md` from the template with those two rows, writes `specs/001-foundation/` and `specs/002-sync/`, and runs `roadmap.ts --set` for each, then `--sync-next`. `step-2` dispatches `/spec-audit` on each folder and folds its findings. `step-3` sees no outstanding decision and an open auto-close gate, then runs `/close`, which commits + pushes and prints one block, `/implement <slug> r1` — R2 is not ready until R1 is done. The planning session ends; the user runs that command in a fresh session.
 
-### Example 2 — ad-hoc mid-session SPEC
+### Example 2 — ad hoc SPEC
 
-Working together, it turns out a small change needs a spec. `/spec "<scope hint>"` reads the design context already in session (lighter than a full think flow), applies the row-split outcome test (`.agents/skills/project/SKILL.md` § think-step-3.6-row-split) — work inside an open row's outcome, its review or QA findings included, goes into that row's spec instead, and only a new outcome the user would notice gets a row — then adds that row to the project's `ROADMAP.md` (creating it from the template if absent), writes that row's `specs/NNN-name/` folder with `## Clarifications` reading `N/A — no grill (ad-hoc spec)`, audits it, auto-closes. No `/project` think flow required.
+Working together, the user gives the exact subject line and body the reminder
+email should use. The session reads the draft formatter and its tests, finds the
+owning project, and uses `/spec` to add the outcome to its roadmap. The audited
+spec asks the build to prove that the preview returns the requested subject and
+the personalized body. No `/project` think flow is required, because the
+outcome is already settled.
 
 ### Example 3 — spirit DRIFT halts auto-close
 

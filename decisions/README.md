@@ -100,9 +100,9 @@ touches stays proposed.
 ## The check
 
 `.agents/checks/check-decision-records.ts` holds every record to this format,
-and `/close` runs it on the records a close is about to commit — `land.ts`
-calls it with `--since origin/<trunk>` before its commit — so a violation
-refuses the close. Each violation names its part:
+and `/close` runs it once, after its commit and before the push, on the records
+the merged tree changes, so a violation refuses the close. Each violation names
+its part:
 
 | Part | Rejects |
 |---|---|

@@ -12,11 +12,22 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUT = join(HERE, "detect-stage.ts");
@@ -55,7 +66,7 @@ function exec(p: string, env: Record<string, string> = {}): { out: string; rc: n
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT, p], {
     encoding: "utf8",
     env: { ...baseEnv, ...env },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { out: r.stdout.replace(/\n+$/, ""), rc: r.status };
@@ -69,6 +80,24 @@ function field(p: string, name: string, env: Record<string, string> = {}): strin
     .map((l) => l.slice(name.length + 1).replace(/^ /, ""))
     .join("\n");
 }
+
+// ── The stages SKILL.md routes ────────────────────────────────────────────
+// A stage SKILL.md routes that the detector never prints, or prints and SKILL.md
+// never routes, goes unnoticed. Each list must name exactly what is emitted.
+test("SKILL.md names only the stages the detector emits", () => {
+  const src = readFileSync(SUT, "utf8");
+  const emitted = [...src.matchAll(/STAGE = "([a-z-]+)"|^ {4}case "(monitor|blocked|completed)":/gm)]
+    .map((m) => m[1] ?? m[2] ?? "")
+    .filter((s, i, all) => all.indexOf(s) === i)
+    .sort();
+  assert.equal(emitted.length, 10, `stages read from the detector: ${emitted.join(", ")}`);
+  const skill = readFileSync(join(HERE, "..", "SKILL.md"), "utf8");
+  const table = skill.slice(skill.indexOf("| Detected stage |"), skill.indexOf("### Every SPEC reported"));
+  const routed = [...table.matchAll(/^\| \*\*([a-z-]+)\*\* \|/gm)].map((m) => m[1] ?? "").sort();
+  assert.deepEqual(routed, emitted, "SKILL.md routing table");
+  const reference = (/`stage: ([a-z|\\-]+)`/.exec(skill)?.[1] ?? "").split("\\|").sort();
+  assert.deepEqual(reference, emitted, "SKILL.md command reference");
+});
 
 // ── No ROADMAP.md ────────────────────────────────────────────────────────
 // The layout before ROADMAP.md is retired: an
@@ -180,6 +209,24 @@ test("plan-row and manual-row name the first of each kind, even behind a row to 
   // Nothing but the build: both lanes empty.
   roadmap(p, "| R1 | a | i | s | — | planned | `specs/001-a/` |");
   assert.equal(`${field(p, "plan-row")}|${field(p, "manual-row")}`, "|", "no planning or manual row prints both empty");
+});
+
+test("a complete spec whose row was reworded afterwards goes back to planning", () => {
+  const p = mk("rm-reworded", "active");
+  roadmap(
+    p,
+    "| R1 | a | export as CSV | s | — | in-progress | `specs/001-a/` |",
+    "| R2 | b | import too | s | — | planned | `specs/002-b/` |",
+  );
+  touch(`${p}/specs/001-a/spec.md`, "# spec\n\n[NEEDS CLARIFICATION: R1's Intent was reworded after its build.]\n");
+  touch(`${p}/specs/001-a/report.md`, "---\nspec: 001-a\nspec-status: complete\n---\n");
+  touch(`${p}/specs/002-b/spec.md`, "# spec\n");
+  touch(`${p}/specs/002-b/report.md`, "---\nspec: 002-b\nspec-status: complete\n---\n");
+  assert.equal(
+    ["stage", "next-row", "plan-row", "plan-rows"].map((f) => field(p, f)).join("|"),
+    "ready-to-close|R2|R1|R1",
+    "the marked row is planned again; the unmarked complete one still goes to its close",
+  );
 });
 
 // The plan lane, once open, designs every row owed
@@ -575,7 +622,7 @@ test("a crashed rows-taken helper routes as without it, and says so on stderr", 
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT, p], {
     encoding: "utf8",
     env: { ...baseEnv, ...env },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.match(r.stdout, /^stage: ready-to-implement$/m);
   assert.match(r.stdout, /^next-row: R2$/m);
@@ -646,8 +693,7 @@ test("a held row after the next free one is still printed", () => {
 });
 
 // ── behindMain, the one freshness check ─────
-// open-active imports it to check every folder of a close's set; detect-stage's
-// own behind-main line calls it too.
+// detect-stage's behind-main line is this count.
 test("behindMain: files origin/main changed in a folder after HEAD; a folder only main has counts", async () => {
   const { behindMain } = await import("./detect-stage.ts");
   const repo = mkdtempSync(join(tmpdir(), "detect-stage-behind-"));

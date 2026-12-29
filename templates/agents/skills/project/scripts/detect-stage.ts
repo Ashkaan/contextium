@@ -105,8 +105,7 @@
 // this tree, but `behind-main:` tells the caller to merge origin/main and ask
 // again before acting on it. No fetch: every worktree shares one set of refs,
 // and each landing's push moves origin/main for all of them. The check is the
-// exported behindMain(), which open-active.ts also runs over every folder of a
-// close's set.
+// exported behindMain().
 //
 // Exit code: 0 always (1 when no path is given or the write root cannot be
 // resolved).
@@ -155,8 +154,7 @@ function enterWriteRoot(): void {
  * when it is current. A folder this checkout lacks but origin/main has counts
  * as behind (its files are all changes). A failing git call reads 0, as it
  * always has here. -z, counted as NUL records: one changed file is one record
- * whatever its name. Exported for open-active.ts, which checks every folder of
- * a close's set with it, so the rule lives once.
+ * whatever its name. Exported for the suite, which checks the count itself.
  */
 export function behindMain(folder: string, cwd: string = process.cwd()): number {
   const behind = spawnSync("git", ["diff", "-z", "--name-only", "HEAD...refs/remotes/origin/main", "--", folder], {
@@ -370,20 +368,25 @@ async function main(): Promise<void> {
           continue;
         }
         const st = specStateOf(sub);
-        if (st === "complete") {
-          // Reported complete, row not yet done: the close did not finish.
-          if (isReady && closeRow === "") closeRow = id;
-          continue;
-        }
-        if (st !== "none" && st !== "partial") {
+        if (st !== "none" && st !== "partial" && st !== "complete") {
           // The row names a spec that is not on disk: nothing to build.
           planRows.push(id);
           if (isReady && planRow === "") planRow = id;
           continue;
         }
-        if (runTs(join(CLOSE_SCRIPTS, "open-clarifications.ts"), [`${PROJECT_PATH}/${sub}`]).status !== 0) {
+        const marked = runTs(join(CLOSE_SCRIPTS, "open-clarifications.ts"), [`${PROJECT_PATH}/${sub}`]).status;
+        // An open question sends the row back to planning, even past a
+        // complete report: a row reworded after its build carries one. A spec
+        // owed work whose markers cannot be read is planned too; a complete
+        // one still goes to its close.
+        if (marked === 1 || (marked !== 0 && st !== "complete")) {
           planRows.push(id);
           if (isReady && planRow === "") planRow = id;
+          continue;
+        }
+        if (st === "complete") {
+          // Reported complete, row not yet done: the close did not finish.
+          if (isReady && closeRow === "") closeRow = id;
           continue;
         }
         if (!isReady || buildRow !== "") continue;

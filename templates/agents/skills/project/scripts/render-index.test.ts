@@ -14,8 +14,11 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { clockFlag } from "../../../packages/test-clock/test-clock.ts";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUT = join(HERE, "render-index.ts");
@@ -30,11 +33,17 @@ delete baseEnv.CLAUDE_SESSION_ID;
 delete baseEnv.CLAUDE_CODE_SESSION_ID;
 delete baseEnv.CONTEXT_CODE_REPO;
 delete baseEnv.CONTEXT_WRITE_ROOT;
+// One instant for the test and every program it launches, check-staleness.ts
+// included: render-index.ts launches that one itself, so the pin travels in
+// NODE_OPTIONS, which it inherits, so no run can straddle midnight between
+// the test's dates and the scan's.
+const NOW = "2026-12-11T20:00:00.000Z";
+baseEnv.NODE_OPTIONS = [baseEnv.NODE_OPTIONS, clockFlag(NOW)].filter(Boolean).join(" ");
 
 const pad = (n: number): string => String(n).padStart(2, "0");
-/** `date -d "<n> days ago" +%Y-%m-%d`, in the host's zone as the bash suite had it. */
+/** `date -d "<n> days ago" +%Y-%m-%d`, in the host's zone as the bash suite had it, from NOW. */
 function ago(n: number): string {
-  const d = new Date();
+  const d = new Date(NOW);
   d.setDate(d.getDate() - n);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
@@ -70,7 +79,7 @@ function exec(script: string, env: Record<string, string>): Run {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", script], {
     encoding: "utf8",
     env: { ...baseEnv, ...env },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   const strip = (s: string): string => s.replace(/\n+$/, "");
@@ -256,8 +265,10 @@ function readmeAt(root: string, slug: string, body: string): void {
   mkdirSync(d, { recursive: true });
   writeFileSync(join(d, "README.md"), body);
 }
-function gitFixture(): { origin: string; seed: string; wt: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "render-index-git.")));
+function gitFixture(t: TestContext): { origin: string; seed: string; wt: string } {
+  const dir = mkdtempSync(join(tmpdir(), "render-index-git."));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = realpathSync(dir);
   const origin = join(root, "origin.git");
   const seed = join(root, "seed");
   const wt = join(root, "wt");
@@ -279,8 +290,8 @@ const listing = (r: Run): string =>
     .filter((l) => l.startsWith("2026-"))
     .join("|");
 
-test("a status landed on main after the worktree was cut is what the index shows", () => {
-  const fx = gitFixture();
+test("a status landed on main after the worktree was cut is what the index shows", (t) => {
+  const fx = gitFixture(t);
   readmeAt(fx.seed, "landed", "---\nstatus: blocked\n---\n");
   readmeAt(fx.seed, "new-on-main", "---\nstatus: active\n---\n");
   git(fx.seed, "commit", "-q", "-am", "block it");
@@ -296,8 +307,8 @@ test("a status landed on main after the worktree was cut is what the index shows
   );
 });
 
-test("the worktree's own edits — committed, uncommitted, added, deleted — win over main", () => {
-  const fx = gitFixture();
+test("the worktree's own edits — committed, uncommitted, added, deleted — win over main", (t) => {
+  const fx = gitFixture(t);
   readmeAt(fx.seed, "mine", "---\nstatus: completed\n---\n");
   git(fx.seed, "commit", "-q", "-am", "main moves mine too");
   git(fx.seed, "push", "-q", "origin", "main");
@@ -319,8 +330,8 @@ test("the worktree's own edits — committed, uncommitted, added, deleted — wi
 // A folder git would C-quote (`"projects/web/2026-01-01_caf\303\251/README.md"`)
 // is laid over main as it is on disk: quoted, the edit read as missing, so
 // main's copy won and an added project was not listed at all.
-test("the worktree's edits under a folder with an accent win over main", () => {
-  const fx = gitFixture();
+test("the worktree's edits under a folder with an accent win over main", (t) => {
+  const fx = gitFixture(t);
   readmeAt(fx.seed, "café", "---\nstatus: active\n---\n");
   git(fx.seed, "add", "-A");
   git(fx.seed, "commit", "-q", "-m", "add café");
@@ -337,8 +348,8 @@ test("the worktree's edits under a folder with an accent win over main", () => {
   );
 });
 
-test("a lapsed window landed on main reaches the Lapsed block", () => {
-  const fx = gitFixture();
+test("a lapsed window landed on main reaches the Lapsed block", (t) => {
+  const fx = gitFixture(t);
   readmeAt(fx.seed, "watched", `---\nstatus: monitor\nmonitoring-until: ${PAST10}\n---\n`);
   git(fx.seed, "add", "-A");
   git(fx.seed, "commit", "-q", "-m", "watch");
@@ -348,8 +359,8 @@ test("a lapsed window landed on main reaches the Lapsed block", () => {
   assert.match(r.out, new RegExp(`^- web/watched — ended ${PAST10} \\(10 days ago\\)$`, "m"));
 });
 
-test("a fetch that fails renders the last fetched main and says so", () => {
-  const fx = gitFixture();
+test("a fetch that fails renders the last fetched main and says so", (t) => {
+  const fx = gitFixture(t);
   readmeAt(fx.seed, "landed", "---\nstatus: blocked\n---\n");
   git(fx.seed, "commit", "-q", "-am", "block it");
   git(fx.seed, "push", "-q", "origin", "main");
@@ -364,8 +375,8 @@ test("a fetch that fails renders the last fetched main and says so", () => {
 // check-staleness.ts's OVERDUE rows join the lapsed block, so its plan tables
 // are read from main like its READMEs; a plan the worktree deleted is not read
 // back from main, and deleting a plan leaves its project in the index.
-test("a passed dated check on an active project's row is listed with the lapsed windows", () => {
-  const fx = gitFixture();
+test("a passed dated check on an active project's row is listed with the lapsed windows", (t) => {
+  const fx = gitFixture(t);
   const table = (rows: string): string =>
     `# Roadmap\n\n| ID | Sub-feature | Intent | Scope boundary | Depends on | Status | Sub-spec |\n|----|----|----|----|----|----|----|\n${rows}`;
   readmeAt(fx.seed, "court-case", "---\nstatus: active\n---\n");
@@ -389,7 +400,10 @@ test("a passed dated check on an active project's row is listed with the lapsed 
   assert.equal(r.rc, 0, r.err);
   assert.match(
     r.out,
-    new RegExp(`^- web/court-case R2 — check due ${ago(7)} \\(7 days ago\\): read the docket: the clerk's notice$`, "m"),
+    new RegExp(
+      `^- web/court-case R2 — check due ${ago(7)} \\(7 days ago\\): read the docket: the clerk's notice$`,
+      "m",
+    ),
     r.out,
   );
   assert.doesNotMatch(r.out, /web\/mine R1/, "the worktree's deleted plan is not read back from main");

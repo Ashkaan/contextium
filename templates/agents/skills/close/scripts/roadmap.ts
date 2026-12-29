@@ -64,7 +64,8 @@
 //
 // Warnings (exit 0) and errors (exit 1) go to stderr as `roadmap: <message>`.
 // Exit: 0 ok · 1 no ROADMAP.md, malformed table, placeholder row, missing row,
-// row not ready (--check), open rows none of which is ready or blocked
+// row not ready (--check), open rows none of which is ready or blocked, or
+// open rows waiting on each other in a dependency cycle even beside a ready row
 // (--derive, --sync-next), lock timeout, no README (--sync-next) · 2 usage.
 //
 // BYTES, NOT TEXT, ON THE WAY BACK OUT. The bash original was one gawk program
@@ -88,7 +89,8 @@
 // for /project triage, which lists such a row once the day has passed (nothing
 // sets it back to `planned` on its own). listRows(), the list mode in-process,
 // for rows-taken.ts, with each row's dependency results for
-// check-roadmap-decisions.ts, project-status.ts and land.ts. dependsOnEntries()
+// check-roadmap-decisions.ts, project-status.ts and land.ts. cycleRows(), the
+// rows on a dependency cycle, which --derive refuses. dependsOnEntries()
 // and matchProject(), the cell's grammar and the slug-to-folder match.
 // projectFolders(), the folders an entry can name; projectsNaming(), land.ts's
 // resync set; projectsWaitingOn() (waitingOn() over any reader) and
@@ -311,6 +313,17 @@ export function watchDate(status: string): string {
   return m?.[1] !== undefined && calendarDay(m[1]) ? m[1] : "";
 }
 
+/** A dated check and the text following its date. */
+export function datedCheck(status: string): { date: string; what: string } | undefined {
+  const date = watchDate(status);
+  if (date === "") return undefined;
+  const what = trim(status.replace(/^blocked:/i, ""))
+    .slice(date.length)
+    .replace(/^[\s—–:-]+/, "")
+    .trim();
+  return { date, what };
+}
+
 /** The day a `blocked: until YYYY-MM-DD …` wait ends — its date, when that is a
  *  calendar day and no digit follows it — or "". The template's release rule:
  *  until that day the row is a wait like any other, so the project derives
@@ -421,7 +434,7 @@ function parse(
   roadmap: string,
   mode: ParseMode,
   set: SetArgs,
-  out: { text: string; deps?: DepResult[][]; dependsOn?: string[] },
+  out: ParsedRows,
   given?: Buffer,
 ): number {
   try {
@@ -443,8 +456,13 @@ interface Table {
   rfeat: string[];
   rsub: string[];
   rdep: string[];
+  /** Each row's raw `Intent` cell, "" without that column. */
+  rintent: string[];
+  verification: boolean[];
   byid: Map<string, number>;
 }
+
+
 
 /** Status → kind, by the template derivation rule's vocabulary. Exported for
  *  the techs-leftovers lister, which asks whether a row is still open. */
@@ -466,6 +484,8 @@ function readTable(lines: string[]): Table {
   let colSub = 0;
   let colFeat = 0;
   let colDep = 0;
+  let colScope = 0;
+  let colIntent = 0;
   const seen = new Set<string>();
   const rid: string[] = [];
   const rline: number[] = [];
@@ -473,6 +493,8 @@ function readTable(lines: string[]): Table {
   const rfeat: string[] = [];
   const rsub: string[] = [];
   const rdep: string[] = [];
+  const rintent: string[] = [];
+  const verification: boolean[] = [];
   const byid = new Map<string, number>();
 
   for (let idx = 0; idx < lines.length; idx++) {
@@ -485,7 +507,7 @@ function readTable(lines: string[]): Table {
     if (state === "seek-table" && /^[ \t]*\|/.test(line)) {
       hdr = cells(line);
       nh = hdr.length;
-      colId = colStatus = colSub = colFeat = colDep = 0;
+      colId = colStatus = colSub = colFeat = colDep = colScope = colIntent = 0;
       for (let i = 1; i <= nh; i++) {
         const h = (hdr[i - 1] ?? "").toLowerCase();
         if (h === "id") colId = i;
@@ -493,6 +515,8 @@ function readTable(lines: string[]): Table {
         else if (h === "sub-spec") colSub = i;
         else if (h === "sub-feature") colFeat = i;
         else if (h === "depends on") colDep = i;
+        else if (h === "scope boundary") colScope = i;
+        else if (h === "intent") colIntent = i;
       }
       state = colId && colStatus ? "sep" : "skip-table";
       continue;
@@ -527,6 +551,8 @@ function readTable(lines: string[]): Table {
       if (sub === null) fail(`${id}: Sub-spec "${c[colSub - 1] ?? ""}" is not —, manual or specs/NNN-name/`);
       rsub.push(sub);
       rdep.push(colDep ? (c[colDep - 1] ?? "") : "");
+      rintent.push(colIntent ? (c[colIntent - 1] ?? "") : "");
+      verification.push(/^verification only(?::|$)/i.test(c[colScope - 1] ?? ""));
       byid.set(id.toUpperCase(), rid.length - 1);
     }
   }
@@ -535,7 +561,7 @@ function readTable(lines: string[]): Table {
   if (!colId || !colStatus || state === "seek-table" || state === "skip-table") {
     fail("no table under `# Roadmap` with ID and Status columns");
   }
-  return { lines, colStatus, colSub, rid, rline, rstatus, rfeat, rsub, rdep, byid };
+  return { lines, colStatus, colSub, rid, rline, rstatus, rfeat, rsub, rdep, rintent, verification, byid };
 }
 
 // ── Another project's row in Depends on ─────────────────────────────────────
@@ -560,6 +586,56 @@ export function dependsOnEntries(cell: string): DepEntry[] {
     } else entries.push({ text, project: "", domain: "", slug: "", id: text });
   }
   return entries;
+}
+
+/** The nodes that sit on a dependency cycle (a node reaching itself through
+ *  `next`, itself included), in the order `nodes` lists them; [] when there is
+ *  none. Edges to a node outside `nodes` are ignored. Tarjan's strongly
+ *  connected components, iterative so a long chain cannot overflow the stack.
+ *  A caller can run it over several projects' rows at once. */
+export function cycleRows<T>(nodes: T[], next: (n: T) => T[]): T[] {
+  const known = new Set(nodes);
+  const index = new Map<T, number>();
+  const low = new Map<T, number>();
+  const onStack = new Set<T>();
+  const stack: T[] = [];
+  const cyclic = new Set<T>();
+  let counter = 0;
+  for (const start of nodes) {
+    if (index.has(start)) continue;
+    const work: { n: T; out: T[]; i: number }[] = [];
+    const enter = (n: T): void => {
+      index.set(n, counter);
+      low.set(n, counter);
+      counter++;
+      stack.push(n);
+      onStack.add(n);
+      work.push({ n, out: next(n).filter((m) => known.has(m)), i: 0 });
+    };
+    enter(start);
+    while (work.length > 0) {
+      const top = work[work.length - 1] as { n: T; out: T[]; i: number };
+      if (top.i < top.out.length) {
+        const m = top.out[top.i++] as T;
+        if (!index.has(m)) enter(m);
+        else if (onStack.has(m)) low.set(top.n, Math.min(low.get(top.n) ?? 0, index.get(m) ?? 0));
+        continue;
+      }
+      work.pop();
+      const parent = work[work.length - 1];
+      if (parent) low.set(parent.n, Math.min(low.get(parent.n) ?? 0, low.get(top.n) ?? 0));
+      if (low.get(top.n) !== index.get(top.n)) continue;
+      const scc: T[] = [];
+      let m: T | undefined;
+      do {
+        m = stack.pop() as T;
+        onStack.delete(m);
+        scc.push(m);
+      } while (m !== top.n);
+      if (scc.length > 1 || top.out.includes(top.n)) for (const x of scc) cyclic.add(x);
+    }
+  }
+  return nodes.filter((n) => cyclic.has(n));
 }
 
 /** Which of `rels` (`projects/<domain>/<YYYY-MM-DD>_<slug>`) is the project
@@ -732,6 +808,14 @@ function rootAbove(roadmap: string): string | null {
  *  `feature` is the named row's Sub-feature, for a foreign entry that resolved. */
 export type DepResult = DepEntry & { state: "open" | "satisfied" | "unresolved"; feature: string };
 
+type ParsedRows = {
+  text: string;
+  deps?: DepResult[][];
+  dependsOn?: string[];
+  intent?: string[];
+  verification?: boolean[];
+};
+
 /** `--projects-root`, or listRows' option: the folder holding `projects/`.
  *  undefined walks up from the table; null means there is none. */
 let projectsRootOpt: string | null | undefined;
@@ -740,10 +824,10 @@ function parseOrThrow(
   roadmap: string,
   mode: ParseMode,
   set: SetArgs,
-  out: { text: string; deps?: DepResult[][]; dependsOn?: string[] },
+  out: ParsedRows,
   given?: Buffer,
 ): number {
-  const { lines, colStatus, colSub, rid, rline, rstatus, rfeat, rsub, rdep, byid } = readTable(
+  const { lines, colStatus, colSub, rid, rline, rstatus, rfeat, rsub, rdep, rintent, verification, byid } = readTable(
     records(roadmap, given).lines,
   );
 
@@ -757,19 +841,25 @@ function parseOrThrow(
   // Another project's table, read once per folder through readTable; its
   // messages are kept, not printed, and one of them explains a failed read.
   const root = projectsRootOpt === undefined ? rootAbove(roadmap) : projectsRootOpt;
-  const foreign = new Map<string, { kinds: Map<string, { kind: string; feature: string }> } | { why: string }>();
+  // `dep` is the row's raw Depends on cell, which the cycle check follows.
+  type ForeignRow = { kind: string; feature: string; dep: string };
+  const foreign = new Map<string, { kinds: Map<string, ForeignRow> } | { why: string }>();
   const readForeign = (rel: string) => {
     const hit = foreign.get(rel);
     if (hit) return hit;
     const saved = errSink;
     const said: string[] = [];
     errSink = (m) => said.push(m);
-    let got: { kinds: Map<string, { kind: string; feature: string }> } | { why: string };
+    let got: { kinds: Map<string, ForeignRow> } | { why: string };
     try {
       const t = readTable(records(`${root}/${rel}/ROADMAP.md`).lines);
-      const kinds = new Map<string, { kind: string; feature: string }>();
+      const kinds = new Map<string, ForeignRow>();
       t.rid.forEach((id, i) =>
-        kinds.set(id.toUpperCase(), { kind: kindOf(t.rstatus[i] ?? ""), feature: t.rfeat[i] ?? "" }),
+        kinds.set(id.toUpperCase(), {
+          kind: kindOf(t.rstatus[i] ?? ""),
+          feature: t.rfeat[i] ?? "",
+          dep: t.rdep[i] ?? "",
+        }),
       );
       got = { kinds };
     } catch (e) {
@@ -800,7 +890,9 @@ function parseOrThrow(
       if (e.project === "") {
         const at = byid.get(e.id.toUpperCase());
         if (at === undefined) err(`${rid[r]} depends on unknown ${e.text}`);
-        else state = kind[at] === "done" || kind[at] === "closed" ? "satisfied" : "open";
+        // A row whose status does not read is unresolved, as another project's is
+        // below; its own "unknown status" is said above.
+        else if (kind[at] !== "unknown") state = kind[at] === "done" || kind[at] === "closed" ? "satisfied" : "open";
       } else if (root === null) {
         err(
           `${rid[r]} depends on ${e.text}: no projects/ folder above this table to find ${e.project} in — pass --projects-root`,
@@ -840,6 +932,8 @@ function parseOrThrow(
     for (let r = 0; r < nrow; r++) out.text += rowTsv(r);
     out.deps = deps;
     out.dependsOn = rdep;
+    out.intent = rintent;
+    out.verification = verification;
     return 0;
   }
   if (mode === "ready") {
@@ -888,13 +982,73 @@ function parseOrThrow(
       return 0;
     }
     // status, by the template's rule: a ready row → active; else a row blocked
-    // on something that is not a date → blocked; else rows blocked on dates →
-    // monitor, until the earliest; else nothing open (no rows at all included)
-    // → completed.
+    // on something that is not a date → blocked; else work still open behind a
+    // date → blocked, on the earliest dated row that is not a verification
+    // check; else only verification checks → monitor, until the earliest; else
+    // nothing open (no rows at all included) → completed.
     const what = (r: number): string => trim((rstatus[r] ?? "").replace(/^blocked:/i, ""));
     const dated = (r: number): string => watchDate(rstatus[r] ?? "");
     const open: number[] = [];
     for (let r = 0; r < nrow; r++) if (kind[r] !== "done" && kind[r] !== "closed") open.push(r);
+    // A dependency cycle through open rows is refused whether or not another
+    // row is ready: `active` beside a cycle would land, and the rows in it
+    // could then never start. The walk follows every entry —
+    // a local ID, `<slug> <ID>` naming this same table, and other projects'
+    // rows, whose own entries it follows in turn — and reports a cycle only when
+    // a row of this table is on it. Nodes are `<rel>#<ID>`; this table's rel is "".
+    const here = resolve(dirname(roadmap));
+    const relOf = (rel: string): string => (resolve(`${root}/${rel}`) === here ? "" : rel);
+    const rowOf = (key: string): { open: boolean; dep: string } | undefined => {
+      const at = key.lastIndexOf("#");
+      const rel = key.slice(0, at);
+      const id = key.slice(at + 1);
+      if (rel === "") {
+        const r = byid.get(id);
+        return r === undefined ? undefined : { open: kind[r] !== "done" && kind[r] !== "closed", dep: rdep[r] ?? "" };
+      }
+      const t = readForeign(rel);
+      const row = "why" in t ? undefined : t.kinds.get(id);
+      return row === undefined ? undefined : { open: row.kind !== "done" && row.kind !== "closed", dep: row.dep };
+    };
+    const edges = new Map<string, string[]>();
+    const walk: string[] = open.map((r) => `#${(rid[r] ?? "").toUpperCase()}`);
+    const order: string[] = [];
+    while (walk.length > 0) {
+      const key = walk.shift() as string;
+      if (edges.has(key)) continue;
+      const from = key.slice(0, key.lastIndexOf("#"));
+      const out: string[] = [];
+      for (const e of dependsOnEntries(rowOf(key)?.dep ?? "")) {
+        let rel = from;
+        if (e.project !== "") {
+          if (root === null) continue;
+          const found = findProjectFolder(root, e.slug, e.domain);
+          if ("error" in found) continue;
+          rel = relOf(found.rel);
+        }
+        const to = `${rel}#${e.id.toUpperCase()}`;
+        if (rowOf(to)?.open) {
+          out.push(to);
+          walk.push(to);
+        }
+      }
+      edges.set(key, out);
+      order.push(key);
+    }
+    const loop = cycleRows(order, (k) => edges.get(k) ?? []);
+    const label = (k: string): string => {
+      const at = k.lastIndexOf("#");
+      const rel = k.slice(0, at);
+      const id = k.slice(at + 1);
+      if (rel === "") return rid[byid.get(id) ?? -1] ?? id;
+      return `${rel.replace(/^.*\/[0-9]{4}-[0-9]{2}-[0-9]{2}_/, "")} ${id}`;
+    };
+    const inCycle = loop.some((k) => k.startsWith("#")) ? loop.map(label) : [];
+    if (inCycle.length > 0) {
+      fail(
+        `cannot derive status: ${inCycle.join(", ")} open and never ready (a dependency cycle) — fix their Depends on`,
+      );
+    }
     // blocked-on names the wait that ends first — the earliest `blocked: until`
     // date, the day the project reads active again — else the first wait in
     // table order.
@@ -953,8 +1107,42 @@ function parseOrThrow(
           `cannot derive status: ${never.map((r) => rid[r]).join(", ")} open and never ready (a dependency cycle, an unknown status or an unknown Depends on) — give each a status or fix its Depends on`,
         );
       }
-      d.status = "monitor";
-      d.monitoringUntil = cut60(`${dated(watch)} — ${rid[watch]}: `, rfeat[watch] ?? "");
+      // Monitor means the work is done: every open row is a dated check that
+      // finished work holds up. Any other open row (a dated result the project
+      // still needs, or planned work queued behind a watch) is work left, so
+      // the project reads blocked, on the earliest dated row that is not a
+      // verification check, else on the watch the work waits behind.
+      const isCheck = (r: number): boolean => kind[r] === "blocked" && dated(r) !== "" && verification[r] === true;
+      if (open.every(isCheck)) {
+        d.status = "monitor";
+        d.monitoringUntil = cut60(`${dated(watch)} — ${rid[watch]}: `, rfeat[watch] ?? "");
+      } else {
+        let on = -1;
+        for (const r of open) {
+          if (kind[r] !== "blocked" || dated(r) === "" || isCheck(r)) continue;
+          if (on < 0 || dated(r) < dated(on)) on = r;
+        }
+        // Only planned work left, behind checks: name the earliest check that
+        // work actually waits on, through this table's dependencies, never an
+        // unrelated check that happens to come first.
+        if (on < 0) {
+          const behind = new Set<number>();
+          const visit = (r: number): void => {
+            for (const x of deps[r] ?? []) {
+              if (x.project !== "" || x.state !== "open") continue;
+              const at = byid.get(x.id.toUpperCase()) ?? -1;
+              if (at < 0 || behind.has(at)) continue;
+              behind.add(at);
+              visit(at);
+            }
+          };
+          for (const r of open) if (kind[r] === "planned" || kind[r] === "in-progress") visit(r);
+          for (const r of behind) if (isCheck(r) && (on < 0 || dated(r) < dated(on))) on = r;
+        }
+        if (on < 0) on = watch;
+        d.status = "blocked";
+        d.blockedOn = cut60(`${rid[on]}: `, what(on));
+      }
     } else if (open.length === 0) d.status = "completed";
     else {
       fail(
@@ -994,15 +1182,24 @@ function parseOrThrow(
  * Beside each row, index for index: `dependsOn`, its raw `Depends on` cell, and
  * `deps`, each entry resolved — another project's row included, read under
  * `opts.projectsRoot` (the folder holding `projects/`; null for none), else the
- * root above `roadmap`.
+ * root above `roadmap`. `verification` marks verification-only scope for each row,
+ * and `intent` holds its raw `Intent` cell ("" when the table has none).
  */
 export function listRows(
   roadmap: string,
   given?: Buffer,
   opts: { projectsRoot?: string | null } = {},
-): { ok: boolean; rows: string[][]; deps: DepResult[][]; dependsOn: string[]; messages: string[] } {
+): {
+  ok: boolean;
+  rows: string[][];
+  deps: DepResult[][];
+  dependsOn: string[];
+  intent: string[];
+  verification: boolean[];
+  messages: string[];
+} {
   const messages: string[] = [];
-  const out: { text: string; deps?: DepResult[][]; dependsOn?: string[] } = { text: "" };
+  const out: ParsedRows = { text: "" };
   let rc = 1;
   errSink = (m) => messages.push(m);
   projectsRootOpt = opts.projectsRoot;
@@ -1014,12 +1211,46 @@ export function listRows(
     errSink = null;
     projectsRootOpt = undefined;
   }
-  if (rc !== 0) return { ok: false, rows: [], deps: [], dependsOn: [], messages };
+  if (rc !== 0) return { ok: false, rows: [], deps: [], dependsOn: [], intent: [], verification: [], messages };
   const rows = out.text
     .split("\n")
     .filter((l) => l !== "")
     .map((l) => l.split("\t"));
-  return { ok: true, rows, deps: out.deps ?? [], dependsOn: out.dependsOn ?? [], messages };
+  return {
+    ok: true,
+    rows,
+    deps: out.deps ?? [],
+    dependsOn: out.dependsOn ?? [],
+    intent: out.intent ?? [],
+    verification: out.verification ?? [],
+    messages,
+  };
+}
+
+/** Outstanding work and the next dated check for the project index. */
+export function summarizeRows({
+  ok,
+  rows,
+  verification,
+}: ReturnType<typeof listRows>): { outstanding: number; nextCheck: string; verificationOnly: boolean } | undefined {
+  if (!ok) return undefined;
+  const statuses = rows.map(([, status = ""], index) => ({
+    status,
+    kind: kindOf(status),
+    verification: verification[index],
+  }));
+  if (statuses.some(({ kind }) => kind === "unknown")) return undefined;
+  const open = statuses.filter(({ kind }) => kind !== "done" && kind !== "closed");
+  const checks = open.flatMap(({ status, verification }) => {
+    const check = datedCheck(status);
+    return check ? [{ date: check.date, verification }] : [];
+  });
+  const outstanding = open.length - checks.filter(({ verification }) => verification).length;
+  return {
+    outstanding,
+    nextCheck: checks.map(({ date }) => date).sort()[0] ?? "",
+    verificationOnly: open.length > 0 && outstanding === 0,
+  };
 }
 
 async function main(): Promise<void> {

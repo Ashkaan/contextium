@@ -69,7 +69,10 @@
 //   - the worktree root is web:   the root is a target
 //   - shared package, 2 consumers: both consumers
 //   - deleted file:               kept; its app is still a target if it survives
-//   - an app's root AGENTS/CLAUDE/DESIGN/README.md alone: no target, unless
+//   - a test file:                none, unless a page imports it, directly or
+//     through others; then its importers' apps
+//   - an app's root AGENTS/CLAUDE/DESIGN/README.md, or a Markdown record in
+//     its decisions/ folder, alone: no target, unless
 //     a page imports it; then its importers' apps
 //   - a document outside any web app (packages/docs/README.md): its
 //     importers' apps, like a shared module; none when nothing imports it
@@ -79,9 +82,10 @@
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, matchesGlob, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dropCodeExt, dropQuery, importEdges } from "./import-map.ts";
+import { qaServedByPath } from "./lib.ts";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 
 async function main(): Promise<void> {
@@ -186,7 +190,9 @@ async function main(): Promise<void> {
     // base is given, the working-tree edits, and the untracked files git diff
     // cannot see.
     if (BASE) {
-      const diff = git("diff", "-z", "--name-only", BASE);
+      // --no-renames: a page renamed to a test file is the page's removal, and
+      // git's rename detection would name only the test file it became.
+      const diff = git("diff", "-z", "--name-only", "--no-renames", BASE);
       if (diff.status !== 0) {
         halt(
           `qa-targets: --base '${BASE}' does not resolve in this worktree.`,
@@ -201,14 +207,14 @@ async function main(): Promise<void> {
       // would scan the staged set alone and miss an unstaged UI edit.
       const head = git("rev-parse", "--verify", "-q", "HEAD");
       if (head.status === 0) {
-        gitOut += gitRead("git diff --name-only HEAD", "diff", "-z", "--name-only", "HEAD");
+        gitOut += gitRead("git diff --name-only HEAD", "diff", "-z", "--name-only", "--no-renames", "HEAD");
       } else if (head.status === 1) {
         // Unborn: prove the repository itself reads, then take the staged set
         // (against the empty tree) and the unstaged edits on top of it; the
         // untracked files follow below.
         gitRead("git rev-parse --git-dir", "rev-parse", "--git-dir");
-        gitOut += gitRead("git diff --cached --name-only", "diff", "-z", "--cached", "--name-only");
-        gitOut += gitRead("git diff --name-only", "diff", "-z", "--name-only");
+        gitOut += gitRead("git diff --cached --name-only", "diff", "-z", "--cached", "--name-only", "--no-renames");
+        gitOut += gitRead("git diff --name-only", "diff", "-z", "--name-only", "--no-renames");
       } else {
         halt(
           `qa-targets: git rev-parse --verify HEAD failed (exit ${head.status ?? "?"}) — refusing to report 'no UI changed' on a git error:`,
@@ -311,6 +317,58 @@ async function main(): Promise<void> {
   const isAppDoc = (file: string, target: string): boolean =>
     APP_DOCS.has(file.slice(file.lastIndexOf("/") + 1)) && resolve(REPO, parentDir(file)) === target;
 
+  // A Markdown record in the app's own `decisions/` folder is the same kind of
+  // document: read by agents and people, served by no page unless one imports or
+  // loads it. It is left out only when that is plain: no quoted path in the app's
+  // code has a `decisions` folder in it, and no quoted wildcard reaches the
+  // record. Anything else keeps the app, even where the code loads some other
+  // record or only links to a page of that name, because an extra /qa costs time
+  // and a missed one ships unreviewed.
+  const isDecisionRecord = (file: string, target: string): boolean =>
+    file.endsWith(".md") && resolve(REPO, parentDir(file)) === join(target, "decisions") && !mayLoad(file, target);
+
+  function mayLoad(file: string, target: string): boolean {
+    const record = relative(target, resolve(REPO, file));
+    const ls = git("-C", target, "ls-files", "-z", "--cached", "--others", "--exclude-standard");
+    if (ls.status !== 0) halt(`qa-targets: git could not list ${target}: ${ls.stderr.trim()}`);
+    return ls.stdout
+      .split("\0")
+      .filter((f) => /\.(?:[cm]?[jt]sx?|astro|mdx|vue|svelte)$/.test(f) && isFile(join(target, f)))
+      .filter((f) => !onlyTested(relative(REPO, join(target, f))))
+      .some((f) => {
+        // Whole-line comments load nothing; an import of one whole relative path,
+        // on one line, is the import map's, asked below for this very record. The
+        // map reads no alias and no path joined from parts, so those stay. Read as
+        // written, and again with each `${…}` standing for some name, so neither a
+        // path built around one nor a path inside one is missed.
+        const text = readFileSync(join(target, f), "utf8")
+          .replace(/^\s*(?:\/\/|\*\s).*$/gm, "")
+          .replace(/\b(?:from|import)[ \t]*(["'])\.\.?\/[^"'\n]*\1/g, "")
+          .replace(/\bimport[ \t]*\([ \t]*(["'])\.\.?\/[^"'\n]*\1(?=\s*[,)])/g, "");
+        return reaches(text, f, record) || reaches(text.replace(/\$\{[^}]*\}/g, "x"), f, record);
+      });
+  }
+
+  /** Whether a quoted path in <text>, the code of <f>, names the decisions folder or reaches <record> by wildcard. */
+  function reaches(text: string, f: string, record: string): boolean {
+    return [...text.matchAll(/(["'`])([^"'`\s]+)\1/g)].some((m) => {
+      const path = m[2] as string;
+      if (path.split("/").includes("decisions")) return true;
+      // `*/*` is an HTTP Accept header's "any type", not a path.
+      if (!path.includes("*") || path === "*/*") return false;
+      // From the app's root when written `/`. import.meta.glob reads from its
+      // own file; any other call from the `base` beside its pattern, or the
+      // app's root, or, through a URL, its own file.
+      if (path.startsWith("/")) return matchesGlob(record, path.slice(1));
+      const open = text.lastIndexOf("(", m.index);
+      const close = text.indexOf(")", m.index);
+      const call = text.slice(open + 1, close < 0 ? undefined : close);
+      const base = /\bbase\s*:\s*["'`]([^"'`\s]+)/.exec(call)?.[1] ?? ".";
+      const viteGlob = /\bimport\.meta\.glob\s*(?:<[^()]*>)?\s*$/.test(text.slice(0, Math.max(open, 0)));
+      return (viteGlob ? [parentDir(f)] : [base, parentDir(f)]).some((root) => matchesGlob(record, join(root, path)));
+    });
+  }
+
   // ── Shared-package fan-out ────────────────────────────────────────────
   //
   // Only for files that reached no web target of their own — every one of them,
@@ -356,13 +414,33 @@ async function main(): Promise<void> {
     return IMPORT_MAP.get(dropCodeExt(dropQuery(file))) ?? [];
   }
 
+  // A test file — `*.test.*` or `*.spec.*` — is run by a test runner and never
+  // bundled into a page, so a change to one alone puts no pixels in front of
+  // anyone, as with an app doc. Without this, a change to test files only would
+  // name its app for a full /qa pass over pages nothing had changed. One the framework serves because of
+  // where it sits (`src/pages/demo.test.ts`) is a page, whatever its name.
+  const isTestFile = (file: string): boolean =>
+    /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !qaServedByPath(resolve(REPO, file));
+
+  /** Whether `file` is a test file that nothing but test files imports: one a page imports ships with the page. */
+  const onlyTested = (file: string, seen = new Set<string>()): boolean => {
+    if (!isTestFile(file)) return false;
+    seen.add(file);
+    return importersOf(file).every((i) => seen.has(i) || onlyTested(i, seen));
+  };
+
   // Classified here, below the import map, which an app doc's check reads.
   const TARGETS: string[] = [];
   const ORPHANS: string[] = [];
   const IMPORTED_DOCS: string[] = [];
   for (const f of CHANGED) {
+    // Renders nothing itself; the walk finds the page that imports it, if one does.
+    if (isTestFile(f)) {
+      ORPHANS.push(f);
+      continue;
+    }
     const t = webTargetFor(f);
-    if (t && isAppDoc(f, t)) {
+    if (t && (isAppDoc(f, t) || isDecisionRecord(f, t))) {
       if (importersOf(f).length > 0) IMPORTED_DOCS.push(f);
       continue;
     }
@@ -400,7 +478,8 @@ async function main(): Promise<void> {
       for (const importer of importersOf(f)) {
         if (!importer || VISITED.has(importer)) continue;
         VISITED.add(importer);
-        const t = webTargetFor(importer);
+        // A test file puts nothing on screen itself: keep walking through it too.
+        const t = isTestFile(importer) ? "" : webTargetFor(importer);
         if (t) TARGETS.push(t);
         // Not in a web app itself — a barrel, or another shared module. Keep
         // walking through it.

@@ -159,7 +159,8 @@ async function main(): Promise<void> {
     deps.some((d) => d.toLowerCase().includes("@cloudflare")) ||
     isFile(`${REPO}/wrangler.toml`) ||
     isFile(`${REPO}/wrangler.jsonc`) ||
-    isFile(`${REPO}/wrangler.json`)
+    isFile(`${REPO}/wrangler.json`) ||
+    isFile(`${REPO}/cloudflare.config.ts`)
   ) {
     hasWrangler = "yes";
   }

@@ -14,20 +14,33 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHECK = join(HERE, "check-skills.ts");
 const VALIDATOR = process.env.VALIDATOR || "builtin";
 const TMP = mkdtempSync(join(tmpdir(), "check-skills-test-"));
+/** The Markdown parser rule (h) reads with, where this machine has one. */
+const MD_PARSER = [
+  process.env.CHECK_SKILLS_MD_PARSER ?? "",
+  join(HERE, "../../../node_modules/mdast-util-from-markdown/index.js"),
+  join((spawnSync("npm", ["root", "-g"], { encoding: "utf8" }).stdout ?? "").trim(), "mdast-util-from-markdown/index.js"),
+  join(dirname(dirname(process.execPath)), "lib/node_modules/mdast-util-from-markdown/index.js"),
+].find((p) => p !== "" && existsSync(p));
+/** Options for a row that needs it. */
+const PARSED = {
+  skip: MD_PARSER === undefined && "needs mdast-util-from-markdown (npm i -g mdast-util-from-markdown)",
+};
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
 // Under .agents/, as an install lays it out: metadata.peers resolve from TMP.
-let ROOT = join(TMP, ".agents", "skills");
+const SKILLS = join(TMP, ".agents", "skills");
+let ROOT = SKILLS;
 mkdirSync(ROOT, { recursive: true });
 
 /** make_skill <name> <frontmatter-body> [body-text] — writes $ROOT/<name>/SKILL.md */
@@ -39,9 +52,9 @@ function makeSkill(name: string, fm: string, body = `# ${name}`): void {
 function runCheck(args: string[], env: NodeJS.ProcessEnv = {}) {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", CHECK, ...args], {
     cwd: ROOT,
-    env: { ...process.env, SKILLS_ROOT: ROOT, SKILLS_REF_BIN: VALIDATOR, ...env },
+    env: { ...process.env, HOME: join(TMP, "home"), SKILLS_ROOT: ROOT, SKILLS_REF_BIN: VALIDATOR, CHECK_SKILLS_MD_PARSER: MD_PARSER, ...env },
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { stdout: r.stdout, stderr: r.stderr, out: `${r.stdout}${r.stderr}`.replace(/\n+$/, ""), rc: r.status };
 }
@@ -90,6 +103,10 @@ function rowsSkill(name: string, fm: string, want: "ok" | "violation", needle: s
   }
 }
 const LONG = "a".repeat(65);
+// 1,024 characters is inside the validator's limit, so the one violation is the
+// local cap of 120.
+const AT_1024 =
+  "FAIL — 1 skill(s) checked, 1 violation(s)\nalpha/SKILL.md: description is 1024 characters; at most 120";
 const ROWS: [string, string, string, "ok" | "violation", string][] = [
   ["an uppercase name", "Alpha", "name: Alpha\ndescription: x", "violation", "must be lowercase"],
   ["a doubled hyphen", "a--b", "name: a--b\ndescription: x", "violation", "consecutive hyphens"],
@@ -106,7 +123,7 @@ const ROWS: [string, string, string, "ok" | "violation", string][] = [
     "violation",
     "Description exceeds 1024 character limit (1025 chars)",
   ],
-  ["a 1024-character description", "alpha", `name: alpha\ndescription: ${"x".repeat(1024)}`, "ok", "OK — 1 skill(s) checked"],
+  ["a 1024-character description", "alpha", `name: alpha\ndescription: ${"x".repeat(1024)}`, "violation", AT_1024],
   [
     "a 501-character compatibility",
     "alpha",
@@ -164,7 +181,7 @@ const ROWS: [string, string, string, "ok" | "violation", string][] = [
     "violation",
     "Description exceeds 1024 character limit (1025 chars)",
   ],
-  ["a stripped >- block of 1024 characters", "alpha", `name: alpha\ndescription: >-\n  ${"x".repeat(1024)}`, "ok", "OK — 1 skill(s) checked"],
+  ["a stripped >- block of 1024 characters", "alpha", `name: alpha\ndescription: >-\n  ${"x".repeat(1024)}`, "violation", AT_1024],
   // An indentation indicator fixes the indent, in either order with the
   // chomping indicator: spaces past it are text the length counts.
   [
@@ -181,7 +198,8 @@ const ROWS: [string, string, string, "ok" | "violation", string][] = [
     "violation",
     "Description exceeds 1024 character limit (1025 chars)",
   ],
-  ["a >-2 block of 1024 characters with its spaces", "alpha", `name: alpha\ndescription: >-2\n    ${"x".repeat(1022)}`, "ok", "OK — 1 skill(s) checked"],
+  // The two spaces past the indent count for the validator, not for the cap, which trims the ends.
+  ["a >-2 block of 1024 characters with its spaces", "alpha", `name: alpha\ndescription: >-2\n    ${"x".repeat(1022)}`, "violation", AT_1024.replace("is 1024", "is 1022")],
   [
     "a whitespace line past the indent is text",
     "alpha",
@@ -285,7 +303,7 @@ test("metadata.peers in the template layout: .agents/… is read beneath templat
       cwd: repo,
       env: { ...process.env, SKILLS_ROOT: skills, SKILLS_REF_BIN: VALIDATOR },
       encoding: "utf8",
-      timeout: 60_000,
+      timeout: CHILD_LIMIT_MS,
     });
     return { rc: r.status, out: r.stdout + r.stderr };
   };
@@ -326,9 +344,9 @@ test("metadata inline map is rejected by the validator", () => {
 });
 
 // 5. A metadata key other than peers — inline and block forms alike.
-test("metadata.version inline", () => {
+test("metadata inline map: the validator's flow-syntax refusal is relayed", () => {
   makeSkill("alpha", `${MINIMAL}\nmetadata: {version: "1"}`);
-  expect("violation", "metadata.version", "alpha");
+  expect("violation", "flow mapping", "alpha");
 });
 test("metadata.version block", () => {
   makeSkill("alpha", `${MINIMAL}\nmetadata:\n  version: "1"`);
@@ -343,7 +361,7 @@ test("metadata.peers list", () => {
 
 // 7. peers as an empty string.
 test("metadata.peers empty", () => {
-  makeSkill("alpha", `${MINIMAL}\nmetadata: {peers: ""}`);
+  makeSkill("alpha", `${MINIMAL}\nmetadata:\n  peers: ""`);
   expect("violation", "metadata.peers", "alpha");
 });
 
@@ -649,3 +667,318 @@ test("scan modes, in a git repo", async (t) => {
   });
 });
 
+// 12. The description cap (AGENTS.md § Skill shape): at most 120
+//     characters, counted as Unicode code points of the YAML-decoded value
+//     with its ends trimmed — a folded block counts its folded spaces, a
+//     literal block its newlines, a non-ASCII character once.
+test("a 121-character description is refused, naming the skill and its length", () => {
+  makeSkill("alpha", `name: alpha\ndescription: ${"a".repeat(120)}.`);
+  expect("violation", "alpha/SKILL.md: description is 121 characters; at most 120", "alpha");
+});
+test("a description of exactly 120 characters passes", () => {
+  makeSkill("alpha", `name: alpha\ndescription: ${"a".repeat(119)}.`);
+  expect("ok", "OK — 1 skill(s) checked", "alpha");
+});
+test("a folded block is counted on its decoded value, not its first line", () => {
+  makeSkill("alpha", `name: alpha\ndescription: >\n  ${"a".repeat(60)}\n  ${"b".repeat(59)}.`);
+  expect("violation", "alpha/SKILL.md: description is 121 characters", "alpha");
+  makeSkill("alpha", `name: alpha\ndescription: >\n  ${"a".repeat(60)}\n  ${"b".repeat(58)}.`);
+  expect("ok", "OK — 1 skill(s) checked", "alpha");
+});
+test("a literal block counts its newlines", () => {
+  makeSkill("alpha", `name: alpha\ndescription: |\n  ${"a".repeat(60)}\n  ${"b".repeat(59)}.`);
+  expect("violation", "alpha/SKILL.md: description is 121 characters", "alpha");
+});
+test("a non-ASCII character counts once", () => {
+  makeSkill("alpha", `name: alpha\ndescription: "${"é".repeat(118)}𝒜."`);
+  expect("ok", "OK — 1 skill(s) checked", "alpha");
+  makeSkill("alpha", `name: alpha\ndescription: "${"é".repeat(119)}𝒜."`);
+  expect("violation", "alpha/SKILL.md: description is 121 characters", "alpha");
+});
+test("a CRLF file is held to the cap too", () => {
+  mkdirSync(join(ROOT, "alpha"), { recursive: true });
+  writeFileSync(
+    join(ROOT, "alpha", "SKILL.md"),
+    `---\r\nname: alpha\r\ndescription: ${"a".repeat(120)}.\r\n---\r\n# alpha\r\n`,
+  );
+  expect("violation", "alpha/SKILL.md: description is 121 characters", "alpha");
+});
+test("a metadata key named like the length record is still refused", () => {
+  makeSkill("alpha", `${MINIMAL}\nmetadata:\n  "!desc": example`);
+  expect("violation", "metadata.!desc is not a key a skill carries", "alpha");
+});
+test("an opening fence with trailing spaces is read as the validator reads it", () => {
+  mkdirSync(join(ROOT, "alpha"), { recursive: true });
+  writeFileSync(join(ROOT, "alpha", "SKILL.md"), `--- \nname: alpha\ndescription: ${"a".repeat(120)}.\n---\n# alpha\n`);
+  expect("violation", "alpha/SKILL.md: description is 121 characters", "alpha");
+});
+test("an empty metadata key is refused", () => {
+  makeSkill("alpha", `${MINIMAL}\nmetadata:\n  "": example`);
+  expect("violation", "is not a key a skill carries", "alpha");
+});
+test("a description is one sentence, counted on its decoded value", () => {
+  makeSkill("alpha", "name: alpha\ndescription: Checks files. Reports errors.");
+  expect("violation", "alpha/SKILL.md: description is 2 sentences", "alpha");
+  makeSkill("alpha", 'name: alpha\ndescription: "Checks files.\\x20Reports errors."');
+  expect("violation", "alpha/SKILL.md: description is 2 sentences", "alpha");
+  makeSkill("alpha", "name: alpha\ndescription: Checks files on request. # Example. Please keep.");
+  expect("ok", "OK — 1 skill(s) checked", "alpha");
+  makeSkill("alpha", "name: alpha\ndescription: Checks SKILL.md, a v1.2 file or claude.ai, on request!");
+  expect("ok", "OK — 1 skill(s) checked", "alpha");
+  // The rule is mechanical: a `.`, `!` or `?` followed by a space ends a
+  // sentence, so an abbreviation mid-description is a second sentence too.
+  makeSkill("alpha", "name: alpha\ndescription: Checks logs, reports, etc. Repairs errors.");
+  expect("violation", "alpha/SKILL.md: description is 2 sentences", "alpha");
+  makeSkill("alpha", "name: alpha\ndescription: Checks U.S. files for errors.");
+  expect("violation", "alpha/SKILL.md: description is 2 sentences", "alpha");
+});
+test("a trailing byte-order mark is counted, as the published parser keeps it", () => {
+  makeSkill("alpha", `name: alpha\ndescription: "${"a".repeat(119)}.\\uFEFF"`);
+  expect("violation", "alpha/SKILL.md: description is 121 characters", "alpha");
+});
+test("the description is held to the cap on a machine with no Python", () => {
+  makeSkill("alpha", `name: alpha\ndescription: ${"a".repeat(120)}.`);
+  const fake = join(TMP, "nopython");
+  mkdirSync(fake, { recursive: true });
+  writeFileSync(join(fake, "python3"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const r = runCheck(["alpha"], { PATH: `${fake}:${process.env.PATH ?? ""}`, SKILLS_REF_BIN: "builtin" });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("description is 121 characters"), r.out);
+});
+test("a hidden skill with a `--- ` opening fence keeps its hide key out of the validator", () => {
+  rmSync(join(ROOT, "hidden"), { recursive: true, force: true });
+  mkdirSync(join(ROOT, "hidden/agents"), { recursive: true });
+  writeFileSync(join(ROOT, "hidden/SKILL.md"), `--- \n${HIDDEN}\n---\n# hidden\n`);
+  writeFileSync(join(ROOT, "hidden/agents/openai.yaml"), OPENAI_YAML);
+  expect("ok", "OK — 1 skill(s) checked", "hidden");
+  rmSync(join(ROOT, "hidden"), { recursive: true, force: true });
+});
+test("a next-line character between two sentences is whitespace", () => {
+  makeSkill("alpha", 'name: alpha\ndescription: "Checks files.\\NReports errors."');
+  expect("violation", "alpha/SKILL.md: description is 2 sentences", "alpha");
+});
+test("a description or name is judged on its decoded value, an escaped blank being empty", () => {
+  makeSkill("alpha", 'name: alpha\ndescription: "\\x20"');
+  expect("violation", "alpha/SKILL.md: Field 'description' must be a non-empty string", "alpha");
+  makeSkill("alpha", 'name: "\\x61lpha"\ndescription: Does one thing.');
+  expect("ok", "OK — 1 skill(s) checked", "alpha");
+});
+test("an empty metadata value is refused, written either way", () => {
+  makeSkill("alpha", `${MINIMAL}\nmetadata: ""`);
+  expect("violation", "alpha/SKILL.md: metadata must be a map of string keys to string values, got str", "alpha");
+  makeSkill("alpha", `${MINIMAL}\nmetadata:`);
+  expect("violation", "alpha/SKILL.md: metadata must be a map", "alpha");
+});
+
+// (h) A plan for a page that will not load links Reaching a web page.
+const ORDER = "../../../integrations/README.md#reaching-a-web-page"; // from .agents/skills/webby/
+/** The lookup order beside the skills root, which turns rule (h) on. */
+function writeOrderDoc(): void {
+  ROOT = SKILLS; // the scan-mode rows above leave it in their git tree
+  mkdirSync(join(TMP, "integrations"), { recursive: true });
+  writeFileSync(join(TMP, "integrations/README.md"), "# Integrations\n\n## Reaching a web page\n");
+}
+/** webby/SKILL.md with `body`, and optionally webby/references/sources.md with `ref`. */
+function webby(body: string, ref?: string): void {
+  writeOrderDoc();
+  rmSync(join(ROOT, "webby"), { recursive: true, force: true });
+  makeSkill("webby", MINIMAL.replace("alpha", "webby"), `# webby\n\n${body}`);
+  if (ref !== undefined) {
+    mkdirSync(join(ROOT, "webby/references"), { recursive: true });
+    writeFileSync(join(ROOT, "webby/references/sources.md"), ref);
+  }
+}
+test("(h) a paragraph that asks the user when a site blocks the lookup, with no link to the order, is a violation", PARSED, () => {
+  webby("Open the tracking page. Ask the user for the scan if the site blocks the lookup.");
+  expect(
+    "violation",
+    "webby/SKILL.md: line 7 says what to do when a web page will not load without linking Reaching a web page",
+    "webby",
+  );
+});
+test("(h) the same paragraph linking the order passes", PARSED, () => {
+  webby(
+    `Open the tracking page by [Reaching a web page](${ORDER});\nask the user only if the site blocks the lookup at every step.`,
+  );
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) a link with the right words but the wrong file does not count", PARSED, () => {
+  webby("If the site blocks the lookup, ask the user. [Reaching a web page](./unrelated.md)");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a phrase wrapped across lines is still found", PARSED, () => {
+  webby("Open the tracking page. Ask the user for the scan if the site blocks the\nlookup.");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a link in one list item does not cover the next item", PARSED, () => {
+  webby(`- Read the page by [Reaching a web page](${ORDER}).\n- If the page fails to load, ask the user.`);
+  expect("violation", "webby/SKILL.md: line 8 says what to do", "webby");
+});
+test("(h) a link in another paragraph does not cover it, and a reference file is read too", PARSED, () => {
+  webby(
+    "Nothing here.",
+    "See [Reaching a web page](../../../../integrations/README.md#reaching-a-web-page).\n\nA source that fails to load is journaled as skipped.\n",
+  );
+  expect("violation", "webby/references/sources.md: line 3 says what to do", "webby");
+});
+test("(h) a feed note that falls back to search on an SPA shell is a violation", PARSED, () => {
+  webby("Some feeds 403 or return SPA shells — fall back to search for those.");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a past failure reported needs the link too, since wording cannot tell a report from a plan", PARSED, () => {
+  webby("When the USPS page showed a bot wall yesterday, Edge rendered the scans.");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+  webby(`When the USPS page showed a bot wall yesterday, Edge rendered the scans ([order](${ORDER})).`);
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) a question and its answer are one paragraph", PARSED, () => {
+  webby("Page won't load? Ask the user for the scan.");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a link inside a code span renders no link and does not count", PARSED, () => {
+  webby(`If the site blocks the lookup, ask the user. \`[Reaching a web page](${ORDER})\``);
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a link with a title counts", PARSED, () => {
+  webby(`If the site blocks the lookup, follow [the order](${ORDER} "Lookup order").`);
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) an example inside a fence is skipped, a four-tilde fence holding backticks included", PARSED, () => {
+  webby(
+    "Nothing here.",
+    "```text\nIf the site blocks the lookup, ask the user.\n```\n\n~~~~md\n```\nIf the site blocks the lookup, ask the user.\n~~~~\n",
+  );
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) a link inside a double-backtick code span renders no link", PARSED, () => {
+  webby(`If the site blocks the lookup, ask the user. \`\`sample \`\`\` and [order](${ORDER})\`\``);
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a link whose title holds escaped quotes counts", PARSED, () => {
+  webby(`If the site blocks the lookup, follow [the order](${ORDER} "Lookup \\"order\\"").`);
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) a fence indented under a list item is code", PARSED, () => {
+  webby("10. Example:\n\n    ~~~text\n    If the site blocks the lookup, ask the user.\n    ~~~");
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) failure wording inside a code span still counts", PARSED, () => {
+  webby("If the page shows a `bot wall`, ask the user.");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) an unmatched angle bracket renders no link", PARSED, () => {
+  webby("If the site blocks the lookup, ask the user. [order](<../../../integrations/README.md#reaching-a-web-page)");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) frontmatter is metadata, not prose", PARSED, () => {
+  writeOrderDoc();
+  rmSync(join(ROOT, "webby"), { recursive: true, force: true });
+  makeSkill("webby", "name: webby\ndescription: Troubleshoots a page that fails to load.", "# webby\n\nClean body.");
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) a reference-style link to the order counts", PARSED, () => {
+  webby(`If the site blocks the lookup, follow [the order][o].\n\n[o]: ${ORDER}`);
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) frontmatter with CRLF or trailing spaces on its fences is still metadata", PARSED, () => {
+  writeOrderDoc();
+  rmSync(join(ROOT, "webby"), { recursive: true, force: true });
+  mkdirSync(join(ROOT, "webby"), { recursive: true });
+  writeFileSync(
+    join(ROOT, "webby/SKILL.md"),
+    "---  \r\nname: webby\r\ndescription: Troubleshoots a page that fails to load.\r\n--- \r\n# webby\r\n\r\nClean body.\r\n",
+  );
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) Markdown between two horizontal rules in a reference file is read", PARSED, () => {
+  webby("Nothing here.", "---\n\nIf the site blocks the lookup, ask the user.\n\n---\n");
+  expect("violation", "webby/references/sources.md: line 3 says what to do", "webby");
+});
+test("(h) a reference file is read whole, a key-like line between rules included", PARSED, () => {
+  webby("Nothing here.", '---\n\n"Bot wall": next step: ask the user.\n\n---\n');
+  expect("violation", "webby/references/sources.md: line 3 says what to do", "webby");
+});
+test("(h) a reference file's own YAML frontmatter is metadata", PARSED, () => {
+  webby("Nothing here.", '---\ntitle: "Checkout bot wall"\ndate: 2026-12-09\n---\n\n# Transcript\n');
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) the first definition of a reference label wins, as in CommonMark", PARSED, () => {
+  webby(`If the site blocks the lookup, follow [the order][o].\n\n[o]: unrelated.md\n[o]: ${ORDER}`);
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) text split by emphasis is read as rendered", PARSED, () => {
+  webby("See **bot**wall for the hostname.");
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+  webby("If you see a JS-**heavy** page, ask the user.");
+  expect("violation", "webby/SKILL.md: line 7 says what to do", "webby");
+});
+test("(h) a SKILL.md frontmatter with a quoted key is metadata", PARSED, () => {
+  writeOrderDoc();
+  rmSync(join(ROOT, "webby"), { recursive: true, force: true });
+  makeSkill("webby", 'name: webby\n"description": Troubleshoots a page that fails to load.', "# webby\n\nClean body.");
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+});
+test("(h) a repo without the lookup order skips the rule and never loads the parser", () => {
+  webby("If the site blocks the lookup, ask the user.");
+  rmSync(join(TMP, "integrations"), { recursive: true, force: true });
+  const r = runCheck(["webby"], { CHECK_SKILLS_MD_PARSER: join(TMP, "no-such-parser/index.js") });
+  assert.equal(r.rc, 0, r.out);
+  assert.ok(r.out.includes("OK — 1 skill(s) checked"), r.out);
+});
+test("(h) a missing Markdown parser is a caller error that names the install", () => {
+  webby("Clean body.");
+  const r = runCheck(["webby"], { CHECK_SKILLS_MD_PARSER: join(TMP, "no-such-parser/index.js") });
+  assert.equal(r.rc, 2, r.out);
+  assert.ok(r.out.includes("cannot load mdast-util-from-markdown"), r.out);
+  assert.ok(r.out.includes("npm i -g mdast-util-from-markdown"), r.out);
+});
+test("(h) in the template layout, a link written for an install resolves to the repo's own order", PARSED, () => {
+  const repo = join(TMP, "template-order");
+  const skills = join(repo, "templates/agents/skills");
+  mkdirSync(join(skills, "webby"), { recursive: true });
+  mkdirSync(join(repo, "integrations"), { recursive: true });
+  writeFileSync(join(repo, "integrations/README.md"), "# Integrations\n\n## Reaching a web page\n");
+  const write = (link: string): void =>
+    writeFileSync(
+      join(skills, "webby/SKILL.md"),
+      `---\n${MINIMAL.replace("alpha", "webby")}\n---\nIf the site blocks the lookup, follow [the order](${link}).\n`,
+    );
+  write(ORDER);
+  const ok = runCheck(["--all"], { SKILLS_ROOT: skills });
+  assert.equal(ok.rc, 0, ok.out);
+  write("../../../../integrations/README.md#reaching-a-web-page"); // true here, broken once installed
+  const bad = runCheck(["--all"], { SKILLS_ROOT: skills });
+  assert.equal(bad.rc, 1, bad.out);
+});
+test("(h) with no Markdown parser on the machine, a file holding the wording is named and nothing fails", () => {
+  webby("If the site blocks the lookup, ask the user.");
+  // Its own node, with no global packages beside it, and a PATH with no npm.
+  const bin = join(TMP, "bare/bin");
+  mkdirSync(bin, { recursive: true });
+  const node = join(bin, "node");
+  if (!existsSync(node)) copyFileSync(process.execPath, node);
+  const r = spawnSync(node, ["--experimental-strip-types", CHECK, "webby"], {
+    cwd: ROOT,
+    env: { HOME: join(TMP, "home"), PATH: "/nonexistent", SKILLS_ROOT: ROOT, SKILLS_REF_BIN: "builtin" },
+    encoding: "utf8",
+    timeout: CHILD_LIMIT_MS,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /webby\/SKILL\.md unchecked for the web-page order: mdast-util-from-markdown is not installed/);
+});
+test("(i) a parser module without fromMarkdown is the same caller error", () => {
+  webby("If the site blocks the lookup, ask the user.");
+  const wrong = join(TMP, "wrong-parser.mjs");
+  writeFileSync(wrong, "export default 1;\n");
+  const r = runCheck(["webby"], { CHECK_SKILLS_MD_PARSER: wrong });
+  assert.equal(r.rc, 2, r.out);
+  assert.ok(r.out.includes(`cannot load mdast-util-from-markdown from ${wrong} (no fromMarkdown export)`), r.out);
+});
+test("(j) a bot wall named in state/ is not read", PARSED, () => {
+  webby("Nothing here.");
+  mkdirSync(join(ROOT, "webby/state"), { recursive: true });
+  writeFileSync(join(ROOT, "webby/state/_doc.md"), "doc\n");
+  writeFileSync(join(ROOT, "webby/state/log.md"), "If the site blocks the lookup, ask the user.\n");
+  expect("ok", "OK — 1 skill(s) checked", "webby");
+  rmSync(join(ROOT, "webby"), { recursive: true, force: true });
+});

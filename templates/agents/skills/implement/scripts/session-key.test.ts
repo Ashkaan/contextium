@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "session-key.ts");
@@ -21,7 +22,7 @@ const SETUP = join(HERE, "setup-worktree.sh");
 function run(args: string[]): { rc: number; out: string; err: string } {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
-    timeout: 30000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: r.stdout, err: r.stderr };
 }

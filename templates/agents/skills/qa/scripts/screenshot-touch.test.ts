@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { qaPlaywrightNodeModules } from "./lib.ts";
+import { qaPlaywrightNodeModules, qaShotSlug } from "./lib.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -36,7 +36,10 @@ const skip =
     : spawnSync("sh", ["-c", "command -v magick"]).status === 0
       ? false
       : "no ImageMagick";
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
 const tmp = mkdtempSync(join(tmpdir(), "qa-touch-"));
+process.env.TMPDIR = tmp;
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 function run(args: string[], env: NodeJS.ProcessEnv): Promise<{ rc: number | null; out: string }> {
@@ -90,7 +93,7 @@ test("the shots at 480 and below report a coarse pointer, the wider ones a fine 
     assert.equal(r.rc, 0, r.out);
     const expected: Record<number, string> = { 1440: "0000FF", 481: "0000FF", 480: "FF0000", 390: "FF0000" };
     for (const [width, colour] of Object.entries(expected)) {
-      const shot = join(shots, "t", "touch", `index-${width}.png`);
+      const shot = join(shots, "t", "touch", `${qaShotSlug("/")}-${width}.png`);
       const w = Number(execFileSync("magick", ["identify", "-format", "%w", shot], { encoding: "utf8" }));
       const pixel = execFileSync("magick", [shot, "-format", `%[hex:p{${Math.floor(w / 2)},2500}]`, "info:"], {
         encoding: "utf8",

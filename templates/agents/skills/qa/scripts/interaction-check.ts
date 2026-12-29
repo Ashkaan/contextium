@@ -15,6 +15,7 @@
 //                        [--auth-act-as <email>]   # X-Portal-Act-As, beside the token
 //                        [--auth-jwt-file <path>]  # local Access token (serve.ts QA_AUTH_JWT_FILE)
 //                        [--checks cut-off]        # that check alone: nothing pressed, no stamp
+//                        [--expect-status "<route>=<code> ..."]  # a page that answers 4xx/5xx by design
 //
 // --checks cut-off runs only the phone-size cut-off check: it loads each page
 // and presses nothing, so it may point at a deployed site, and it writes no
@@ -29,7 +30,8 @@
 // and the check has to run again.
 // Output: `INTERACTION <route> <kind> <detail>` per finding, `SKIPPED …` per
 //         opt-out, and one `interaction: …` summary (see interaction-check.browser.ts).
-// Exit:   0 clean; 9 findings; 1 a route did not load; 2 usage, a --checks
+// Exit:   0 clean; 9 findings; 1 a route did not load, or was still loading
+//         after 90 s, so it was not checked; 2 usage, a --checks
 //         other than cut-off, or (without --checks) a --url or --pages route
 //         whose host is not localhost / 127.0.0.1 / ::1; 7 Playwright
 //         unavailable — `qa: skipped — Playwright unavailable (<reason>)` on
@@ -44,8 +46,10 @@ import {
   qaErr,
   qaInteractionStampPath,
   qaPlaywrightNodeModules,
+  qaExpectedStatuses,
   qaReadJwtFile,
   qaResolveCfAccess,
+  qaTargetTree,
 } from "./lib.ts";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 
@@ -61,6 +65,7 @@ async function main(): Promise<void> {
   let AUTH_ACT_AS = "";
   let AUTH_JWT_FILE = "";
   let CHECKS = "";
+  let EXPECT_STATUS = "";
 
   const argv = process.argv.slice(2);
   for (let i = 0; i < argv.length; ) {
@@ -98,6 +103,13 @@ async function main(): Promise<void> {
         }
         CHECKS = val;
         break;
+      case "--expect-status":
+        if (i + 1 >= argv.length) {
+          qaErr('interaction-check: --expect-status needs a value: "<route>=<code> ..."');
+          exit(2);
+        }
+        EXPECT_STATUS = val;
+        break;
       default:
         qaErr(`interaction-check: unknown flag: ${flag}`);
         exit(2);
@@ -105,7 +117,9 @@ async function main(): Promise<void> {
     i += 2;
   }
 
-  if (URL_ === "" || PAGES.replaceAll(" ", "") === "") {
+  // Blank is any whitespace: a tab- or newline-only list split to zero routes,
+  // exited 0 and stamped a tree with no button pressed.
+  if (URL_ === "" || PAGES.trim() === "") {
     qaErr("usage: interaction-check.ts --url U --pages '/ /about'");
     exit(2);
   }
@@ -113,8 +127,9 @@ async function main(): Promise<void> {
   // Buttons are pressed only on this machine: serve.ts --before/--after serves
   // on localhost. A run pointed at production once rewrote a live record 18
   // times, and nothing in /qa needs a deployed target here. Every
-  // page is checked as the browser module resolves it (`new URL(route, base)`),
-  // because an absolute route there replaces the base entirely. The guard is
+  // page's host is read as `new URL(route, base)` reads it, the stricter of the
+  // two: an absolute route replaces the base entirely, and the browser module
+  // loads any other route under the base, as screenshot.ts does. The guard is
   // against presses, so --checks cut-off, which presses nothing and only loads
   // pages as /qa --live screenshots do, may read a deployed site; the URL must
   // still parse.
@@ -147,6 +162,13 @@ async function main(): Promise<void> {
     qaErr(`interaction-check: --auth-jwt-file ${AUTH_JWT_FILE} is missing or empty`);
     exit(2);
   }
+  let EXPECTED: Map<string, number>;
+  try {
+    EXPECTED = qaExpectedStatuses(EXPECT_STATUS);
+  } catch (err) {
+    qaErr(`interaction-check: ${(err as Error).message}`);
+    exit(2);
+  }
 
   const NODE_MODULES = qaPlaywrightNodeModules(REPO);
   if (NODE_MODULES === undefined) {
@@ -163,22 +185,22 @@ async function main(): Promise<void> {
     ["--experimental-strip-types", join(SCRIPT_DIR, "interaction-check.browser.ts"), URL_, PAGES, CHECKS || "all"],
     {
       stdio: ["pipe", "inherit", "inherit"],
-      input: JSON.stringify({ access: ACCESS ?? null, actAs: AUTH_ACT_AS, jwt: JWT }),
+      input: JSON.stringify({
+        access: ACCESS ?? null,
+        actAs: AUTH_ACT_AS,
+        jwt: JWT,
+        expect: Object.fromEntries(EXPECTED),
+      }),
     },
   );
   const rc = r.status ?? 1;
   if (rc === 0 && REPO !== "" && CHECKS === "") {
-    const snap = spawnSync(
-      process.execPath,
-      ["--experimental-strip-types", join(SCRIPT_DIR, "../../review/code-review.ts"), "--snapshot"],
-      {
-        cwd: REPO,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "inherit"],
-      },
-    );
-    if (snap.error || snap.status !== 0) exit(snap.status ?? 1);
-    const tree = (snap.stdout ?? "").replace(/\n+$/, "");
+    // The target's own tree, never one an inherited CODEX_REVIEW_REPO names.
+    const tree = qaTargetTree(REPO);
+    if (tree === null) {
+      qaErr(`interaction: could not snapshot the tree of ${REPO}`);
+      exit(1);
+    }
     const stamp = qaInteractionStampPath(REPO, tree);
     mkdirSync(dirname(stamp), { recursive: true });
     closeSync(openSync(stamp, "a"));

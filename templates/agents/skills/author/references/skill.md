@@ -40,7 +40,7 @@ Before filling prose, act on the determinism inventory from Step 1. This is the 
 Fill every `TODO` in the scaffold — this is the only AI-judgment step:
 
 - The frontmatter is the Agent Skills specification's six keys, plus `disable-model-invocation: true` on a skill only the user types, and nothing else; `AGENTS.md § Skill shape` is the one statement of the shape, the `metadata.peers` key, the `state/` convention and the body standard — read it, do not restate it here.
-- `description:` is the **invocation trigger**, not a label — the model reads it to decide when to fire the skill. Write it in **third person** ("Scaffolds…", not "I scaffold…"); state WHAT it does AND WHEN to use it, trigger phrases included, and never how it works (`AGENTS.md § Skill shape` says why), at most **1,024 characters** — the spec's cap, and `check-skills.ts` fails past it. There is no separate trigger field.
+- `description:` is the **invocation trigger**, not a label — the model reads it to decide when to fire the skill. Write it in **third person** ("Scaffolds…", not "I scaffold…"); state WHAT it does AND WHEN to use it, trigger phrases included, and never how it works, in one sentence within the length cap `AGENTS.md § Skill shape` states and `check-skills.ts` enforces. There is no separate trigger field.
 - Whether only the user may fire the skill: `disable-model-invocation: true` plus `agents/openai.yaml`, in the shape `AGENTS.md § Skill shape` gives — the activation-fields step in SKILL.md is the SSOT for when.
 - `allowed-tools:` (one space-separated string) when the skill's own commands would otherwise prompt every run; remove the field otherwise.
 - `metadata:` → `peers:` lists, as one space-separated string, the co-located files the skill loads (references, scripts, dispatched agents/skills).
@@ -57,6 +57,15 @@ node --experimental-strip-types .agents/skills/author/scripts/verify.ts skill .a
 ```
 
 Delegates to `.agents/checks/check-skills.ts` — the published Agent Skills validator plus the local rules `AGENTS.md § Skill shape` states — then checks the description for first person and the references for depth. MUST exit 0 before the branch completes. Fix at source.
+
+## Step 4.5 — run it once
+
+Run the new or changed skill once on a real input, the way the user will use it:
+its scripts on real data, not a fixture, and a skill whose job is an outward
+act (a send, a post, a payment) through its preview or dry run, or up to the
+step before the act. Read what comes back. Then write its `skill-run:` line
+under the journal entry's **Findings** (`.agents/skills/close/references/journal-entry.md`
+§ Findings); the close's journal check refuses a changed skill without one (F14).
 
 ## Step 5 — register
 

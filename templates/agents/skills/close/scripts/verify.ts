@@ -32,7 +32,8 @@
 // from. An app missing one is reported `unverified` rather than `FAIL`: a
 // missing script is a gap in the app, not a defect this session introduced, and
 // halting the close on it would make every session that brushed that app
-// unclosable.
+// unclosable. A product repo's root also runs its `build` when it declares one,
+// never reported missing: a push can pass check and test and still fail its build.
 //
 // NO MANIFEST TO RUN. A unit with no package.json, or one that declares
 // neither half, runs its own `*.test.ts` suites with `node --test` from the
@@ -55,8 +56,13 @@
 // silent when it declares neither (most have no package.json). Without it no
 // close would run any package's own tests.
 //
-// THE RECORD. Every run ends by
-// writing `<thread state>/verified`: the run's result, and a content digest of
+// AND OTHER REPOS' TESTS THAT READ WHAT MOVED. A
+// product repo's test that holds its copy of a rule to a sibling repo's file,
+// naming it `siblingFile("<repo>", "<path>")`, runs when this thread changed
+// that file, though the product repo itself is not in the ledger — pass 1c
+// says why and how.
+//
+// THE RECORD. Every run ends by writing `<thread state>/verified`: the run's result, and a content digest of
 // every path each ledger worktree changes — the same changed-path listing the
 // passes below read, so the importer fallback's integration edits are in it —
 // leaving out only the records /close writes AFTER verify (`journal/`,
@@ -66,9 +72,66 @@
 // lives only as a SKILL.md sentence. The digests are
 // taken at the START of the run, so a file edited while the suites ran reads
 // as changed, and a run that halts before its end leaves `incomplete`, never
-// the pass an earlier run wrote. The file, whose one reader is `--stamped`:
+// the pass an earlier run wrote. The file, read by `--stamped` (result, repos,
+// tempCheck) and by the next run (RESUMING):
 //
-//   {"result":"pass"|"fail"|"incomplete","repos":{"<shared>":{"<path>":"<digest>"}}}
+//   {"result":"pass"|"fail"|"incomplete","repos":{"<shared>":{"<path>":"<digest>"}},
+//    "key":"<settings>","passed":["<unit id>"],
+//    "heads":{"<shared>":{"head":"<sha>","merge":"<sha, mid-merge only>"}},"tempCheck":"<version>"}
+//
+// RESUMING. A unit that printed `ok` is added to the record as it passes, and
+// the next run carries it rather than running it again: a wide change cut off
+// by the harness's time limit would otherwise start again from the first folder.
+//
+// WHAT A CHANGE SINCE THEN RE-RUNS. Carried only on byte-identical content, a
+// one-file fix or a merge of the trunk would start every folder again. So the
+// record also holds each worktree's HEAD (and MERGE_HEAD mid-merge), and the
+// next run under the same settings — runner, suite time limit, temp-folder
+// check — reads what changed since: the paths whose digests differ, the files
+// HEAD's movement brought (`--no-renames`, so a rename is both its paths), and
+// the incoming files of a merge in progress now or at the last run. Those
+// paths reach their own units, by the rules that select units below; the units
+// of every code file that imports or names one, followed through importers in
+// turn (importers.ts's wide walk, which reads the .agents/ folders and projects/ too); and
+// the units of another ledger worktree whose tests read one through
+// siblingFile (pass 1c). Every unit that passed and is not reached is carried —
+// `ok <unit> (passed in the last run; nothing changed since reaches it)` — and
+// written to the record before pass 1, so a run cut off part way keeps it; the
+// rest run as selected. A test that reads a file it neither imports nor names
+// (a sweep listing a folder) is not re-run by a change to that file alone, the
+// same as a first close of that change; the next close of that folder catches
+// it. When the reach cannot be computed (a record from
+// before this, no stored HEAD for a live worktree, a git read that fails, a
+// walk that throws) nothing is carried, and one `verify: carrying nothing —`
+// line says why. A red or unverified unit is never carried, and the record
+// still says `pass` only for a run that reached its end with nothing red, so
+// `--stamped` and the review receipt check are unchanged.
+//
+// EVERY TEST RUN IN A TEMP FOLDER OF ITS OWN. Each run verify starts —
+// a shell or node suite, an app's `check` or `test` half, a product repo's
+// halves, a sibling suite — gets a new empty folder as its TMPDIR, made under
+// the absolute path of the TMPDIR verify was given. When the run ends (for a
+// bounded run, once its process group is empty or 5 s have passed) the folder
+// is listed: anything in it fails the unit, `left <n> in its temp folder`, the
+// way a red suite does, and the folder is removed whatever the result. A test
+// that leaves its scratch behind therefore stops its own landing until it
+// removes what it makes; the check is never silenced. Not covered: a path a
+// test hard-codes outside TMPDIR, and a writer
+// that outlives its run past the wait. The run's own time is spawn to settle;
+// the folder and the wait are outside the time limit. A tool's own cache that
+// lives in TMPDIR is turned off for these runs (CACHES_OFF): in a folder made
+// new for each run no later run could read it, so it is waste, never a leak.
+// npm writes Node's compile cache there, and tsx its transform cache inside
+// `tsx-<uid>`. The tsx command-line tool also makes that
+// folder for its pipe socket and never removes it, cache or no cache; that is
+// not turned off, and a test that starts the tsx tool gives it a TMPDIR of its
+// own that it removes.
+// The record and the resume key carry TEMP_CHECK, so a pass recorded by a
+// verify without this check neither carries a unit nor stamps a landing. It is
+// live for a product-repo thread (which runs the landed copy) once this lands,
+// and for a workbench thread once its worktree holds the merge; a thread that
+// never merges the trunk before its verify runs the old one, and its leak is
+// caught at the next close of that unit.
 //
 // Usage:
 //   verify.ts              — verify every app, integration, package, product
@@ -76,6 +139,34 @@
 //   verify.ts --stamped    — run nothing: exit 0 when the last run passed and no
 //                            worktree changed since (or none changed at all),
 //                            else 1 with one stderr line per worktree saying why
+//   verify.ts --before-review
+//                          — the same run without the review receipt check, for
+//                            a build before its last closing review round
+//                            (BEFORE THE LAST REVIEW below)
+//   verify.ts --stamped --before-review
+//                          — the stamp without the receipt check: whether that
+//                            run's pass covers every ledger worktree as it is
+//                            now (content, clean ones too, HEAD and MERGE_HEAD)
+//                            and each shared checkout pass 1c searched that
+//                            moved and whose tests read what changed, then or
+//                            now, with the worktree it runs in held by the
+//                            ledger; with no ledger, never
+//
+// BEFORE THE LAST REVIEW. A build's own checks run its app's tests, not every
+// suite of every folder it changed and not the temp-folder check above, so a
+// failure could first show here at the close, after every closing review round
+// was spent, and the test fix could be reviewed only with the user's approval
+// past the ceiling. `--before-review` runs everything
+// verify runs and records what passed, exactly as a plain run, but does not
+// ask for the review receipt: the review has not finished yet. It prints
+//   verify: the review receipt is not checked (--before-review); the close checks it
+// in place of the receipt lines. The review driver runs the last closing round
+// only when `--stamped --before-review` passes (.agents/skills/review/code-review.ts
+// § The close's checks before the last closing round), so a failure found here
+// is fixed and reviewed in that round. Its pass never lands anything alone:
+// land.ts asks the plain `--stamped`, which checks the receipt itself, and the
+// close's own run carries every folder that passed here and nothing since
+// reached (RESUMING).
 //
 // WHICH SKILLS. The same question, asked of the skills tree: every top-level
 // folder under `.agents/skills/` whose files moved in this thread's WORKBENCH
@@ -99,6 +190,12 @@
 // nothing a test reads, so they select nothing. One with code and no suites
 // is `unverified`, never silent.
 //
+// Before the passes, when the last run's record is read (RESUMING):
+//   verify: carrying <N> unit(s) that passed; <K> changed file(s) since that run reach <M>
+//   verify: carrying nothing — <why>
+// and in place of a carried unit's run:
+//   ok <unit> (passed in the last run; nothing changed since reaches it)
+//
 // Output, one line per app (and per integration, package or product repo,
 // labelled `integrations/<name>`, `packages/<name>` or the repo's name):
 //   ok <app>
@@ -110,6 +207,19 @@
 //   FAIL <app> <suite> — rerun: cd <worktree> && node --test … <suite>   (no manifest to run)
 //   FAIL <app> <suite> — timed out after <N>s
 //   FAIL <app> — could not list its node:test suites (find exited <N>)
+//
+// and, for any run of any unit (.agents/skills/<unit>, projects/<…>, a repo) beside its other lines:
+//   FAIL <unit> <suite or half> — left <n> in its temp folder: <up to five names>[, …]
+//   FAIL <unit> <suite or half> — could not list its temp folder <path>: <error>
+//   FAIL <unit> <suite or half> — could not remove its temp folder <path>: <error>
+//   FAIL <unit> <suite or half> — could not run: <error>
+//   FAIL <unit> — could not make its temp folder: <error>
+//
+// and one line per other repo whose test reads a file this thread changed:
+//   ok <repo> (<suite>, …: reads what this thread changed)
+//   FAIL <repo> <suite> — it reads <repo> <path>, which this thread changed; …
+//   FAIL <repo> <suite> — timed out after <N>s
+//   FAIL <repo> — could not search its tests for the sibling files they read: <why>
 //
 // and, halting at once with exit 1:
 //   FAIL verify — could not register <worktree>: <write-root's reason>
@@ -147,43 +257,52 @@
 //                   test suite replaces it; nothing in production does.
 //   VERIFY_IMPORTER_CAP — how many importer apps may be RUN in the fallback pass
 //                   before they are named unverified instead. Default 8.
-//   VERIFY_SKILLS_TIMEOUT — seconds one suite of any unit may take. Default 480.
+//   VERIFY_SKILLS_TIMEOUT — seconds one suite of any unit may take. Default 1080.
 //                   Enforced by a watchdog in this process (the suite runs in a
 //                   process group of its own, TERMed at the limit and KILLed 5s
 //                   later), not by timeout(1), which stock macOS does not have.
+//   VERIFY_CODE_ROOT — the folder of shared checkouts pass 1c searches.
+//                   Default ~/code.
 //
 // peers:
 //   .agents/skills/close/scripts/verify.test.ts
 //   .agents/skills/close/scripts/importers.ts    (who imports what changed; land.ts reads it too)
 //   .agents/skills/close/scripts/write-root.sh   (writes the ledger walked here)
 //
-// Exit: 0 all green (or nothing to verify) · 1 at least one FAIL · 2 no thread
+// Exit: 0 all green (or nothing to verify) · 1 at least one FAIL · 2 no thread,
+//       or an unknown or repeated option
 //       --stamped: 0 stamped, or nothing changed · 1 not stamped · 2 no thread
 
-import { authorizedBy } from "../../review/authorized-by.ts";
+import { authorizedToOverrideReview } from "../../review/authorized-by.ts";
 import { siblingDirEnv } from "./sibling-env.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { rowAuditOwner } from "../../implement/scripts/handoff-note.ts";
+import { DepsError, ensureWorktreeDeps } from "../../qa/scripts/deps.ts";
+import { NO_SCRATCH_LS } from "./git-scratch.ts";
 import { importerClosure, sharedUnit } from "./importers.ts";
 import { isDir, isFile } from "./trunk.ts";
 
@@ -194,17 +313,331 @@ const WRITE_ROOT = join(SCRIPT_DIR, "write-root.sh");
 // The review receipt's reader, run as a program.
 const AUDIT = join(SCRIPT_DIR, "../../implement-audit/scripts/audit-dedupe.ts");
 const RUNNER = process.env.VERIFY_RUNNER || "npm run";
-// Seconds one suite may take, whatever unit it belongs to. 480, not 180: on a
-// busy machine the close's own land suites can each take over 180 s, so every
-// close that touched .agents/skills/close would fail on suites that pass. Still a bound that
-// catches a hung suite, at more than twice the slowest measured.
-const SUITE_TIMEOUT = process.env.VERIFY_SKILLS_TIMEOUT || "480";
+// Seconds one suite may take, whatever unit it belongs to. 1080: on a busy
+// machine, with several closes verifying at once, the close's own suites take
+// over 480 s and every close that touched .agents/skills/close would fail on
+// suites that pass. Still a bound that catches a hung suite, at more than twice
+// the slowest measured.
+const SUITE_TIMEOUT = process.env.VERIFY_SKILLS_TIMEOUT || "1080";
+// A test naming the sibling repo file it reads: `siblingFile("<repo>", "<path>")`
+// (pass 1c). The repo is a checkout folder's name under ~/code.
+const SIBLING_READ = /siblingFile\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)/;
 
 let FAILED = 0;
 
+/** Every line this run printed, so a unit's outcome can be read back (carried). */
+const SAID: string[] = [];
 const say = (line: string): void => {
+  SAID.push(line);
   process.stdout.write(`${line}\n`);
 };
+
+// ── Resuming ──
+// What the last run passed and nothing changed since reaches is carried; see
+// RESUMING above.
+/** Each live worktree's HEAD, and its MERGE_HEAD mid-merge, by shared checkout. */
+type Heads = Record<string, { head: string; merge?: string }>;
+type Extra = {
+  result?: string;
+  key?: string;
+  passed?: string[];
+  tempCheck?: string;
+  heads?: Heads;
+  repos?: Record<string, Digests>;
+  /** Each shared checkout pass 1c searched, by its path: its HEAD, and whether its tests read what changed. */
+  siblings?: Record<string, { head: string; reader: boolean }>;
+};
+// The temp-folder check's version, in the resume key and the record (see EVERY
+// TEST RUN IN A TEMP FOLDER OF ITS OWN): a record without it was written by a
+// verify that did not check, and neither carries a unit nor stamps a landing.
+// It also names the product-build check: a record from a verify that never ran
+// a product repo's build neither carries nor stamps.
+// product-deps-v1: a product worktree's suites run on the packages its own
+// lockfile names (productDeps below); a pass recorded before that carries nothing.
+const TEMP_CHECK = "temp-folder-v1 product-build-v1 product-deps-v1";
+let RUN: {
+  file: string;
+  snap: ReturnType<typeof snapshot>;
+  key: string;
+  heads: Heads;
+  carry: Set<string>;
+  /** The carried units this run reached and printed: the others it did not select. */
+  visited: Set<string>;
+  passed: string[];
+  siblings: Record<string, { head: string; reader: boolean }>;
+} | null = null;
+const persist = (): void => {
+  if (RUN) writeRecord(RUN.file, "incomplete", RUN.snap, { key: RUN.key, passed: RUN.passed, heads: RUN.heads });
+};
+/**
+ * Link a product worktree to the packages its own package-lock.json names
+ * (.agents/skills/qa/scripts/deps.ts) before its suites run, so they never pass or fail
+ * on whatever node_modules is nearest, which may hold another major of a
+ * dependency. A main checkout, a repo with no
+ * lockfile or with npm workspaces is left as it was. False, with one FAIL line,
+ * when the packages cannot be made to match.
+ */
+// The product worktrees of this run's ledger (every row but the workbench's):
+// verifyUnit gives each of their units the lockfile's packages before it runs.
+let PRODUCT_TREES = new Set<string>();
+function productDeps(dir: string, label: string): boolean {
+  try {
+    ensureWorktreeDeps(dir);
+    return true;
+  } catch (e) {
+    if (!(e instanceof DepsError)) throw e;
+    say(`FAIL ${label} deps — ${e.message}`);
+    say(`     rerun: node --experimental-strip-types .agents/skills/qa/scripts/deps.ts ${shellWord(dir)}`);
+    FAILED = 1;
+    return false;
+  }
+}
+/** A product repo's root as a unit: its folder, since an app can share the repo's name. */
+const ROOT_UNIT = ".";
+async function carried(wt: string, label: string, run: () => Promise<void>, unit = label): Promise<void> {
+  const id = `${resolve(wt)}\0${unit}`;
+  // Already in RUN.passed: every carried unit is written there at the start.
+  if (RUN?.carry.has(id)) {
+    RUN.visited.add(id);
+    say(`ok ${label} (passed in the last run; nothing changed since reaches it)`);
+    return;
+  }
+  const mark = SAID.length;
+  await run();
+  const lines = SAID.slice(mark);
+  const passed = lines.some((l) => l === `ok ${label}` || l.startsWith(`ok ${label} `));
+  if (RUN && passed && !lines.some((l) => l.startsWith("FAIL"))) {
+    RUN.passed.push(id);
+    persist();
+  }
+}
+// The settings every run's results depend on, whatever it ran: a record under
+// other settings carries nothing. The content is the record's digests and heads.
+function runKey(): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ runner: RUNNER, timeout: SUITE_TIMEOUT, tempCheck: TEMP_CHECK, rootUnit: ROOT_UNIT }))
+    .digest("hex");
+}
+
+// Each live worktree's HEAD and MERGE_HEAD, and a line for each one git could
+// not answer: `rev-parse -q --verify` exits 1 for no merge, and anything else
+// is a failed read, never "no merge".
+function headsOf(rows: LedgerRow[]): { heads: Heads; errors: string[] } {
+  const heads: Heads = {};
+  const errors: string[] = [];
+  for (const { wt, shared } of rows) {
+    if (wt === "" || !isDir(wt)) continue;
+    const git = (args: string[]) =>
+      spawnSync("git", ["-C", wt, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const why = (r: ReturnType<typeof git>): string =>
+      (r.stderr ?? r.error?.message ?? "").trim().split("\n").pop() || `exited ${r.status}`;
+    const head = git(["rev-parse", "HEAD"]);
+    if (head.status !== 0) errors.push(`could not read HEAD in ${wt}: ${why(head)}`);
+    const merge = git(["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    if (merge.status !== 0 && merge.status !== 1)
+      errors.push(`could not tell whether ${wt} is mid-merge: ${why(merge)}`);
+    heads[shared || wt] = {
+      head: (head.stdout ?? "").trim(),
+      ...(merge.status === 0 ? { merge: (merge.stdout ?? "").trim() } : {}),
+    };
+  }
+  return { heads, errors };
+}
+
+/** The paths a git command names, NUL-separated, or why it failed. */
+function gitPaths(wt: string, args: string[]): { paths: string[] } | { why: string } {
+  const r = spawnSync("git", ["-C", wt, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  if (r.status !== 0)
+    return { why: (r.stderr ?? r.error?.message ?? "").trim().split("\n").pop() || `exited ${r.status}` };
+  return { paths: (r.stdout ?? "").split("\0").filter((p) => p !== "") };
+}
+
+// The units a path of `wt` belongs to, by the rules the passes select them by:
+// appOf, integrationDirsFor, skillUnitOf and projectUnitsFor, and pass 1b's
+// root unit for any path of a product repo.
+function unitsOfPath(wt: string, p: string, product: boolean): string[] {
+  const f = p.split("/");
+  const units: string[] = appOf(wt, p);
+  if ((f[0] === "integrations" || f[0] === "packages") && f.length >= 2) units.push(`${f[0]}/${f[1]}`);
+  const skill = skillUnitOf(p);
+  if (skill) units.push(skill.label);
+  if (f[0] === "projects" && f.length >= 4 && (!p.endsWith(".md") || SPEC_TASKS.test(p)))
+    units.push(`projects/${f[1]}/${f[2]}`);
+  if (product) units.push(ROOT_UNIT);
+  return units;
+}
+
+/** Every git checkout directly under the code folder (VERIFY_CODE_ROOT overrides ~/code). */
+function sharedCheckouts(): string[] {
+  const root = process.env.VERIFY_CODE_ROOT || `${process.env.HOME ?? homedir()}/code`;
+  if (!isDir(root)) return [];
+  return readdirSync(root)
+    .sort()
+    .map((name) => join(root, name))
+    .filter((dir) => exists(join(dir, ".git")));
+}
+
+/** Every test file under <root> that names a sibling repo's file, and what it names. */
+function siblingReads(
+  root: string,
+  untracked: boolean,
+): { reads: { suite: string; repo: string; path: string }[] } | { why: string } {
+  // Every test file that mentions the helper at all, NUL-separated; the
+  // file's own text decides what it reads, a call broken over lines included.
+  const listed = spawnSync(
+    "git",
+    [
+      "-C",
+      root,
+      "grep",
+      ...(untracked ? ["--untracked"] : []),
+      "-I",
+      "-l",
+      "-z",
+      "--full-name",
+      "-F",
+      "siblingFile(",
+      "--",
+      "*.test.ts",
+    ],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  // `git grep` exits 1 when nothing matches: the usual answer, not a failure.
+  if (listed.status === 1) return { reads: [] };
+  if (listed.status !== 0) return { why: (listed.stderr ?? "").trim().split("\n").pop() || `exited ${listed.status}` };
+  const reads: { suite: string; repo: string; path: string }[] = [];
+  for (const suite of (listed.stdout ?? "").split("\0").filter((l) => l !== "")) {
+    const text = readFileSync(join(root, suite), "utf8");
+    for (const m of text.matchAll(new RegExp(SIBLING_READ.source, "g"))) {
+      reads.push({ suite, repo: m[1] ?? "", path: m[2] ?? "" });
+    }
+  }
+  return { reads };
+}
+
+// The unit ids a change since the last record reaches (RESUMING), and how many
+// changed paths that is; or why it cannot be told.
+function reachSince(
+  prev: Extra,
+  rows: LedgerRow[],
+  snap: ReturnType<typeof snapshot>,
+  heads: Heads,
+): { reached: Set<string>; changed: number } | { why: string } {
+  const live = rows.filter(({ wt }) => wt !== "" && isDir(wt));
+  const wb = workbenchWorktree(rows);
+  const reached = new Set<string>();
+  const deltaOf = new Map<string, Set<string>>();
+  let changed = 0;
+  // A worktree the last run verified that is gone now: a sibling reader that
+  // read it reads another checkout, and its pass says nothing about that one.
+  const gone = Object.keys(prev.heads ?? {}).filter((key) => !(key in heads));
+  if (gone.length > 0)
+    return { why: `the last run's worktree of ${gone.join(", ")} is no longer in this thread's ledger` };
+  for (const { wt, shared } of live) {
+    const key = shared || wt;
+    const was = prev.heads?.[key];
+    const now = heads[key];
+    if (!was?.head || !now) return { why: `no earlier HEAD for ${wt}` };
+    if (!now.head) return { why: `could not read HEAD in ${wt}` };
+    const delta = new Set<string>();
+    const before = prev.repos?.[key] ?? {};
+    const after = snap[key]?.paths ?? {};
+    for (const p of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[p] !== after[p]) delta.add(p);
+    const diff = (from: string, to: string): string => {
+      if (from === to) return "";
+      const r = gitPaths(wt, ["diff", "--name-only", "-z", "--no-renames", from, to]);
+      if ("why" in r) return `git diff ${from}..${to} in ${wt} failed: ${r.why}`;
+      for (const p of r.paths) delta.add(p);
+      return "";
+    };
+    // A merge's incoming files: what MERGE_HEAD brings past its merge base.
+    const incoming = (head: string, merge: string): string => {
+      const base = out("git", ["-C", wt, "merge-base", head, merge]);
+      if (!base.ok) return `git merge-base ${head} ${merge} in ${wt} failed`;
+      return diff(base.stdout, merge);
+    };
+    const why =
+      diff(was.head, now.head) ||
+      (now.merge ? incoming(now.head, now.merge) : "") ||
+      (was.merge ? incoming(was.head, was.merge) : "");
+    if (why) return { why };
+    changed += delta.size;
+    deltaOf.set(basename(key), delta);
+    if (delta.size === 0) continue;
+    // The launcher every skill suite runs through: a change to it is a change
+    // to how every one of them ran, like a different runner.
+    if (wt === wb && delta.has(".agents/skills/run.ts"))
+      return { why: "the suite launcher .agents/skills/run.ts changed since that run" };
+    // Every folder without a lockfile of its own installs from the root's, so a
+    // change there can change what any of them ran on.
+    const lock = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"].find((f) => delta.has(f));
+    if (lock) return { why: `${lock} changed at the root of ${wt} since that run` };
+    let importers: string[];
+    try {
+      importers = importerClosure(wt, [...delta], undefined, { wide: true });
+    } catch (e) {
+      return { why: `could not read the importers: ${(e as Error).message}` };
+    }
+    for (const p of [...delta, ...importers])
+      for (const u of unitsOfPath(wt, p, wt !== wb)) reached.add(`${resolve(wt)}\0${u}`);
+  }
+  // Another ledger worktree's test that reads a changed file through
+  // siblingFile (pass 1c): its unit is reached as if the file were its own.
+  if (changed === 0) return { reached, changed };
+  for (const { wt } of live) {
+    const found = siblingReads(wt, true);
+    if ("why" in found) return { why: `could not search ${wt} for the sibling files its tests read: ${found.why}` };
+    for (const { suite, repo, path } of found.reads) {
+      if (!deltaOf.get(repo)?.has(path)) continue;
+      for (const u of unitsOfPath(wt, suite, wt !== wb)) reached.add(`${resolve(wt)}\0${u}`);
+    }
+  }
+  return { reached, changed };
+}
+
+// The units of the last run's record this run carries, after its one line
+// saying how many, or saying why none (RESUMING above).
+function carryFrom(
+  prev: Extra,
+  rows: LedgerRow[],
+  snap: ReturnType<typeof snapshot>,
+  heads: Heads,
+  headErrors: string[],
+): string[] {
+  const live = new Set(rows.filter(({ wt }) => wt !== "" && isDir(wt)).map(({ wt }) => resolve(wt)));
+  const passed = (Array.isArray(prev.passed) ? prev.passed : []).filter((id) => live.has(id.split("\0")[0] ?? ""));
+  // Before the key: a record written before the per-folder carry holds a
+  // whole-content key. Said whether or not it passed anything; no record at all
+  // is silent.
+  if (prev.result !== undefined && prev.heads === undefined) {
+    say("verify: carrying nothing — the last record predates per-folder carry");
+    return [];
+  }
+  if (passed.length === 0) return [];
+  if (prev.key !== runKey() || prev.tempCheck !== TEMP_CHECK) return [];
+  let reach: ReturnType<typeof reachSince>;
+  if (headErrors.length > 0) {
+    say(`verify: carrying nothing — ${headErrors.join("; ")}`);
+    return [];
+  }
+  try {
+    reach = reachSince(prev, rows, snap, heads);
+  } catch (e) {
+    // Anything else that stops the reach (a listed test file unreadable by the
+    // time it is read): an unknown reach could hide a reached unit.
+    reach = { why: `could not tell what the change reaches: ${errText(e)}` };
+  }
+  if ("why" in reach) {
+    say(`verify: carrying nothing — ${reach.why}`);
+    return [];
+  }
+  const carry = passed.filter((id) => !reach.reached.has(id));
+  if (carry.length > 0)
+    say(
+      `verify: carrying ${carry.length} unit(s) that passed; ${reach.changed} changed file(s) since that run reach ${passed.length - carry.length}`,
+    );
+  return carry;
+}
 
 /** Run a command; stdout back with `$(…)`'s trailing newlines removed, stderr dropped. */
 function out(cmd: string, args: string[], cwd?: string): { ok: boolean; stdout: string } {
@@ -249,6 +682,17 @@ function ledgerRows(ledger: string): LedgerRow[] {
 // each answer costs a `trunk.ts` start; the tree they ask about is the one the
 // record's digests were taken from at the start.
 const CHANGED = new Map<string, string[]>();
+// The same listing with rename detection off, asked once per worktree: the
+// record's digests and pass 1c read it, so a renamed file's old path is
+// digested (as absent) and a test naming that old path runs.
+const CHANGED_ALL = new Map<string, string[]>();
+function changedPathsAll(wt: string): string[] {
+  const hit = CHANGED_ALL.get(wt);
+  if (hit) return hit;
+  const paths = listChangedPaths(wt, true);
+  CHANGED_ALL.set(wt, paths);
+  return paths;
+}
 function changedPaths(wt: string): string[] {
   const hit = CHANGED.get(wt);
   if (hit) return hit;
@@ -257,8 +701,11 @@ function changedPaths(wt: string): string[] {
   return paths;
 }
 
-function listChangedPaths(wt: string): string[] {
+function listChangedPaths(wt: string, noRenames = false): string[] {
   const all: string[] = [];
+  // Pass 1c asks with rename detection off: a renamed file is then both its
+  // old path and its new one, so a test still reading the old path runs.
+  const nr = noRenames ? ["--no-renames"] : [];
   const read = (args: string[]): string[] => {
     const r = spawnSync("git", ["-C", wt, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     if (r.status !== 0) {
@@ -280,15 +727,15 @@ function listChangedPaths(wt: string): string[] {
   const hasTrunk = (): boolean => out("git", ["-C", wt, "rev-parse", "--verify", "-q", `origin/${vtrunk}`]).ok;
   if (vtrunk !== "" && !hasTrunk()) out("git", ["-C", wt, "fetch", "-q", "origin", vtrunk]);
   if (vtrunk !== "" && hasTrunk()) {
-    all.push(...read(["diff", "-z", `origin/${vtrunk}...HEAD`, "--name-only"]));
+    all.push(...read(["diff", "-z", ...nr, `origin/${vtrunk}...HEAD`, "--name-only"]));
   }
   // A trunk merge land.ts left uncommitted on a conflict: against HEAD, the
   // tree differs by everything the trunk brought in — other threads' landed
   // work — so it is measured against the merged trunk commit instead, which
   // leaves this thread's edits and its conflict resolutions.
   const merging = out("git", ["-C", wt, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok;
-  all.push(...read(["diff", "-z", merging ? "MERGE_HEAD" : "HEAD", "--name-only"]));
-  all.push(...read(["ls-files", "-z", "--others", "--exclude-standard"]));
+  all.push(...read(["diff", "-z", ...nr, merging ? "MERGE_HEAD" : "HEAD", "--name-only"]));
+  all.push(...read(["ls-files", "-z", "--others", "--exclude-standard", ...NO_SCRATCH_LS]));
   return sortUnique(all);
 }
 
@@ -406,23 +853,116 @@ function importerUnitsOf(wt: string, changed: string[]): { apps: string[]; share
   };
 }
 
+/** A run's exit status and its own wall time in seconds, spawn to settle. */
+type Ran = { rc: number; secs: number };
+
 /** Run `argv` in `cwd` with stdout and stderr both in `log`; its exit status. */
-function runLogged(argv: string[], cwd: string, log: string): number {
+function runLogged(argv: string[], cwd: string, log: string, env?: NodeJS.ProcessEnv): Ran {
   const fd = openSync(log, "w");
+  const start = now();
   try {
     const [cmd, ...args] = argv;
-    const r = spawnSync(cmd ?? "", args, { cwd, stdio: ["inherit", fd, fd] });
+    const r = spawnSync(cmd ?? "", args, { cwd, env, stdio: ["inherit", fd, fd] });
     if (r.error) {
       // What the shell would have said: the command was not there to run.
       spawnSync("bash", ["-c", 'echo "$1: command not found" >&2; exit 127', "verify", cmd ?? ""], {
         stdio: ["ignore", fd, fd],
       });
-      return 127;
+      return { rc: 127, secs: now() - start };
     }
-    return r.status ?? 1;
+    return { rc: r.status ?? 1, secs: now() - start };
   } finally {
     closeSync(fd);
   }
+}
+
+// ── Every test run in a temp folder of its own ──
+// See EVERY TEST RUN IN A TEMP FOLDER OF ITS OWN in the header. `problems` are
+// the FAIL lines the folder adds (left, could not list, could not remove),
+// which the caller prints after its own line for the run. `null` means the run
+// never ran or threw; the lines saying why are already printed and FAILED set.
+type TempRun = Ran & { problems: string[] };
+// The per-run folder's name, `v-XXXXXX`. Kept short on purpose: Chromium puts
+// its ProcessSingleton socket at `<TMPDIR>/org.chromium.Chromium.XXXXXX/
+// SingletonSocket`, 45 characters past TMPDIR, and a Unix socket path holds
+// 107, so TMPDIR has 62 to spend, the session's own included. A longer name
+// here leaves too little for a browser test's own scratch folder inside it, and
+// Chromium then crashes with "Socket path too long".
+const RUN_PREFIX = "v-";
+// The tool caches that live in TMPDIR, off for every run (see the header).
+const CACHES_OFF = { NODE_DISABLE_COMPILE_CACHE: "1", TSX_DISABLE_CACHE: "1" } as const;
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+async function inTempFolder(
+  label: string,
+  what: string,
+  base: NodeJS.ProcessEnv,
+  start: (env: NodeJS.ProcessEnv) => Ran | Promise<Ran>,
+): Promise<TempRun | null> {
+  let dir: string;
+  try {
+    // Absolute, so a relative TMPDIR still names this folder from a child
+    // started in another directory (an app half runs in the app's own). And
+    // short (RUN_PREFIX), because Chromium's socket lives inside TMPDIR.
+    dir = mkdtempSync(join(resolve(tmpdir()), RUN_PREFIX));
+  } catch (e) {
+    say(`FAIL ${label} — could not make its temp folder: ${errText(e)}`);
+    FAILED = 1;
+    return null;
+  }
+  let ran: Ran | null = null;
+  let threw = "";
+  const problems: string[] = [];
+  try {
+    ran = await start({ ...base, TMPDIR: dir, ...CACHES_OFF });
+  } catch (e) {
+    threw = errText(e);
+  } finally {
+    // Gone only when it is not there: a stat that fails any other way (a
+    // suite that took the search permission off a parent) is no proof it went,
+    // so it is listed and removed, and either failure is named.
+    let gone = false;
+    let realDir = false;
+    try {
+      realDir = lstatSync(dir).isDirectory();
+    } catch (e) {
+      gone = (e as NodeJS.ErrnoException).code === "ENOENT";
+    }
+    if (!gone) {
+      try {
+        const left = readdirSync(dir).sort();
+        if (left.length > 0) {
+          const names = `${left.slice(0, 5).join(", ")}${left.length > 5 ? ", …" : ""}`;
+          problems.push(`FAIL ${label} ${what} — left ${left.length} in its temp folder: ${names}`);
+        }
+      } catch (e) {
+        problems.push(`FAIL ${label} ${what} — could not list its temp folder ${dir}: ${errText(e)}`);
+      }
+      try {
+        // A suite that took its own folder's permissions away: give them back
+        // to remove it. A read-only folder inside it is the suite's to fix.
+        // Only a real folder: a suite that put a symlink in its place (dangling
+        // or not) has the link itself removed, never its target's mode changed.
+        if (realDir) chmodSync(dir, 0o700);
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch (e) {
+        problems.push(`FAIL ${label} ${what} — could not remove its temp folder ${dir}: ${errText(e)}`);
+      }
+    }
+  }
+  if (ran === null) {
+    say(`FAIL ${label} ${what} — could not run: ${threw}`);
+    for (const line of problems) say(line);
+    FAILED = 1;
+    return null;
+  }
+  return { ...ran, problems };
+}
+
+/** A suite's env as verify passes it: its own, less the NODE_TEST_CONTEXT a
+ *  `node --test` started under another reports to (it then exits 0 whatever). */
+function suiteEnv(): NodeJS.ProcessEnv {
+  const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+  return env;
 }
 
 // Verify one unit. `rel` is its repo-relative DIRECTORY (`apps/sales/sync`,
@@ -461,28 +1001,57 @@ function unitRunsTests(dir: string): boolean {
   return hasScript(`${dir}/package.json`, "test") !== 1;
 }
 
-async function verifyUnit(logs: string, wt: string, rel: string, app: string, note = ""): Promise<void> {
+// `optional`: scripts run after the unit's tests when its manifest declares
+// them, never reported missing, whichever way the tests run — a declared
+// script beside its own suites, or a manifest with no check or test, runs too.
+// `optionalOnly`: run those alone, the unit's tests covered elsewhere (a
+// product repo's root whose moved files are all apps with suites of their
+// own). A product repo's root passes ["build"].
+async function verifyUnit(
+  logs: string,
+  wt: string,
+  rel: string,
+  app: string,
+  note = "",
+  optional: string[] = [],
+  optionalOnly = false,
+): Promise<void> {
   const dir = `${wt}/${rel}`;
   const pkg = `${dir}/package.json`;
   if (!isDir(dir)) return;
+  // A product repo's unit (its root in pass 1b, an app of its own in pass 1 or
+  // pass 2) runs on the packages the nearest lockfile names.
+  if (PRODUCT_TREES.has(wt) && !productDeps(dir, app)) return;
   const manifest = isFile(pkg);
+  // An unparseable manifest (2) is kept, so runHalves names it as a FAIL.
+  const declared = manifest ? optional.filter((h) => hasScript(pkg, h) !== 1) : [];
+  if (optionalOnly) {
+    if (declared.length === 0) return;
+    if (!(await runHalves(logs, dir, app, pkg, declared))) say(`ok ${app}${note}`);
+    return;
+  }
   if (runsOwnSuites(dir)) {
     const r = await runNodeSuites(logs, SUITE_TIMEOUT, wt, rel === "." ? wt : dir, app);
+    if (await runHalves(logs, dir, app, pkg, declared)) return;
     if (r === "ok") say(`ok ${app}${note}`);
     else if (r === "none" && manifest) say(`unverified ${app} — no check or test script`);
     else if (r === "none") say(`unverified ${app} — no package.json and no test suites`);
     return;
   }
-  let missing = "";
-  let appFailed = false;
+  const missing = ["check", "test"].filter((h) => hasScript(pkg, h) === 1).join(" or ");
+  const present = ["check", "test"].filter((h) => hasScript(pkg, h) !== 1);
+  if (await runHalves(logs, dir, app, pkg, [...present, ...declared])) return;
+  if (missing !== "") say(`unverified ${app} — no ${missing} script`);
+  else say(`ok ${app}${note}`);
+}
 
-  for (const half of ["check", "test"]) {
-    const has = hasScript(pkg, half);
-    if (has === 1) {
-      missing = `${missing}${missing ? " or " : ""}${half}`;
-      continue;
-    }
-    if (has === 2) {
+// Runs each named script of the unit's manifest in a temp folder of its own,
+// in order, printing a FAIL line for each red one. True when any failed (and
+// FAILED is set): the caller prints nothing more for the unit then.
+async function runHalves(logs: string, dir: string, app: string, pkg: string, halves: string[]): Promise<boolean> {
+  let appFailed = false;
+  for (const half of halves) {
+    if (hasScript(pkg, half) === 2) {
       say(`FAIL ${app} ${half} — ${pkg} could not be parsed`);
       appFailed = true;
       FAILED = 1;
@@ -491,16 +1060,21 @@ async function verifyUnit(logs: string, wt: string, rel: string, app: string, no
     const log = `${logs}/${app.replace(/\//g, "-")}-${half}.log`;
     // `${RUNNER} ${HALF}` unquoted: the runner is split into words.
     const runner = RUNNER.split(/[ \t\n]+/).filter((w) => w !== "");
-    if (runLogged([...runner, half], dir, log) === 0) continue;
-    say(`FAIL ${app} ${half} — rerun: cd ${dir} && ${RUNNER} ${half}`);
-    say(`     log: ${log}`);
+    const r = await inTempFolder(app, half, process.env, (env) => runLogged([...runner, half], dir, log, env));
+    if (r === null) {
+      appFailed = true;
+      continue;
+    }
+    if (r.rc !== 0) {
+      say(`FAIL ${app} ${half} — rerun: cd ${dir} && ${RUNNER} ${half}`);
+      say(`     log: ${log}`);
+    }
+    for (const line of r.problems) say(line);
+    if (r.rc === 0 && r.problems.length === 0) continue;
     appFailed = true;
     FAILED = 1;
   }
-
-  if (appFailed) return;
-  if (missing !== "") say(`unverified ${app} — no ${missing} script`);
-  else say(`ok ${app}${note}`);
+  return appFailed;
 }
 
 // The two `apps/<domain>/<app>` call sites keep their short unit name, so the
@@ -547,30 +1121,37 @@ type SkillUnit = { label: string; dir: string; root: boolean; skill: boolean };
 // a file directly under `.agents/skills/`; and `.agents/checks` / `.agents/generators`
 // for a changed path anywhere beneath those. Paths anywhere else in the repo —
 // `apps/`, `journal/`, `knowledge/` — are not units. Never an empty unit name.
+function skillUnitOf(p: string): SkillUnit | null {
+  const f = p.split("/");
+  if (f[0] !== ".agents" || f.length < 3) return null;
+  if (f[1] === "skills") {
+    if (f.length === 3) return { label: ".agents/skills/(root)", dir: ".agents/skills", root: true, skill: true };
+    return f[2] ? { label: `.agents/skills/${f[2]}`, dir: `.agents/skills/${f[2]}`, root: false, skill: true } : null;
+  }
+  if (f[1] === "checks" || f[1] === "generators")
+    return { label: `.agents/${f[1]}`, dir: `.agents/${f[1]}`, root: false, skill: false };
+  return null;
+}
 function skillUnitsFor(wt: string): SkillUnit[] {
   const units = new Map<string, SkillUnit>();
   for (const p of changedPaths(wt)) {
-    const f = p.split("/");
-    if (f[0] !== ".agents" || f.length < 3) continue;
-    if (f[1] === "skills") {
-      const u: SkillUnit =
-        f.length === 3
-          ? { label: ".agents/skills/(root)", dir: ".agents/skills", root: true, skill: true }
-          : { label: `.agents/skills/${f[2]}`, dir: `.agents/skills/${f[2]}`, root: false, skill: true };
-      if (f.length === 3 || f[2]) units.set(u.label, u);
-    } else if (f[1] === "checks" || f[1] === "generators") {
-      units.set(`.agents/${f[1]}`, { label: `.agents/${f[1]}`, dir: `.agents/${f[1]}`, root: false, skill: false });
-    }
+    const u = skillUnitOf(p);
+    if (u) units.set(u.label, u);
   }
   return [...units.keys()].sort().map((k) => units.get(k) as SkillUnit);
 }
 
 // `<domain>/<slug>` of every project whose files other than markdown moved.
+// A spec's tasks.md selects its project too: it holds the live checks a
+// release runs, and a project's suite can guard them.
+const SPEC_TASKS = /\/specs\/[^/]+\/tasks\.md$/;
 function projectUnitsFor(wt: string): string[] {
   return sortUnique(
     changedPaths(wt).flatMap((p) => {
       const f = p.split("/");
-      return f[0] === "projects" && f.length >= 4 && !p.endsWith(".md") ? [`${f[1]}/${f[2]}`] : [];
+      return f[0] === "projects" && f.length >= 4 && (!p.endsWith(".md") || SPEC_TASKS.test(p))
+        ? [`${f[1]}/${f[2]}`]
+        : [];
     }),
   );
 }
@@ -651,6 +1232,11 @@ function findSuites(dir: string, root: boolean, pattern: string): { rc: number; 
   return { rc: r.status ?? 1, suites };
 }
 
+// Fractional: a limit judged on whole seconds read a 110 ms run that crossed a
+// second boundary as a whole second. Monotonic as well: a wall clock stepped
+// forward mid-run read a 110 ms run as a timeout.
+const now = (): number => performance.now() / 1000;
+
 // Signal numbers for a child that died by one, the way a shell reports it (128+n).
 const SIGNUM: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
 
@@ -668,8 +1254,15 @@ const SIGNUM: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTE
 // leave a child that ignores TERM; once TERM has gone out, the promise settles
 // only after the group is empty or the KILL has been sent — resolving on the
 // leader's exit cancelled the KILL, and that child outlived the close for good.
-function runBounded(argv: string[], cwd: string, log: string, secs: number, env?: NodeJS.ProcessEnv): Promise<number> {
+//
+// Settled, it waits once more, whatever ended the run: until the group is empty
+// or 5 s have passed, so a child still writing to the run's temp folder has
+// finished before verify lists it (EVERY TEST RUN IN A TEMP FOLDER OF ITS OWN).
+// The time it returns is spawn to settle, and the caller judges the limit on
+// it, so neither that wait nor the temp folder counts against the suite.
+function runBounded(argv: string[], cwd: string, log: string, secs: number, env?: NodeJS.ProcessEnv): Promise<Ran> {
   const fd = openSync(log, "w");
+  const start = now();
   return new Promise((done) => {
     const [cmd, ...args] = argv;
     let settled = false;
@@ -683,7 +1276,15 @@ function runBounded(argv: string[], cwd: string, log: string, secs: number, env?
       clearTimeout(dog);
       clearTimeout(killer);
       closeSync(fd);
-      done(rc);
+      const ran = { rc, secs: now() - start };
+      // The group wait is on the same monotonic clock as the run's time: a
+      // wall clock stepped forward ended it before a child's write was due.
+      const until = performance.now() + 5000;
+      const drain = (): void => {
+        if (signal(0) && performance.now() < until) setTimeout(drain, 100);
+        else done(ran);
+      };
+      drain();
     };
     const child = spawn(cmd ?? "", args, { cwd, env, stdio: ["ignore", fd, fd], detached: true });
     const signal = (sig: NodeJS.Signals | 0): boolean => {
@@ -754,29 +1355,31 @@ async function verifySkillUnit(logs: string, timeout: string, wt: string, unit: 
   // that traps TERM and exits cleanly hands back 0 — which would report a hung
   // suite as green, the one outcome this bound exists to prevent. Wall time
   // cannot be forged. A suite that takes the whole budget is called a timeout
-  // whatever it returned; at 480s that is a suite worth looking at either way.
-  const runSuite = async (argv: string[], rel: string, rerun: string): Promise<boolean> => {
+  // whatever it returned; a suite that needs all of it is worth looking at
+  // either way.
+  const runSuite = async (argv: string[], rel: string, rerun: string): Promise<void> => {
     // The WHOLE repo-relative path is flattened, not the filename taken: suites
-    // recurse (`.agents/skills/qa/scripts/tests/lib.test.sh`) and two folders can each
+    // recurse (`.agents/skills/qa/scripts/tests/lib.test.ts`) and two folders can each
     // hold a `verify.test.ts`, which would otherwise write one log over the
     // other. It begins `skills-` (the `.agents/` prefix dropped), so it cannot
     // collide with an app's `<domain>-<app>-<half>.log`.
     const log = `${logs}/${rel.replace(/^\.agents\//, "").replace(/\//g, "-")}.log`;
-    const start = Date.now();
-    const rc = await runBounded(argv, wt, log, limit);
-    const elapsed = Date.now() - start;
-    if (elapsed >= limit * 1000) {
+    const r = await inTempFolder(label, rel, suiteEnv(), (env) => runBounded(argv, wt, log, limit, env));
+    if (r === null) {
+      unitFailed = true;
+      return;
+    }
+    if (r.secs >= limit) {
       // "It never finished" and "it finished and failed" are different problems.
       say(`FAIL ${label} ${rel} — timed out after ${timeout}s`);
-    } else if (rc !== 0) {
+    } else if (r.rc !== 0) {
       say(`FAIL ${label} ${rel} — rerun: cd ${wt} && ${rerun}`);
-    } else {
-      return true;
     }
-    say(`     log: ${log}`);
+    if (r.secs >= limit || r.rc !== 0) say(`     log: ${log}`);
+    for (const line of r.problems) say(line);
+    if (r.secs < limit && r.rc === 0 && r.problems.length === 0) return;
     unitFailed = true;
     FAILED = 1;
-    return false;
   };
 
   // Bash suites stay bash: the hooks and a workbench's own folders may still
@@ -875,22 +1478,25 @@ async function runNodeSuites(
   ];
   // A `node --test` started under another one reports to it and exits 0
   // whatever its tests did, so the parent's NODE_TEST_CONTEXT is not passed on.
-  const { NODE_TEST_CONTEXT: _, ...env } = process.env;
   let unitFailed = false;
   for (const suite of ts.suites) {
     const rel = suite.startsWith(`${wt}/`) ? suite.slice(wt.length + 1) : suite;
     const log = `${logs}/${rel.replace(/\//g, "-")}.log`;
-    const start = Date.now();
-    const rc = await runBounded([process.execPath, ...flags, rel], wt, log, limit, env);
-    const elapsed = Date.now() - start;
-    if (elapsed >= limit * 1000) {
-      say(`FAIL ${label} ${rel} — timed out after ${timeout}s`);
-    } else if (rc !== 0) {
-      say(`FAIL ${label} ${rel} — rerun: cd ${wt} && node ${flags.join(" ")} ${rel}`);
-    } else {
+    const r = await inTempFolder(label, rel, suiteEnv(), (env) =>
+      runBounded([process.execPath, ...flags, rel], wt, log, limit, env),
+    );
+    if (r === null) {
+      unitFailed = true;
       continue;
     }
-    say(`     log: ${log}`);
+    if (r.secs >= limit) {
+      say(`FAIL ${label} ${rel} — timed out after ${timeout}s`);
+    } else if (r.rc !== 0) {
+      say(`FAIL ${label} ${rel} — rerun: cd ${wt} && node ${flags.join(" ")} ${rel}`);
+    }
+    if (r.secs >= limit || r.rc !== 0) say(`     log: ${log}`);
+    for (const line of r.problems) say(line);
+    if (r.secs < limit && r.rc === 0 && r.problems.length === 0) continue;
     unitFailed = true;
     FAILED = 1;
   }
@@ -939,37 +1545,46 @@ type Digests = Record<string, string>;
 // Every live ledger worktree's changed paths and their digests, keyed by the
 // row's shared checkout: a worktree removed and made again for the same repo
 // is the same repo, and unchanged content still matches.
+/** One word a shell reads back as itself: bare when safe, else single-quoted. */
+function shellWord(w: string): string {
+  // A leading `=` is zsh's command lookup, so it is quoted too.
+  return /^[\w@%+:,./-][\w@%+=:,./-]*$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`;
+}
+
 function snapshot(rows: LedgerRow[]): Record<string, { wt: string; paths: Digests }> {
   const out: Record<string, { wt: string; paths: Digests }> = {};
   for (const { wt, shared } of rows) {
     if (wt === "" || !isDir(wt)) continue;
     const paths: Digests = {};
-    for (const p of changedPaths(wt)) if (!isAfterVerifyRecord(p)) paths[p] = digest(join(wt, p));
+    for (const p of changedPathsAll(wt)) if (!isAfterVerifyRecord(p)) paths[p] = digest(join(wt, p));
     out[shared || wt] = { wt, paths };
   }
   return out;
 }
 
-function writeRecord(file: string, result: string, snap: ReturnType<typeof snapshot>): void {
+function writeRecord(file: string, result: string, snap: ReturnType<typeof snapshot>, extra: Extra = {}): void {
   const repos: Record<string, Digests> = {};
   for (const [key, { paths }] of Object.entries(snap)) repos[key] = paths;
   const tmp = `${file}.tmp.${process.pid}`;
-  writeFileSync(tmp, `${JSON.stringify({ result, repos })}\n`);
+  writeFileSync(tmp, `${JSON.stringify({ result, repos, ...extra, tempCheck: TEMP_CHECK })}\n`);
   renameSync(tmp, file);
 }
 
-// THE REVIEW RECEIPT. Implementation source
-// lands only on an independent review of the content as it is now: the same
-// reader validate.ts's review path writes for, asked of every live ledger
-// worktree. It says nothing about a thread with no implementation work (no
-// registered audit, no report carrying a coverage block), so an ad-hoc fix or a
-// planning close is judged exactly as before. A missing or crashing reader is
-// a failure, never a pass. Returns the lines to print and whether it passed.
+// THE REVIEW RECEIPT. Reviewed code lands only on an independent review of the
+// content as it is now: the same reader validate.ts's review path writes for,
+// asked of every live ledger worktree. Every thread whose worktrees change a
+// reviewed path needs one — a small fix typed into a chat as much as an
+// /implement build; a thread that changed only records needs none. A missing
+// or crashing reader is a failure, never a pass. Returns the lines to print and
+// whether it passed.
 function reviewReceipts(tid: string, rows: LedgerRow[]): { ok: boolean; lines: string[] } {
   const wts = rows.map((r) => r.wt).filter((wt) => wt !== "" && isDir(wt));
   if (wts.length === 0) return { ok: true, lines: [] };
   if (!isFile(AUDIT)) return { ok: false, lines: [`FAIL review — the receipt reader is missing: ${AUDIT}`] };
-  const r = spawnSync(process.execPath, ["--experimental-strip-types", AUDIT, "check", "--owner", tid, ...wts], {
+  // A row handed to a fresh thread was reviewed under its original audit owner
+  // by another thread; the handoff note in its worktree names it.
+  const owner = rowAuditOwner(tid, wts);
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", AUDIT, "check", "--owner", owner, ...wts], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -984,10 +1599,9 @@ function reviewReceipts(tid: string, rows: LedgerRow[]): { ok: boolean; lines: s
       .map((l) => `FAIL ${l}`),
   ];
   if (r.status === 0) return { ok: true, lines };
-  // The user's override for this landing, in their words with their name and
-  // the date, passes what the review does not cover, named (land.ts reads it too).
+  // The explicit dated waiver names what review does not cover (also checked by land.ts).
   const overriddenBy = (process.env.CLOSE_REVIEW_OVERRIDDEN_BY ?? "").trim();
-  if (r.status === 1 && lines.some((l) => l.startsWith("FAIL ")) && authorizedBy(overriddenBy))
+  if (r.status === 1 && lines.some((l) => l.startsWith("FAIL ")) && authorizedToOverrideReview(overriddenBy))
     return {
       ok: true,
       lines: [
@@ -1000,16 +1614,53 @@ function reviewReceipts(tid: string, rows: LedgerRow[]): { ok: boolean; lines: s
   return { ok: false, lines: [...lines, `FAIL review — the receipt check could not run: ${why}`] };
 }
 
+/** A shared checkout's HEAD, or "" for one git cannot answer (no commit yet), alike at the run and the stamp. */
+function checkoutHead(checkout: string): string {
+  const h = spawnSync("git", ["-C", checkout, "rev-parse", "-q", "--verify", "HEAD"], { encoding: "utf8" });
+  return h.status === 0 ? (h.stdout ?? "").trim() : "";
+}
+
 // --stamped: the record against the worktrees as they are now. Runs no suite.
 // A worktree with nothing changed needs no stamp — a thread that wrote only
 // records, or one whose earlier landing already put its work on the trunk.
-function stamped(file: string, rows: LedgerRow[], tid: string): never {
+function stamped(file: string, rows: LedgerRow[], tid: string, review: boolean): never {
   const now = snapshot(rows);
-  const receipts = reviewReceipts(tid, rows);
+  const heads = review ? null : headsOf(rows);
+  const receipts = review ? reviewReceipts(tid, rows) : { ok: true, lines: [] };
   const unreviewed = receipts.lines.filter((l) => l.startsWith("FAIL ")).map((l) => `verify: ${l.slice(5)}`);
-  const moved = Object.entries(now).filter(([, { paths }]) => Object.keys(paths).length > 0);
-  if (moved.length === 0 && unreviewed.length === 0) return exit(0);
-  let rec: { result?: unknown; repos?: Record<string, Digests> } | null = null;
+  // Before the last review every live worktree is compared, a clean one too:
+  // one whose edits were put back reads clean, yet what passed was the edits.
+  const moved = Object.entries(now).filter(([, { paths }]) => !review || Object.keys(paths).length > 0);
+  // The worktree under review must be one the ledger holds: a ledger a
+  // handoff emptied, or one holding only other worktrees, checked nothing of it.
+  const outside: string[] = [];
+  if (!review) {
+    const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
+    const here = top.status === 0 ? (top.stdout ?? "").trim() : "";
+    const real = (p: string): string => {
+      try {
+        return realpathSync(p);
+      } catch {
+        return resolve(p);
+      }
+    };
+    if (here !== "" && !rows.some(({ wt }) => wt !== "" && real(wt) === real(here)))
+      outside.push(`verify: ${here} is not in this thread's ledger — run verify.ts --before-review from it`);
+  }
+  if (
+    moved.every(([, { paths }]) => Object.keys(paths).length === 0) &&
+    unreviewed.length === 0 &&
+    outside.length === 0 &&
+    (review || !isFile(file))
+  )
+    return exit(0);
+  let rec: {
+    result?: unknown;
+    repos?: Record<string, Digests>;
+    tempCheck?: unknown;
+    heads?: Heads;
+    siblings?: Record<string, { head: string; reader: boolean }>;
+  } | null = null;
   if (isFile(file)) {
     try {
       rec = JSON.parse(readFileSync(file, "utf8"));
@@ -1017,7 +1668,7 @@ function stamped(file: string, rows: LedgerRow[], tid: string): never {
       rec = null;
     }
   }
-  const why: string[] = [...unreviewed];
+  const why: string[] = [...unreviewed, ...outside];
   for (const [key, { wt, paths }] of moved) {
     if (rec === null) {
       why.push(`verify: ${wt}: verify never ran on this worktree`);
@@ -1025,6 +1676,10 @@ function stamped(file: string, rows: LedgerRow[], tid: string): never {
     }
     if (rec.result !== "pass") {
       why.push(`verify: ${wt}: the last run ${rec.result === "incomplete" ? "did not finish" : "failed"}`);
+      continue;
+    }
+    if (rec.tempCheck !== TEMP_CHECK) {
+      why.push(`verify: ${wt}: verify has changed since this record — run verify.ts again`);
       continue;
     }
     const was = rec.repos?.[key];
@@ -1035,6 +1690,58 @@ function stamped(file: string, rows: LedgerRow[], tid: string): never {
     const differ = sortUnique([...Object.keys(paths), ...Object.keys(was)]).filter((p) => paths[p] !== was[p]);
     if (differ.length > 0) why.push(`verify: ${wt}: changed since verify passed: ${differ.join(", ")}`);
   }
+  // Before the last review a commit or a merge of main counts too, in every
+  // live worktree the ledger holds, a clean one included: the thread's own
+  // files can read the same while the code they run with, or a sibling repo's
+  // test that reads them (pass 1c), moved. land.ts's stamp keeps
+  // its content rule; its merged-tree check covers a merge.
+  // A record that is no pass was said above for the worktrees that moved.
+  if (heads !== null && rec !== null && rec.result === "pass") {
+    const then = rec.heads ?? {};
+    for (const { wt, shared } of rows) {
+      const now = heads.heads[shared || wt];
+      if (now === undefined) continue; // not a live worktree
+      const was = then[shared || wt];
+      if (heads.errors.length > 0 || !was)
+        why.push(
+          `verify: ${wt}: HEAD moved since verify passed, or could not be compared${heads.errors.length > 0 ? `: ${heads.errors.join("; ")}` : ""}`,
+        );
+      else if (now.head !== was.head || now.merge !== was.merge)
+        why.push(
+          `verify: ${wt}: HEAD moved since verify passed (${was.head.slice(0, 8)} → ${now.head.slice(0, 8)}${now.merge ? `, merging ${now.merge.slice(0, 8)}` : ""})`,
+        );
+    }
+  }
+  if (heads !== null && rec !== null && rec.result === "pass") {
+    if (rec.siblings === undefined)
+      why.push("verify: the last run kept no shared checkouts — run verify.ts --before-review again");
+    // Shared checkouts move all day, so one that moved holds the review only
+    // when its tests read what this thread changed, then or now: keeping every
+    // move would refuse nearly every run, and keeping only the readers would
+    // miss a checkout that gains such a test.
+    const changedIn = new Map<string, Set<string>>();
+    for (const [key, { paths }] of Object.entries(now)) changedIn.set(basename(key), new Set(Object.keys(paths)));
+    // One cloned since that run was searched by nothing.
+    const held = new Set(rows.flatMap(({ wt, shared }) => (wt !== "" && isDir(wt) ? [basename(shared || wt)] : [])));
+    const known: Record<string, { head: string; reader: boolean } | undefined> = { ...rec.siblings };
+    if (rec.siblings !== undefined)
+      for (const dir of sharedCheckouts()) if (!(dir in known) && !held.has(basename(dir))) known[dir] = undefined;
+    for (const [checkout, was] of Object.entries(known)) {
+      const since = was === undefined ? "new" : "moved";
+      if (was !== undefined && checkoutHead(checkout) === was.head) continue;
+      if (was?.reader) {
+        why.push(`verify: ${checkout}: moved since verify passed`);
+        continue;
+      }
+      const found = siblingReads(checkout, false);
+      if ("why" in found)
+        why.push(
+          `verify: ${checkout}: ${since} since verify passed, and its tests could not be searched: ${found.why}`,
+        );
+      else if (found.reads.some(({ repo, path }) => changedIn.get(repo)?.has(path)))
+        why.push(`verify: ${checkout}: ${since} since verify passed, and its tests read what this thread changed`);
+    }
+  }
   if (why.length === 0) return exit(0);
   process.stderr.write(why.map((l) => `${l}\n`).join(""));
   return exit(1);
@@ -1042,9 +1749,10 @@ function stamped(file: string, rows: LedgerRow[], tid: string): never {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const STAMPED = args[0] === "--stamped";
-  if (args.length > (STAMPED ? 1 : 0)) {
-    process.stderr.write("usage: verify.ts [--stamped]\n");
+  const STAMPED = args.includes("--stamped");
+  const BEFORE_REVIEW = args.includes("--before-review");
+  if (args.length !== new Set(args).size || args.some((a) => a !== "--stamped" && a !== "--before-review")) {
+    process.stderr.write("usage: verify.ts [--stamped] [--before-review]\n");
     exit(2);
   }
   const tid = spawnSync(process.execPath, ["--experimental-strip-types", THREAD, "--id"], {
@@ -1069,14 +1777,33 @@ async function main(): Promise<void> {
   // A question about the last run, asked of the ledger as it stands: it
   // registers nothing, because land.ts has seeded the ledger by the time it asks.
   if (STAMPED) {
-    if (!isFile(LEDGER)) exit(0);
-    stamped(RECORD, ledgerRows(LEDGER), TID);
+    if (!isFile(LEDGER)) {
+      // land.ts seeds the ledger before it asks, so its stamp reads no ledger
+      // as nothing changed. Before the last review it means no run here has
+      // registered a worktree, so none checked one, whatever it recorded: its
+      // first run registers this thread's T3 worktree.
+      if (!BEFORE_REVIEW) exit(0);
+      process.stderr.write(
+        "verify: verify has not run in this thread — run verify.ts --before-review; if it registers no worktree, run write-root.sh . from the thread's worktree first\n",
+      );
+      exit(1);
+    }
+    stamped(RECORD, ledgerRows(LEDGER), TID, !BEFORE_REVIEW);
   }
 
+  // What the last run passed, read before this run replaces its record.
+  let PREV: Extra = {};
+  if (isFile(RECORD)) {
+    try {
+      PREV = JSON.parse(readFileSync(RECORD, "utf8")) as Extra;
+    } catch {
+      PREV = {};
+    }
+  }
   // Whatever an earlier run recorded stops counting now: a run that halts
   // anywhere below leaves `incomplete` behind, never that run's pass.
   mkdirSync(threadDir, { recursive: true });
-  writeRecord(RECORD, "incomplete", {});
+  writeRecord(RECORD, "incomplete", {}, { heads: {} });
 
   // REGISTER THE THREAD'S OWN WORKTREE BEFORE READING THE LEDGER. A session that
   // edited only app code has never called the resolver — nothing asked it where
@@ -1114,8 +1841,10 @@ async function main(): Promise<void> {
   const LOGS = `${threadDir}/verify`;
 
   if (!isFile(LEDGER)) {
+    if (PREV.result !== undefined && PREV.heads === undefined)
+      say("verify: carrying nothing — the last record predates per-folder carry");
     say("verify: this thread owns no worktrees yet — nothing to verify");
-    writeRecord(RECORD, "pass", {});
+    writeRecord(RECORD, "pass", {}, { heads: {} });
     exit(0);
   }
 
@@ -1145,6 +1874,25 @@ async function main(): Promise<void> {
   };
   // The content this run verifies, taken before any suite runs.
   const SNAP = snapshot(rows);
+  const { heads: HEADS, errors: HEAD_ERRORS } = headsOf(rows);
+  // Written to the record before any unit runs: a run cut off part way keeps them.
+  const CARRY = carryFrom(PREV, rows, SNAP, HEADS, HEAD_ERRORS);
+  RUN = {
+    file: RECORD,
+    snap: SNAP,
+    key: runKey(),
+    // A HEAD or MERGE_HEAD git could not answer is no baseline for the next
+    // run: it finds no earlier HEAD and carries nothing.
+    heads: HEAD_ERRORS.length > 0 ? {} : HEADS,
+    carry: new Set(CARRY),
+    visited: new Set(),
+    passed: [...CARRY],
+    siblings: {},
+  };
+  persist();
+
+  const WORKBENCH_WT = workbenchWorktree(rows);
+  PRODUCT_TREES = new Set(rows.map((r) => r.wt).filter((wt) => wt !== "" && wt !== WORKBENCH_WT));
 
   // ── Pass 1: apps whose own files moved ─────────────────────────────────────
 
@@ -1159,7 +1907,7 @@ async function main(): Promise<void> {
       const key = `${wt}\0${app}`;
       if (SEEN.includes(key)) continue;
       SEEN.push(key);
-      await verifyApp(logsFor(wt, app), wt, app);
+      await carried(wt, app, () => verifyApp(logsFor(wt, app), wt, app));
     }
 
     // The integrations whose own files moved AND which declare a half to run.
@@ -1179,7 +1927,7 @@ async function main(): Promise<void> {
         const found = findSuites(`${wt}/${integ}`, false, "*.test.ts");
         if (!isDir(`${wt}/${integ}`) || (found.rc === 0 && found.suites.length === 0)) continue;
       }
-      await verifyUnit(logsFor(wt, integ), wt, integ, integ);
+      await carried(wt, integ, () => verifyUnit(logsFor(wt, integ), wt, integ, integ));
       SHARED_SEEN.add(`${wt}\0${integ}`);
     }
   }
@@ -1189,7 +1937,7 @@ async function main(): Promise<void> {
   // A ledger row that is not the workbench worktree is a product repo's (a
   // site, an app with a repo of its own). When anything in it moved and its
   // root carries a package.json, its own `check` and `test` run from that
-  // root, exactly as an app's do, and a red half fails the close: a product
+  // root, exactly as an app's do, then its `build` when it declares one, and a red half fails the close: a product
   // repo whose push builds without testing is tested here or nowhere.
   // Labelled by the repo's name. Kept out of SEEN, which is about APPS.
   // A root with no package.json runs its own `*.test.ts` suites, or is named
@@ -1203,6 +1951,7 @@ async function main(): Promise<void> {
     // suites still run when any moved file is not an app's with a suite of its
     // own — a root config, a contract test, or an app file the root tests
     // (Contextium v9.2.0 review).
+    let rootTests = true;
     if (isDir(`${wt}/apps`)) {
       const ownSuite = (p: string): boolean => {
         // The app pass 1 verifies this file under (appOf).
@@ -1213,9 +1962,139 @@ async function main(): Promise<void> {
         // check-only manifest runs no test, so its test files cover nothing.
         return unitRunsTests(`${wt}/apps/${app}`);
       };
-      if (!moved.some((p) => !ownSuite(p))) continue;
+      rootTests = moved.some((p) => !ownSuite(p));
     }
-    await verifyUnit(logsFor(wt, basename(shared || wt)), wt, ".", basename(shared || wt));
+    const repo = basename(shared || wt);
+    // Its build too, when declared: a push can pass check and test, then fail
+    // its build on a server-only module in the browser bundle, and leave the
+    // trunk undeployable.
+    // Moved files all covered by their apps' own suites still build the root.
+    await carried(wt, repo, () => verifyUnit(logsFor(wt, repo), wt, ".", repo, "", ["build"], !rootTests), ROOT_UNIT);
+  }
+
+  // ── Pass 1c: other repos' suites that read a file this thread changed ─────
+  //
+  // A product repo's test that holds its copy of a rule to a sibling repo's
+  // file names that file as `siblingFile("<repo>", "<path>")`, a helper of the
+  // reading repo's own. Pass 1b runs such a test only when its own
+  // repo's files moved, so a change to the file it reads would land unchecked
+  // and break the reading repo's next push. So every git checkout
+  // directly under ~/code (VERIFY_CODE_ROOT overrides) is asked which of its
+  // `*.test.ts` files name a sibling file, and a suite naming one that this
+  // thread's worktree of that repo changed runs here: from this thread's
+  // worktree of the reading repo when it holds one, else from its shared
+  // checkout, with the UPSTREAM_<REPO>_DIR variables above pointing it at the
+  // changed files. A suite is searched for and run in the same tree, the
+  // untracked suites of a worktree included: with `node --test`, or, when the
+  // repo's manifest declares a `test:siblings` script (a preload, a variable
+  // its contract tests need), through that script with the suite appended, so
+  // the repo's own shell reads its quoting and settings. A reader is run here even when pass 1b
+  // ran its repo: that run reads whatever upstream its manifest points at,
+  // this one the worktree whose change selected the suite. Never carried: the
+  // shared checkout it may run from is not in the content key.
+  const changedIn = new Map<string, Set<string>>();
+  const worktreeOf = new Map<string, string>();
+  for (const { wt, shared } of rows) {
+    if (wt === "" || !isDir(wt)) continue;
+    const repo = basename(shared || wt);
+    worktreeOf.set(repo, wt);
+    changedIn.set(repo, new Set(changedPathsAll(wt)));
+  }
+  for (const checkout of sharedCheckouts()) {
+    const reader = basename(checkout);
+    const held = worktreeOf.get(reader);
+    const root = held ?? checkout;
+    // Its HEAD, for the stamp before the last review: these suites are never
+    // carried, so a commit there after this run can fail the close's.
+    // A search that fails keeps it as no reader; the stamp searches it again.
+    if (held === undefined && RUN) RUN.siblings[checkout] = { head: checkoutHead(checkout), reader: false };
+    const found = siblingReads(root, held !== undefined);
+    if ("why" in found) {
+      // Which of its suites are due is unknown, so none can be called passed.
+      say(`FAIL ${reader} — could not search its tests for the sibling files they read: ${found.why}`);
+      FAILED = 1;
+      continue;
+    }
+    const due: string[] = [];
+    const reads = new Map<string, string>();
+    // The repos each suite reads a changed file of, pinned to this thread's
+    // worktree of each whatever UPSTREAM_<REPO>_DIR the caller set.
+    const pins = new Map<string, Record<string, string>>();
+    for (const { suite, repo, path } of found.reads) {
+      const upstream = worktreeOf.get(repo);
+      if (upstream === undefined || !changedIn.get(repo)?.has(path)) continue;
+      if (!due.includes(suite)) due.push(suite);
+      if (!reads.has(suite)) reads.set(suite, `${repo} ${path}`);
+      const pin = pins.get(suite) ?? {};
+      pin[`UPSTREAM_${repo.toUpperCase().replace(/\W/g, "_")}_DIR`] = upstream;
+      pins.set(suite, pin);
+    }
+    // The HEAD read before the search stays: a commit that landed during it was
+    // not searched, and a later HEAD would hide it from the stamp.
+    const noted = held === undefined ? RUN?.siblings[checkout] : undefined;
+    if (noted) noted.reader = due.length > 0;
+    if (due.length === 0) continue;
+    const label = reader;
+    // The repo's own command for its contract tests, when it declares one.
+    const viaScript = hasScript(join(root, "package.json"), "test:siblings") === 0;
+    const flags = [
+      "--test",
+      "--experimental-strip-types",
+      "--experimental-test-module-mocks",
+      "--preserve-symlinks",
+      "--preserve-symlinks-main",
+    ];
+    const { NODE_TEST_CONTEXT: _, ...inherited } = process.env;
+    let red = false;
+    for (const suite of due) {
+      const pin = pins.get(suite) ?? {};
+      const env = { ...inherited, ...pin };
+      const log = `${logsFor(root, label)}/${label}-${suite.replace(/\//g, "-")}.log`;
+      const limit = Number(SUITE_TIMEOUT);
+      const argv = viaScript
+        ? [...RUNNER.split(/[ \t\n]+/).filter((w) => w !== ""), "test:siblings", "--", suite]
+        : [process.execPath, ...flags, suite];
+      // In this thread's product worktree, the suite runs on the packages the
+      // lockfile nearest it names (an app may have its own). The repo's root gets
+      // its own too only when its test:siblings command (a preload) runs from there.
+      const suiteDir = join(root, dirname(suite));
+      const rootToo = viaScript && suiteDir !== join(root, ".");
+      if (held !== undefined && !((!rootToo || productDeps(root, label)) && productDeps(suiteDir, label))) {
+        red = true;
+        continue;
+      }
+      const r = await inTempFolder(label, suite, env, (runEnv) => runBounded(argv, root, log, limit, runEnv));
+      if (r === null) {
+        red = true;
+        continue;
+      }
+      const rc = r.rc;
+      if (r.secs >= limit) say(`FAIL ${label} ${suite} — timed out after ${SUITE_TIMEOUT}s`);
+      else if (rc !== 0) {
+        // Every UPSTREAM_<REPO>_DIR the run had, so the rerun reads the same trees.
+        const vars = Object.entries(env)
+          .filter(([k, v]) => /^UPSTREAM_\w+_DIR$/.test(k) && v)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, v]) => `${k}=${shellWord(v ?? "")}`)
+          .join(" ");
+        say(`FAIL ${label} ${suite} — it reads ${reads.get(suite)}, which this thread changed; update ${label}'s`);
+        const cmd = viaScript ? `${RUNNER} test:siblings --` : `node ${flags.map(shellWord).join(" ")}`;
+        say(`     copy in a worktree of it (bash .agents/skills/close/scripts/write-root.sh ${shellWord(checkout)})`);
+        say(`     rerun: cd ${shellWord(root)} && ${vars} ${cmd} ${shellWord(suite)}`);
+        // Its repo's `test` script is not read: a suite that needs a preload
+        // or a setting from it fails here, loudly, until the repo names them.
+        if (!viaScript)
+          say(
+            `     a suite that needs ${label}'s setup to run names it as a "test:siblings" script in its package.json`,
+          );
+      }
+      if (r.secs >= limit || rc !== 0) say(`     log: ${log}`);
+      for (const line of r.problems) say(line);
+      if (r.secs < limit && rc === 0 && r.problems.length === 0) continue;
+      red = true;
+      FAILED = 1;
+    }
+    if (!red) say(`ok ${label} (${due.join(", ")}: reads what this thread changed)`);
   }
 
   // ── Pass 2: nothing moved in any app, but shared code did ──────────────────
@@ -1262,13 +2141,15 @@ async function main(): Promise<void> {
           // takes ten minutes is its own kind of failure.
           say(`unverified ${app} — imports shared code, and ${COUNT} importers is past the cap of ${CAP}`);
         } else {
-          await verifyApp(logsFor(wt, app), wt, app, " (imports shared code this thread changed)");
+          await carried(wt, app, () =>
+            verifyApp(logsFor(wt, app), wt, app, " (imports shared code this thread changed)"),
+          );
         }
       }
       for (const { wt, unit } of sharedCandidates) {
         if (COUNT > Number(CAP))
           say(`unverified ${unit} — imports shared code, and ${COUNT} importers is past the cap of ${CAP}`);
-        else await verifyUnit(logsFor(wt, unit), wt, unit, unit);
+        else await carried(wt, unit, () => verifyUnit(logsFor(wt, unit), wt, unit, unit));
       }
     }
   }
@@ -1341,11 +2222,11 @@ async function main(): Promise<void> {
       // link exposes `.agents/skills/`, and a checks-only session touched none of it.
       if (unit.skill) SKILLS_TOUCHED = true;
       SKILLS_SEEN.push(unit.label);
-      await verifySkillUnit(LOGS, SKILLS_TIMEOUT, WB_WT, unit);
+      await carried(WB_WT, unit.label, () => verifySkillUnit(LOGS, SKILLS_TIMEOUT, WB_WT, unit));
     }
 
     for (const unit of projectUnitsFor(WB_WT)) {
-      await verifyProjectUnit(LOGS, SKILLS_TIMEOUT, WB_WT, unit);
+      await carried(WB_WT, `projects/${unit}`, () => verifyProjectUnit(LOGS, SKILLS_TIMEOUT, WB_WT, unit));
     }
 
     // ── The backstop ─────────────────────────────────────────────────────────
@@ -1420,15 +2301,26 @@ async function main(): Promise<void> {
     say("verify: no app files changed in this thread's worktrees — skills units above");
   }
 
-  const receipts = reviewReceipts(TID, rows);
+  const receipts = BEFORE_REVIEW ? { ok: true, lines: [] } : reviewReceipts(TID, rows);
   for (const l of receipts.lines) say(l);
+  if (BEFORE_REVIEW) say("verify: the review receipt is not checked (--before-review); the close checks it");
   if (!receipts.ok) {
     say("     an independent review must cover this content before it lands — run /implement-audit (its");
     say("     driver reuses what is still covered), or restore the reviewed bytes");
     FAILED = 1;
   }
 
-  writeRecord(RECORD, FAILED ? "fail" : "pass", SNAP);
+  // A carried unit this run did not select leaves the record: a run that
+  // selects it again runs it. A run cut off
+  // before this line keeps every carried unit, which is what it is seeded for.
+  const run = RUN;
+  const passed = run.passed.filter((id) => !run.carry.has(id) || run.visited.has(id));
+  writeRecord(RECORD, FAILED ? "fail" : "pass", SNAP, {
+    key: run.key,
+    passed,
+    heads: run.heads,
+    siblings: run.siblings,
+  });
   exit(FAILED);
 }
 

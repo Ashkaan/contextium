@@ -56,10 +56,22 @@
 // and an `answered: <vendor>/<model>` line naming who did the review.
 //
 // Round cap: at most MAX_FOLLOW_UPS follow-ups (four reviews in all) per spec
-// and thread, counted in ~/.cache/workbench/spec-audit-rounds/<sha256 of the
-// spec's real path and the thread id>. The thread id is WORKBENCH_THREAD_ID,
-// else T3CODE_THREAD_ID; with neither the cap fails open and nothing is
-// counted. Only a follow-up that passed validation spends a round.
+// and audit owner, counted in ~/.cache/workbench/spec-audit-rounds/<sha256 of
+// the spec's repository, its path in that repository, and the audit owner>.
+// The owner is CODE_REVIEW_LOOP_ID (.agents/skills/review/SKILL.md § Where things are
+// found, One audit, one budget), set explicitly on every round. Rounds once
+// ran in stand-by threads, each with its own id, and keyed on the executing
+// thread each one counted alone and the cap never tripped; the calling thread
+// now runs every round, and the explicit owner still keeps a helper auditing
+// for another thread on that thread's count.
+// The repository is its git common directory, so every worktree of it shares
+// one count; a spec in no repository is keyed on its real path. Inside T3 a
+// follow-up without CODE_REVIEW_LOOP_ID is exit 2; outside T3 the owner falls
+// back to WORKBENCH_THREAD_ID, else T3CODE_THREAD_ID, and with none the cap
+// fails open and nothing is counted. Only a follow-up that passed validation
+// spends a round. The count is read and written under a lock, and read again
+// before it is spent: a follow-up that finishes once others have spent the last
+// round is not counted, prints no verdict and exits 5.
 //
 // Exit:
 //   0    A vendor answered.
@@ -72,7 +84,7 @@
 //        FRESH context with its own agent and records
 //        `spec-audit: claude-fallback (fresh context, NOT independent) …` — a
 //        completed but weaker audit, never an independent one.
-//   5    A fourth follow-up on this spec in this thread. NOT sent.
+//   5    A fourth follow-up on this spec under this audit owner. NOT sent.
 //   124  Chain exhausted and the last slot's failure was a timeout.
 //
 // Note the exit codes: caller errors are 2, not 1, so
@@ -93,9 +105,11 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../packages/cli-exit/cli-exit.ts";
+import { homeLockPath, withLock } from "../../packages/file-lock/file-lock.ts";
+import { inT3ReviewContext } from "../close/scripts/t3-db.ts";
 import { policyRunChain, salvageTriageLine, type ValidatorResult } from "./policy-chain.ts";
 
 const err = (line: string): void => {
@@ -137,7 +151,7 @@ const ROUND_ONE_LINE = /^\[(must-fix|should-fix|nit|idea)\]/;
 const FOLLOW_UP_LINE = /^\[(resolved|open|must-fix|should-fix)\]/;
 const VERDICT_LINE = /^\[(resolved|open)\]/;
 
-/** Follow-ups allowed per spec and thread after round 1: four reviews in all. */
+/** Follow-ups allowed per spec and audit owner after round 1: four reviews in all. */
 const MAX_FOLLOW_UPS = 3;
 
 /**
@@ -160,7 +174,11 @@ function normalizedLines(text: string, followUp: boolean): string[] {
 
 /** The finding ID a verdict line names: its first word, trailing punctuation dropped. */
 function verdictId(line: string): string {
-  const word = line.replace(/^\[[a-z-]+\]/, "").trimStart().split(/\s/, 1)[0] ?? "";
+  const word =
+    line
+      .replace(/^\[[a-z-]+\]/, "")
+      .trimStart()
+      .split(/\s/, 1)[0] ?? "";
   return word.replace(/[:,.;]+$/, "");
 }
 
@@ -187,7 +205,9 @@ function readDispositions(path: string): { ids: string[]; text: string } {
     if (l.trim() === "") return;
     const m = /^(F\d+) (accepted|pushback): *\S/.exec(l);
     if (!m) {
-      err(`Error: follow-up file ${path} line ${i + 1} is not "F<n> accepted: <what changed>" or "F<n> pushback: <rationale>": ${l}`);
+      err(
+        `Error: follow-up file ${path} line ${i + 1} is not "F<n> accepted: <what changed>" or "F<n> pushback: <rationale>": ${l}`,
+      );
       exit(2);
     }
     const id = m[1] as string;
@@ -204,11 +224,76 @@ function readDispositions(path: string): { ids: string[]; text: string } {
   return { ids, text };
 }
 
-/** This spec's follow-up counter for this thread, or null when no thread id is set (the cap fails open). */
+/**
+ * Which spec this is, whichever checkout holds it: the repository's git common
+ * directory and the spec's path inside the worktree, so two worktrees of one
+ * repo share a count and two repos with the same `specs/001-x/` do not. Git
+ * runs with every inherited GIT_* variable removed, so a stray GIT_DIR or
+ * ceiling cannot make a real checkout read as no repository. Only git's own
+ * no-repository diagnostic (exit 128, in the C locale, a line opening "fatal:
+ * not a git repository (or any ...)") falls back to the real path — a path
+ * that merely contains those words, as in a dubious-ownership refusal, does
+ * not — and any other failure is
+ * exit 2, since a real-path key would open a second count for the same spec.
+ */
+const NO_REPOSITORY =
+  /^fatal: not a git repository \(or any (of the parent directories|parent up to mount point .*)\)/m;
+
+function specIdentity(spec: string): string {
+  const real = realpathSync(spec);
+  const dir = isDir(real) ? real : dirname(real);
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_") && k !== "LANGUAGE")),
+    LC_ALL: "C",
+  };
+  const r = spawnSync(
+    "git",
+    ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+    {
+      encoding: "utf8",
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const stderr = (r.stderr ?? "").trim();
+  if (r.status === 128 && NO_REPOSITORY.test(stderr)) return `path\0${real}`;
+  const lines = (r.stdout ?? "").split("\n").filter((l) => l !== "");
+  if (r.status !== 0 || r.error || lines.length !== 2 || !lines.every((l) => isAbsolute(l))) {
+    err(
+      `Error: cannot tell which repository holds ${spec} (git rev-parse: ${r.error?.message || stderr || `exit ${r.status}, output ${JSON.stringify(r.stdout ?? "")}`}); the follow-up cap needs it. Not sent.`,
+    );
+    exit(2);
+  }
+  let common: string;
+  let top: string;
+  try {
+    [common, top] = lines.map((l) => realpathSync(l)) as [string, string];
+  } catch (e) {
+    err(
+      `Error: cannot tell which repository holds ${spec} (git rev-parse named ${lines.join(" and ")}: ${(e as Error).message}); the follow-up cap needs it. Not sent.`,
+    );
+    exit(2);
+  }
+  return `repo\0${common}\0${relative(top, real)}`;
+}
+
+/**
+ * The audit owner: CODE_REVIEW_LOOP_ID, else (outside T3, where nothing else
+ * can name the owner) the executing thread. Empty when none is set.
+ */
+function auditOwner(): string {
+  return (
+    process.env.CODE_REVIEW_LOOP_ID?.trim() || process.env.WORKBENCH_THREAD_ID || process.env.T3CODE_THREAD_ID || ""
+  );
+}
+
+/** This spec's follow-up counter for this audit owner, or null when no owner is set (the cap fails open). */
 function roundCounter(spec: string): string | null {
-  const thread = process.env.WORKBENCH_THREAD_ID || process.env.T3CODE_THREAD_ID || "";
-  if (thread === "") return null;
-  const key = createHash("sha256").update(`${realpathSync(spec)}\0${thread}`).digest("hex");
+  const owner = auditOwner();
+  if (owner === "") return null;
+  const key = createHash("sha256")
+    .update(`${specIdentity(spec)}\0${owner}`)
+    .digest("hex");
   return join(homedir(), ".cache", "workbench", "spec-audit-rounds", key);
 }
 
@@ -216,6 +301,12 @@ function followUpsSpent(counter: string): number {
   if (!existsSync(counter)) return 0;
   const n = Number(readFileSync(counter, "utf8").trim());
   return Number.isInteger(n) && n >= 0 ? n : 0;
+}
+
+/** Run <fn>, which reads or writes the count, while no other follow-up on it
+ *  can. Never held across the vendor call. Throws when the lock cannot be taken. */
+function underLock<T>(counter: string, fn: () => T): T {
+  return withLock(homeLockPath("workbench", `spec-audit-${basename(counter)}`), fn);
 }
 
 function countLines(lines: string[], re: RegExp): number {
@@ -233,9 +324,27 @@ async function main(): Promise<void> {
   const SPEC_FILE = argv[0] as string;
   const BRIEF = argv[1] as string;
   const FOLLOW_UP_FILE = argv[3] ?? "";
-  const FOLLOW_UP = FOLLOW_UP_FILE !== "";
+  const FOLLOW_UP = argv.length === 4;
+  // Inside T3 the owner is always explicit: a worktree several threads share
+  // has no one executing thread to fall back on, and a helper auditing for
+  // another thread counts on that thread's cap. A follow-up without one would
+  // count alone and never reach the cap. Round 1 spends nothing and is not refused. Checked as soon as the
+  // command's form (its argument count) is recognized, before any of its
+  // values is validated, so no value error can mask it.
+  if (FOLLOW_UP && !process.env.CODE_REVIEW_LOOP_ID?.trim() && inT3ReviewContext()) {
+    err(
+      "Error: CODE_REVIEW_LOOP_ID is required in T3 for a follow-up; pass the audit owner's thread id (.agents/skills/review/SKILL.md § Where things are found, One audit, one budget).",
+    );
+    exit(2);
+  }
 
-  if (!isFile(SPEC_FILE) && !isDir(SPEC_FILE)) {
+  if (FOLLOW_UP && FOLLOW_UP_FILE === "") {
+    err("Error: --follow-up needs a dispositions file; an empty path is not a round 1");
+    exit(2);
+  }
+
+  const SPEC_IS_FOLDER = isDir(SPEC_FILE);
+  if (!SPEC_IS_FOLDER && !isFile(SPEC_FILE)) {
     err(`Error: SPEC file not found: ${SPEC_FILE}`);
     exit(2);
   }
@@ -249,18 +358,28 @@ async function main(): Promise<void> {
   // The cap is checked before anything is sent, and spent only once a follow-up
   // passes validation below, so a vendor failure never costs a round.
   const COUNTER = FOLLOW_UP ? roundCounter(SPEC_FILE) : null;
-  const SPENT = COUNTER === null ? 0 : followUpsSpent(COUNTER);
+  let SPENT = 0;
+  if (COUNTER !== null) {
+    try {
+      SPENT = underLock(COUNTER, () => followUpsSpent(COUNTER));
+    } catch (e) {
+      err(`[spec-audit] could not lock the follow-up count (${(e as Error).message}); reading it unlocked`);
+      SPENT = followUpsSpent(COUNTER);
+    }
+  }
   if (FOLLOW_UP && COUNTER === null) {
-    err("[spec-audit] no WORKBENCH_THREAD_ID or T3CODE_THREAD_ID — the follow-up cap is not enforced");
+    err(
+      "[spec-audit] no CODE_REVIEW_LOOP_ID, WORKBENCH_THREAD_ID or T3CODE_THREAD_ID — the follow-up cap is not enforced",
+    );
   }
   if (SPENT >= MAX_FOLLOW_UPS) {
-    err(`Error: this spec has had its ${MAX_FOLLOW_UPS} follow-up rounds in this thread (four reviews). Not sent.`);
+    err(`Error: this spec has had its ${MAX_FOLLOW_UPS} follow-up rounds under this audit owner (four reviews). Not sent.`);
     err("Settle each finding still open yourself (.agents/skills/spec-audit/SKILL.md), asking the user only what they alone can answer.");
     exit(5);
   }
 
   let SPEC_CONTENTS = "";
-  if (isDir(SPEC_FILE)) {
+  if (SPEC_IS_FOLDER) {
     // spec.md holds the behavior contract and plan.md the shape; a folder missing
     // either would be "audited" without the part the review exists to read.
     for (const f of ["spec.md", "plan.md"]) {
@@ -346,14 +465,21 @@ NO_FINDINGS is a FAILED round: every ID needs a verdict.
 DISPOSITIONS:
 ${DISPOSITIONS.text}`;
   } else {
+    const folderFailureChecks = SPEC_IS_FOLDER
+      ? `
+   For a changed service or process call or wait, examine each credible
+   failure whether or not it has happened. Require plan.md to state the
+   observable caller response and link to the test task in tasks.md that proves it.
+   Flag a missing failure, missing test task, or test that does not prove the response.`
+      : "";
     ROUND_INSTRUCTIONS = `
 ROUND 1 — Adversarial review of the SPEC below. Find design flaws BEFORE code
 is written.
 
 CRITICAL FRAMING — this SPEC exists where every caller is the owner's own code. Defense-in-depth
 findings (per-caller credentials, allowlists, retry primitives, isolation
-layers) MUST be weighed against the simplest mechanism that works, and nothing
-is built for a failure mode that has not occurred. If a finding adds a
+layers) MUST be weighed against the simplest mechanism that works. Propose
+new guards for failures that have occurred. If a finding adds a
 control surface against an unenumerated threat, downgrade it to [nit] or
 omit. Defense-in-depth is over-engineering until a real threat is named.
 
@@ -369,7 +495,7 @@ Attack across these dimensions:
 6. Doc surface drift — which READMEs / SPECs / index files will go stale,
    and is the SPEC's "what changes" section accounting for them?
 7. Failure modes — refuse-to-write conditions, partial-success behavior,
-   retry-exhausted state.
+   retry-exhausted state.${folderFailureChecks}
 8. Class-fix atomicity — if the SPEC describes a fix to a shared mechanism,
    does it sweep all peers in the same session, or quietly defer?
 9. Shape proportionality — is the proposed shape (function / module / daemon /
@@ -503,13 +629,16 @@ ${SPEC_CONTENTS}`;
       case 0:
         break;
       case 125:
-        // Every vendor was alive and answered; none produced an audit. This script
-        // has no re-ask of its own, so there is nothing further to spend — but it
-        // is named separately from a dead chain because the two need different
-        // fixes, and "the chain is exhausted" would send the reader to check quotas
-        // for vendors that were answering fine.
+        // At least one vendor was alive and answered in the wrong shape; the rest
+        // failed, were unavailable or lost their files (each named above). This
+        // script has no re-ask of its own, so there is nothing further to spend —
+        // but it is named separately from a dead chain because the two need
+        // different fixes, and "the chain is exhausted" would send the reader to
+        // check quotas for a vendor that was answering fine.
         err("Error: no vendor in the chain produced a parseable audit. The SPEC was NOT audited.");
-        err("Every slot answered; none in the shape this round accepts. Raw output (first 2KB):");
+        err(
+          "At least one slot answered, but not in the shape this round accepts; each other slot's failure is named above. Raw output (first 2KB):",
+        );
         rawHead();
         exit(1);
         break;
@@ -522,7 +651,7 @@ ${SPEC_CONTENTS}`;
         exit(3);
         break;
       case 124:
-        err("Error: every vendor in the chain timed out. The SPEC was NOT audited.");
+        err("Error: the review chain ended on a timeout. The SPEC was NOT audited.");
         exit(124);
         break;
       case 2:
@@ -566,13 +695,29 @@ ${SPEC_CONTENTS}`;
         rawHead();
         exit(1);
       }
-      // Spent only now: a follow-up that failed above never costs a round.
+      // Spent only now: a follow-up that failed above never costs a round. The
+      // count is read again, since another follow-up may have spent one while
+      // this one's reviewer ran; past the cap this one fails and spends nothing.
       if (COUNTER !== null) {
         try {
-          mkdirSync(join(COUNTER, ".."), { recursive: true });
-          writeFileSync(COUNTER, `${SPENT + 1}\n`);
+          SPENT = underLock(COUNTER, () => {
+            const now = followUpsSpent(COUNTER);
+            if (now >= MAX_FOLLOW_UPS) return now;
+            mkdirSync(join(COUNTER, ".."), { recursive: true });
+            writeFileSync(COUNTER, `${now + 1}\n`);
+            return now;
+          });
         } catch (e) {
-          err(`[spec-audit] could not record the follow-up round (${(e as Error).message}); the cap is not enforced`);
+          err(
+            `Error: could not record the follow-up round (${(e as Error).message}). Not counted, and its verdicts are not used.`,
+          );
+          exit(1);
+        }
+        if (SPENT >= MAX_FOLLOW_UPS) {
+          err(
+            `Error: this spec reached its cap while this follow-up ran: ${MAX_FOLLOW_UPS} other follow-up rounds are counted. Not counted, and its verdicts are not used.`,
+          );
+          exit(5);
         }
       }
       const resolvedN = countLines(raw, /^\[resolved\]/);

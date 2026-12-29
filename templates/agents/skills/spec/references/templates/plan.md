@@ -191,6 +191,9 @@ directories captured above]
   CONTEXTIUM: what can go wrong and how the system surfaces it — alert
   path, retry, fallback, or the check that catches drift. A row naming a repo
   path cites `file:line`.
+  For changed service or process calls and waits, apply .agents/skills/spec/SKILL.md
+  § step-1. Name the observable caller response and link the test task in
+  tasks.md that proves it.
 -->
 
 | Failure | How it surfaces |

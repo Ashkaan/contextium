@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const CHECK = join(SCRIPT_DIR, "check-journal-entry.ts");
@@ -55,7 +56,7 @@ function check(args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } =
     encoding: "utf8",
     cwd: opts.cwd,
     env: opts.env ?? ENV,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
@@ -1399,4 +1400,521 @@ test("f9: before F10 landed, an act to confirm and a wait on the user keep F9's 
   );
   const r = check([path]);
   assert.equal(r.rc, 0, r.out);
+});
+
+// ─── F13: every correction is answered ───────────────────────────────
+// "Every correction becomes a check": each quoted correction is answered under **Changes**, in order, by
+// a check this landing changed or a one-off reason. The entries are dated from
+// the script's own F13_FROM, read from its text, so moving the cutoff never
+// makes a fixture skip the rule.
+
+const F13_FROM = /^const F13_FROM = "([^"]+)";$/m.exec(readFileSync(CHECK, "utf8"))?.[1] ?? "";
+
+function f13At(minutes: number): { date: string; time: string } {
+  const t = new Date(new Date(`${F13_FROM}:00Z`).getTime() + minutes * 60_000).toISOString();
+  return { date: t.slice(0, 10), time: t.slice(11, 16) };
+}
+
+/** Body line k (1-based) of an f13 entry sits at file line 11 + k. */
+const BODY_AT = 11;
+
+function f13Entry(body: string, at: { date: string; time: string }): string {
+  return `---\ndate: ${at.date}\ntime: "${at.time}"\nslug: one-off (a session)\nproject: null\nopen_items: none\n---\n\n### one-off (a session)\n**Action:** shipped\n\n${body}\n`;
+}
+
+function writeAt(dir: string, rel: string, text: string): void {
+  mkdirSync(dirname(join(dir, rel)), { recursive: true });
+  writeFileSync(join(dir, rel), text);
+}
+
+type F13Opts = {
+  /** Run with `--since <base>` (default) or with the entry alone. */
+  since?: boolean;
+  /** Files committed in the base. */
+  base?: Record<string, string>;
+  /** Files written after the base (changed or untracked). */
+  after?: Record<string, string>;
+  /** An entry body committed at the base, at the same path. */
+  baseEntry?: string;
+  /** Date the entry a minute before F13_FROM. */
+  before?: boolean;
+  /** A ref to pass instead of the base. */
+  ref?: string;
+  /** Write the entry outside any git repo. */
+  noRepo?: boolean;
+};
+
+const F13_BASE = {
+  "tests/old.test.ts": "one\ntwo\nthree\n",
+  "tests/changed.test.ts": "one\ntwo\n",
+  "tests/other.test.ts": "one\ntwo\n",
+};
+
+function f13(name: string, body: string, o: F13Opts = {}): Run {
+  const dir = join(TMP, name);
+  const at = o.before ? f13At(-1) : f13At(24 * 60);
+  const rel = `journal/${at.date}/1200-a-session.md`;
+  const path = join(dir, rel);
+  if (o.noRepo) {
+    writeAt(dir, rel, f13Entry(body, at));
+    return check(o.since === false ? [path] : ["--since", o.ref ?? "HEAD", path]);
+  }
+  setupRepo(dir);
+  for (const [p, t] of Object.entries(o.base ?? F13_BASE)) writeAt(dir, p, t);
+  if (o.baseEntry !== undefined) writeAt(dir, rel, f13Entry(o.baseEntry, at));
+  git("-C", dir, "add", "-A");
+  git("-C", dir, "commit", "-q", "-m", "base");
+  const base = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  for (const [p, t] of Object.entries(o.after ?? { "tests/changed.test.ts": "one\ntwo\nthree\n" })) writeAt(dir, p, t);
+  writeAt(dir, rel, f13Entry(body, at));
+  return check(o.since === false ? [path] : ["--since", o.ref ?? base, path]);
+}
+
+const TWO = '**Corrections:**\n- "times in Pacific please"\n- "too long"';
+
+test("f13: two corrections answered by a changed check and a one-off pass", () => {
+  const r = f13(
+    "f13-answered",
+    `${TWO}\n\n**Changes:**\n- the draft prints Pacific\n- correction → check tests/changed.test.ts:3\n- correction → one-off: a judgment about tone no script can decide`,
+  );
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f13: an unanswered correction blocks, naming both counts and its line", () => {
+  const r = f13("f13-missing", `${TWO}\n\n**Changes:**\n- correction → check tests/changed.test.ts:1`);
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F13") && r.out.includes("2 correction(s) and 1 `correction →` line(s)"), r.out);
+  assert.ok(r.out.includes(`1200-a-session.md:${BODY_AT + 3}: F13`), r.out);
+});
+
+test("f13: an answer with no correction blocks", () => {
+  const r = f13("f13-extra", "**Changes:**\n- correction → one-off: nothing to check");
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F13") && r.out.includes("0 correction(s) and 1 `correction →` line(s)"), r.out);
+  assert.ok(r.out.includes(`1200-a-session.md:${BODY_AT + 2}: F13`), r.out);
+});
+
+test("f13: a `- correction` line outside the grammar is not an answer line", () => {
+  for (const [name, line] of [
+    ["f13-no-arrow", "- correction check tests/changed.test.ts:1"],
+    ["f13-no-line", "- correction → check tests/changed.test.ts"],
+    ["f13-line-zero", "- correction → check tests/changed.test.ts:0"],
+    ["f13-empty-reason", "- correction → one-off: "],
+    ["f13-colon", "- correction: fixed the footer"],
+  ] as const) {
+    const r = f13(name, `**Corrections:**\n- "too long"\n\n**Changes:**\n${line}`);
+    assert.equal(r.rc, 1, `${name}: ${r.out}`);
+    assert.ok(r.out.includes("F13") && r.out.includes("not an answer line"), `${name}: ${r.out}`);
+    assert.ok(r.out.includes("1 correction(s) and 0"), `${name} is not counted: ${r.out}`);
+  }
+});
+
+test("f13: an ASCII arrow reads like the real one", () => {
+  const r = f13(
+    "f13-ascii",
+    '**Corrections:**\n- "too long"\n\n**Changes:**\n- correction -> check tests/changed.test.ts:2',
+  );
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f13: a check that is a markdown file is refused, with or without --since", () => {
+  for (const since of [true, false]) {
+    const r = f13(
+      `f13-md-${since}`,
+      '**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check .agents/skills/email/SKILL.md:4',
+      { since, after: { ".agents/skills/email/SKILL.md": "a\nb\nc\nd\n" } },
+    );
+    assert.equal(r.rc, 1, r.out);
+    assert.ok(r.out.includes("F13") && r.out.includes("an instruction is not a check"), r.out);
+  }
+});
+
+test("f13: an absolute check path, or one climbing out, is refused", () => {
+  for (const [name, p] of [
+    ["f13-absolute", "/etc/hosts:1"],
+    ["f13-climb", "../x.ts:1"],
+    ["f13-climb-mid", "tests/../../x.ts:1"],
+  ] as const) {
+    const r = f13(name, `**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check ${p}`);
+    assert.equal(r.rc, 1, `${name}: ${r.out}`);
+    assert.ok(r.out.includes("F13") && r.out.includes("relative to the repo root"), `${name}: ${r.out}`);
+  }
+});
+
+test("f13: with --since, a check that is missing, too short or unchanged is refused", () => {
+  for (const [name, p, needle] of [
+    ["f13-missing-file", "tests/gone.test.ts:1", "does not exist"],
+    ["f13-past-end", "tests/changed.test.ts:9", "has 3 line(s)"],
+    ["f13-unchanged", "tests/old.test.ts:2", "this landing did not change"],
+  ] as const) {
+    const r = f13(name, `**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check ${p}`);
+    assert.equal(r.rc, 1, `${name}: ${r.out}`);
+    assert.ok(r.out.includes("F13") && r.out.includes(needle), `${name}: ${r.out}`);
+  }
+});
+
+test("f13: an untracked new test counts as changed", () => {
+  const r = f13(
+    "f13-untracked",
+    '**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check tests/new.test.ts:1',
+    {
+      after: { "tests/new.test.ts": "assert\n" },
+    },
+  );
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f13: a bare option pick is refused; a labelled one is answered like any correction", () => {
+  for (const [name, pick] of [
+    ["f13-pick-1a", '- "1a"'],
+    ["f13-pick-B", '- "B"'],
+    ["f13-pick-two", '- "1a 2b"'],
+    ["f13-pick-paren", '- "1) a"'],
+  ] as const) {
+    const r = f13(name, `**Corrections:**\n${pick}\n\n**Changes:**\n- correction → one-off: an answer`);
+    assert.equal(r.rc, 1, `${name}: ${r.out}`);
+    assert.ok(r.out.includes("F13") && r.out.includes("drop it") && r.out.includes("label"), `${name}: ${r.out}`);
+  }
+  const ok = f13(
+    "f13-pick-labelled",
+    '**Corrections:**\n- "1b" — Keep both\n\n**Changes:**\n- correction → one-off: a choice between options, not a failure',
+  );
+  assert.equal(ok.rc, 0, ok.out);
+});
+
+test("f13: an entry started before F13_FROM is not read for answers", () => {
+  const r = f13("f13-before", `${TWO}\n- "1a"`, { before: true });
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f13: without --since the files are not read, but the counts are", () => {
+  const ok = f13(
+    "f13-nosince-missing",
+    '**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check tests/gone.test.ts:1',
+    {
+      since: false,
+    },
+  );
+  assert.equal(ok.rc, 0, ok.out);
+  const bad = f13("f13-nosince-count", TWO, { since: false });
+  assert.equal(bad.rc, 1, bad.out);
+  assert.ok(bad.out.includes("F13") && bad.out.includes("2 correction(s) and 0"), bad.out);
+});
+
+test("f13: an answer inside a fence is not counted", () => {
+  const r = f13(
+    "f13-fence",
+    '**Corrections:**\n- "too long"\n\n**Changes:**\n```\n- correction → one-off: an example\n```',
+  );
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("1 correction(s) and 0"), r.out);
+});
+
+test("f13: with --since outside any git repo, a check answer cannot be resolved", () => {
+  const r = f13(
+    "f13-norepo",
+    '**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check tests/x.test.ts:1',
+    {
+      noRepo: true,
+    },
+  );
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F13") && r.out.includes("cannot resolve the repo"), r.out);
+});
+
+test("f13: a ref git cannot diff fails, naming the git failure", () => {
+  const r = f13(
+    "f13-badref",
+    '**Corrections:**\n- "too long"\n\n**Changes:**\n- correction → check tests/changed.test.ts:1',
+    {
+      ref: "no-such-ref",
+    },
+  );
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F13") && r.out.includes("could not list what changed since no-such-ref"), r.out);
+});
+
+test("f13: --since with no value, or with no entry after it, is a usage error", () => {
+  const none = check(["--since"]);
+  assert.equal(none.rc, 2, none.out);
+  const noEntry = check(["--since", "HEAD"], { cwd: TMP });
+  assert.equal(noEntry.rc, 2, noEntry.out);
+  assert.ok(noEntry.out.includes("--since needs the entry's path"), noEntry.out);
+});
+
+// A thread that closes twice reuses its entry (journal-file.ts --existing), and
+// the second landing's base already holds the first: a pair standing at the
+// same position at the base is not asked to be changed again.
+test("f13: a re-close keeps an answer its first landing shipped, and only that", () => {
+  const first = '**Corrections:**\n- "old words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1';
+  const ok = f13(
+    "f13-reclose",
+    '**Corrections:**\n- "old words"\n- "new words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1\n- correction → check tests/changed.test.ts:3',
+    { baseEntry: first },
+  );
+  assert.equal(ok.rc, 0, ok.out);
+  for (const [name, body] of [
+    [
+      "f13-reclose-answer-edited",
+      '**Corrections:**\n- "old words"\n- "new words"\n\n**Changes:**\n- correction → check tests/other.test.ts:1\n- correction → check tests/changed.test.ts:3',
+    ],
+    [
+      "f13-reclose-words-edited",
+      '**Corrections:**\n- "old words, edited"\n- "new words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1\n- correction → check tests/changed.test.ts:3',
+    ],
+    [
+      "f13-reclose-duplicate",
+      '**Corrections:**\n- "old words"\n- "new words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1\n- correction → check tests/old.test.ts:1',
+    ],
+  ] as const) {
+    const r = f13(name, body, { baseEntry: first });
+    assert.equal(r.rc, 1, `${name}: ${r.out}`);
+    assert.ok(r.out.includes("F13") && r.out.includes("this landing did not change"), `${name}: ${r.out}`);
+  }
+});
+
+// Staged mode reads the index copy while git's changed list reads the working
+// tree, so the two are never mixed : it takes no --since, and
+// applies F13's grammar, counts, .md and bare-pick rules alone.
+test("f13: staged mode refuses --since and still applies the counts", () => {
+  const dir = join(TMP, "f13-staged");
+  setupRepo(dir);
+  const at = f13At(24 * 60);
+  const rel = `journal/${at.date}/1200-a-session.md`;
+  writeAt(dir, rel, f13Entry(`${TWO}\n\n**Changes:**\n- correction → check tests/gone.test.ts:1`, at));
+  git("-C", dir, "add", rel);
+  const flagged = check(["--since", "HEAD"], { cwd: dir });
+  assert.equal(flagged.rc, 2, flagged.out);
+  const r = check([], { cwd: dir });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F13") && r.out.includes("2 correction(s) and 1"), r.out);
+});
+
+// Review round 1: the entry at the base is read whatever its size, and a read
+// that fails for another reason is never taken for "no entry there".
+test("f13: a re-close of a reused entry past 1 MiB keeps its first answer", () => {
+  const big = `**Findings:**\n${"- a long finding line, read with the file it came from\n".repeat(40_000)}`;
+  const first = `**Corrections:**\n- "old words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1\n\n${big}`;
+  const r = f13(
+    "f13-reclose-big",
+    `**Corrections:**\n- "old words"\n- "new words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1\n- correction → check tests/changed.test.ts:3\n\n${big}`,
+    { baseEntry: first },
+  );
+  assert.equal(r.rc, 0, r.out.slice(0, 2000));
+});
+
+test("f13: an entry at the base that git cannot show is a failure, never a first landing", () => {
+  const dir = join(TMP, "f13-show-fails");
+  const bin = join(TMP, "f13-show-fails-bin");
+  setupRepo(dir);
+  const at = f13At(24 * 60);
+  const rel = `journal/${at.date}/1200-a-session.md`;
+  const body = '**Corrections:**\n- "old words"\n\n**Changes:**\n- correction → check tests/old.test.ts:1';
+  for (const [p, t] of Object.entries(F13_BASE)) writeAt(dir, p, t);
+  writeAt(dir, rel, f13Entry(body, at));
+  git("-C", dir, "add", "-A");
+  git("-C", dir, "commit", "-q", "-m", "base");
+  const base = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  writeAt(dir, "tests/changed.test.ts", "one\ntwo\nthree\n");
+  mkdirSync(bin, { recursive: true });
+  const realGit = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(
+    join(bin, "git"),
+    `#!/usr/bin/env bash\ncase " $* " in *" show "*) echo "fatal: boom" >&2; exit 128 ;; esac\nexec "${realGit}" "$@"\n`,
+  );
+  chmodSync(join(bin, "git"), 0o755);
+  const r = check(["--since", base, join(dir, rel)], { env: { ...ENV, PATH: `${bin}:${process.env.PATH ?? ""}` } });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(
+    r.out.includes("F13") && r.out.includes("could not read this entry as it stood at") && r.out.includes("boom"),
+    r.out,
+  );
+});
+
+// Review round 2: F13 binds from F13_FROM, so nothing about the base is read,
+// or can fail, for an entry started before it. F14 reads the base too, from
+// F14_FROM, so the entry starts before the earlier of the two.
+test("f13: an entry started before F13_FROM is not refused for a base that will not read", () => {
+  const dir = join(TMP, "f13-show-fails-before");
+  const bin = join(TMP, "f13-show-fails-before-bin");
+  setupRepo(dir);
+  const at = F14_FROM < F13_FROM ? f14At(-1) : f13At(-1);
+  const rel = `journal/${at.date}/1200-a-session.md`;
+  writeAt(dir, rel, f13Entry('**Corrections:**\n- "old words"', at));
+  git("-C", dir, "add", "-A");
+  git("-C", dir, "commit", "-q", "-m", "base");
+  const base = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  mkdirSync(bin, { recursive: true });
+  const realGit = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(
+    join(bin, "git"),
+    `#!/usr/bin/env bash\ncase " $* " in *" show "*|*" diff "*) echo "fatal: boom" >&2; exit 128 ;; esac\nexec "${realGit}" "$@"\n`,
+  );
+  chmodSync(join(bin, "git"), 0o755);
+  const r = check(["--since", base, join(dir, rel)], { env: { ...ENV, PATH: `${bin}:${process.env.PATH ?? ""}` } });
+  assert.equal(r.rc, 0, r.out);
+});
+
+// ─── F14: a changed skill is run once before it lands ────────────────
+// "Use it like a real person": a test runs a script on a fixture and never shows the skill doing its
+// job. With --since, every skill whose files changed since the base needs one
+// `- skill-run:` line under **Findings** — a run (its command and what came
+// back) for a script change, or `not-run — <why>` for prose alone; a change to
+// tests or `state/` needs none. Entries are dated from the script's own
+// F14_FROM, read from its text.
+
+const F14_FROM = /^const F14_FROM = "([^"]+)";$/m.exec(readFileSync(CHECK, "utf8"))?.[1] ?? "";
+
+function f14At(minutes: number): { date: string; time: string } {
+  const t = new Date(new Date(`${F14_FROM}:00Z`).getTime() + minutes * 60_000).toISOString();
+  return { date: t.slice(0, 10), time: t.slice(11, 16) };
+}
+
+const SKILLS_BASE = {
+  ".agents/skills/qa/SKILL.md": "# qa\n",
+  ".agents/skills/qa/scripts/x.ts": "export const x = 1;\n",
+  ".agents/skills/qa/scripts/tests/x.test.ts": "// test\n",
+  ".agents/skills/qa/state/map.json": "{}\n",
+  ".agents/skills/budget/SKILL.md": "# budget\n",
+  ".agents/skills/author/SKILL.md": "# author\n",
+  ".agents/skills/author/references/templates/x.template.ts": "// template\n",
+  ".agents/skills/gone/SKILL.md": "# gone\n",
+  ".agents/skills/gone/scripts/g.ts": "// g\n",
+};
+
+type F14Opts = {
+  /** Files written (or deleted, with null) after the base. */
+  changes?: Record<string, string | null>;
+  /** Minutes after F14_FROM the entry started (default: a day, so F13 binds too). */
+  at?: number;
+  /** Run with `--since <base>` (default) or with the entry alone. */
+  since?: boolean;
+  /** A ref to pass instead of the base. */
+  ref?: string;
+};
+
+function f14(name: string, body: string, o: F14Opts = {}): Run {
+  const dir = join(TMP, name);
+  const at = f14At(o.at ?? 24 * 60);
+  const rel = `journal/${at.date}/1200-a-session.md`;
+  setupRepo(dir);
+  for (const [p, t] of Object.entries(SKILLS_BASE)) writeAt(dir, p, t);
+  git("-C", dir, "add", "-A");
+  git("-C", dir, "commit", "-q", "-m", "base");
+  const base = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  for (const [p, t] of Object.entries(o.changes ?? {})) {
+    if (t === null) rmSync(join(dir, p), { recursive: true, force: true });
+    else writeAt(dir, p, t);
+  }
+  git("-C", dir, "add", "-A");
+  git("-C", dir, "commit", "-q", "-m", "change");
+  writeAt(dir, rel, f13Entry(body, at));
+  return check(o.since === false ? [join(dir, rel)] : ["--since", o.ref ?? base, join(dir, rel)]);
+}
+
+const QA_SCRIPT = { ".agents/skills/qa/scripts/x.ts": "export const x = 2;\n" };
+const RAN_QA = "**Findings:**\n- skill-run: qa — `node --experimental-strip-types .agents/skills/qa/scripts/x.ts` → 3 decks";
+
+test("f14: a changed skill script with no skill-run line blocks, naming F14 and the skill", () => {
+  const r = f14("f14-missing", "**Findings:**\n- nothing to report", { changes: QA_SCRIPT });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes(".agents/skills/qa"), r.out);
+  assert.ok(r.out.includes("journal-entry.md § Findings"), r.out);
+});
+
+test("f14: not-run for a script change blocks — a script change is run", () => {
+  const r = f14("f14-notrun-script", "**Findings:**\n- skill-run: qa not-run — prose", { changes: QA_SCRIPT });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes("a script change is run"), r.out);
+});
+
+test("f14: a run line for a changed script passes", () => {
+  const r = f14("f14-ran", RAN_QA, { changes: QA_SCRIPT });
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f14: an ASCII arrow and dash read like the real ones", () => {
+  const r = f14("f14-ascii", "**Findings:**\n- skill-run: qa - `node x.ts` -> 3 decks", { changes: QA_SCRIPT });
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f14: a prose-only change passes with not-run and a reason, and blocks with no line", () => {
+  const changes = { ".agents/skills/budget/SKILL.md": "# budget\nmore\n" };
+  const ok = f14("f14-prose-notrun", "**Findings:**\n- skill-run: budget not-run — prose only", { changes });
+  assert.equal(ok.rc, 0, ok.out);
+  const missing = f14("f14-prose-missing", "**Findings:**\n- nothing", { changes });
+  assert.equal(missing.rc, 1, missing.out);
+  assert.ok(missing.out.includes("F14") && missing.out.includes(".agents/skills/budget"), missing.out);
+});
+
+test("f14: a change to tests or state/ alone needs no line", () => {
+  const tests = f14("f14-tests", "**Findings:**\n- nothing", {
+    changes: { ".agents/skills/qa/scripts/tests/x.test.ts": "// changed\n" },
+  });
+  assert.equal(tests.rc, 0, tests.out);
+  const state = f14("f14-state", "**Findings:**\n- nothing", { changes: { ".agents/skills/qa/state/map.json": "[]\n" } });
+  assert.equal(state.rc, 0, state.out);
+});
+
+test("f14: a .ts under references/ is not a script, so not-run passes", () => {
+  const r = f14("f14-template", "**Findings:**\n- skill-run: author not-run — a template only", {
+    changes: { ".agents/skills/author/references/templates/x.template.ts": "// changed\n" },
+  });
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f14: a deleted skill folder needs no line", () => {
+  const r = f14("f14-deleted", "**Findings:**\n- nothing", { changes: { ".agents/skills/gone": null } });
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f14: a skill-run line under **Changes:** blocks — it belongs under Findings", () => {
+  const r = f14("f14-wrong-section", `**Changes:**\n- skill-run: qa — \`node x.ts\` → ok\n\n${RAN_QA}`, {
+    changes: QA_SCRIPT,
+  });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes("belongs under **Findings:**"), r.out);
+});
+
+test("f14: a malformed line blocks, naming the shape", () => {
+  const r = f14("f14-malformed", "**Findings:**\n- skill-run: qa ran it", { changes: QA_SCRIPT });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes("not a skill-run line"), r.out);
+});
+
+test("f14: a line naming a skill with no SKILL.md blocks", () => {
+  const r = f14("f14-no-skill", `${RAN_QA}\n- skill-run: nosuch not-run — prose`, { changes: QA_SCRIPT });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes(".agents/skills/nosuch/SKILL.md"), r.out);
+});
+
+test("f14: an entry started before F14_FROM is not read", () => {
+  const r = f14("f14-before", "**Findings:**\n- nothing", { changes: QA_SCRIPT, at: -1 });
+  assert.equal(r.rc, 0, r.out);
+});
+
+test("f14: an entry started at F14_FROM, before F13 binds, is held", () => {
+  const r = f14("f14-at-from", "**Findings:**\n- nothing", { changes: QA_SCRIPT, at: 0 });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes(".agents/skills/qa"), r.out);
+});
+
+test("f14: without --since a missing line passes, and a line's shape is still read", () => {
+  const missing = f14("f14-no-since", "**Findings:**\n- nothing", { changes: QA_SCRIPT, since: false });
+  assert.equal(missing.rc, 0, missing.out);
+  const bad = f14("f14-no-since-bad", "**Findings:**\n- skill-run: qa ran it", { changes: QA_SCRIPT, since: false });
+  assert.equal(bad.rc, 1, bad.out);
+  assert.ok(bad.out.includes("F14"), bad.out);
+});
+
+test("f14: --since naming a commit git cannot read fails, naming git's error", () => {
+  const r = f14("f14-badref", RAN_QA, { changes: QA_SCRIPT, ref: "no-such-ref", at: 0 });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes("could not list what changed since no-such-ref"), r.out);
+});
+
+test("f14: a not-run line for a changed script blocks even beside a run line for the same skill", () => {
+  const r = f14("f14-run-and-notrun", `${RAN_QA}\n- skill-run: qa not-run — prose only`, { changes: QA_SCRIPT });
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("F14") && r.out.includes("a script change is run"), r.out);
 });

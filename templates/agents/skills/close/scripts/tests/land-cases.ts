@@ -1,8 +1,8 @@
 // land-cases.ts — the cases the close's spec names as the hard gate, and every
-// one the close has grown since. Not a suite itself: the fourteen `land*.test.ts`
+// one the close has grown since. Not a suite itself: the fifteen `land*.test.ts`
 // files beside land.ts each run one range of these cases.
 //
-// WHY FOURTEEN FILES. The cases run strictly one after another, and every one
+// WHY FIFTEEN FILES. The cases run strictly one after another, and every one
 // spawns land.ts and its helpers as Node processes. In bash that cost a few
 // milliseconds a child; in TypeScript it is a Node start each, and the whole
 // suite takes minutes — past the 180 s verify.ts gives one suite. The files
@@ -70,6 +70,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDir, isFile } from "../trunk.ts";
+import { CHILD_LIMIT_MS, waitUntil } from "../../../../packages/test-limits/test-limits.ts";
 
 // The user's review override (CLOSE_REVIEW_OVERRIDDEN_BY) is never inherited by
 // these runs: a close run with it would otherwise pass every refusal they test.
@@ -199,7 +200,7 @@ function sh(cmd: string, args: string[], opt: { cwd?: string; env?: NodeJS.Proce
     const file = join(dir, "out");
     const fd = openSync(file, "w+");
     try {
-      const r = spawnSync(cmd, args, { cwd: opt.cwd, env, stdio: ["ignore", fd, fd], timeout: 300_000 });
+      const r = spawnSync(cmd, args, { cwd: opt.cwd, env, stdio: ["ignore", fd, fd], timeout: CHILD_LIMIT_MS });
       return { rc: r.status ?? 1, out: chomp(readFileSync(file, "utf8")) };
     } finally {
       closeSync(fd);
@@ -211,7 +212,7 @@ function sh(cmd: string, args: string[], opt: { cwd?: string; env?: NodeJS.Proce
     env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    timeout: 300_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? 1, out: chomp(r.stdout ?? "") };
 }
@@ -422,6 +423,7 @@ ins.run(t2, "p", "two", "t3code/two", w2, a2, "x", null);
 
   const env1 = { HOME: join(S, "home"), T3CODE_HOME: join(S, "t3home"), LAND_PUSH_SLEEP: "0" };
   F = { S, CODE, PROD, WT1, WT2, HOME_DIR: join(S, "home"), env1, env2: { ...env1 } };
+  AUTO_RECEIPT = true;
 }
 
 function envOf(n: 1 | 2, cwd: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -457,6 +459,7 @@ function land(
   const cwd = n === 1 ? F.WT1 : F.WT2;
   const script = opt.script ?? F.script;
   const landing = args.some((a) => !a.startsWith("-")) && !args.includes("--check") && !args.includes("--gate");
+  if (landing) approveLedger(n);
   if (landing && !opt.bare) prereqs(n, script);
   return sh(process.execPath, [...NODE_TS, script ?? LAND, ...args], {
     cwd,
@@ -485,13 +488,17 @@ function prereqs(n: 1 | 2, script?: string): void {
 }
 
 const VERIFIED_AT = new Map<string, string>();
-function contentKey(n: 1 | 2): string {
+/** Thread N's worktrees: its ledger, else its own T3 worktree. */
+function ledgerOf(n: 1 | 2): string[] {
   const ledger = threadFile(n === 1 ? TID1 : TID2, "worktrees");
-  const wts = isFile(ledger)
+  return isFile(ledger)
     ? cat(ledger)
         .split("\n")
         .map((l) => l.split("\t")[0] ?? "")
     : [n === 1 ? F.WT1 : F.WT2];
+}
+function contentKey(n: 1 | 2): string {
+  const wts = ledgerOf(n);
   const idx = join(F.S, `key-index-${n}`);
   const env = { ...process.env, GIT_INDEX_FILE: idx };
   return wts
@@ -511,6 +518,7 @@ function contentKey(n: 1 | 2): string {
 function verify(n: 1 | 2, script = join(HERE, "verify.ts"), extra: Record<string, string> = {}): Res {
   const cwd = n === 1 ? F.WT1 : F.WT2;
   if (!isFile(script)) return { rc: 0, out: "" };
+  approveLedger(n);
   return sh(process.execPath, ["--experimental-strip-types", script], {
     cwd,
     env: envOf(n, cwd, { VERIFY_RUNNER: "true", WORKBENCH_THREAD_ID: n === 1 ? TID1 : TID2, ...extra }),
@@ -564,6 +572,17 @@ function entry(path: string, slug: string, body: string): void {
   write(
     path,
     `---\ndate: 2026-09-13\ntime: 20:15\nslug: ${slug}\ntags: []\n---\n\n### ${slug}\n**Action:** shipped\n\n${body}\n`,
+  );
+}
+
+/** An entry dated the day after the journal check's F13_FROM, read from its
+ *  text, so moving the cutoff never makes the case skip the rule. */
+function entryAt(path: string, slug: string, body: string): void {
+  const from = /^const F13_FROM = "([^"]+)";$/m.exec(readFileSync(join(HERE, "check-journal-entry.ts"), "utf8"))?.[1];
+  const day = new Date(new Date(`${from ?? "2026-12-08T00:00"}:00Z`).getTime() + 86_400_000).toISOString();
+  write(
+    path,
+    `---\ndate: ${day.slice(0, 10)}\ntime: "${day.slice(11, 16)}"\nslug: ${slug}\nopen_items: none\ntags: []\n---\n\n### ${slug}\n**Action:** shipped\n\n${body}\n`,
   );
 }
 
@@ -645,6 +664,14 @@ kase("Case 2: a push that fails leaves the obligation in place", () => {
   has("and says which repo", r.out, `NOT CLOSED: push of ${F.PROD} failed`);
 
   const LANDED = threadFile(TID1, "landed");
+  const [, pushedSha, pushedWt, pushedTrunk, trunkBefore, checkedAt] = readFileSync(LANDED, "utf8").trim().split("\t");
+  is("standalone reviews can identify the worktree that pushed", pushedWt ?? "", F.WT1);
+  is("its landing names the actual trunk", pushedTrunk ?? "", "main");
+  ok(
+    "its landing identifies the pushed range and review check time",
+    !!pushedSha && !!trunkBefore && pushedSha !== trunkBefore && Number(checkedAt) > 0,
+    "no review landing proof",
+  );
   is(
     "the code repo's SHA is persisted",
     countLines(LANDED, (l) => l.split("\t")[0] === F.CODE),
@@ -1387,6 +1414,53 @@ process.stdout.write("/implement stubbed\\n");
     "**Next:**\n\nRun each `/implement` in a fresh session, one per row; rows listed together can run in parallel.\n\n```\n/implement stubbed\n```",
   );
   hasnt("…and no warning in the report", r.out, "ExperimentalWarning");
+});
+
+// ── Case 7d ───────────────────────────────────────────────────────────────
+//
+// "Every correction becomes a check": the close hands the journal check its merge base, so a correction answered by a check
+// this landing never touched is refused, and a re-close of the same entry is
+// not asked to change its first answer again. The entry is dated a day after
+// the check's own F13_FROM, read from its text.
+
+kase("Case 7d: a correction answered by a file this landing did not change never lands", () => {
+  fixture("c7d");
+  const J = jf(1, "answered entry");
+  const corr = (extra: string[] = [], answers: string[] = []): string =>
+    lines(
+      "**Corrections:**",
+      '- "times in Pacific please"',
+      ...extra,
+      "",
+      "**Changes:**",
+      "- the draft prints Pacific",
+      ...answers,
+    );
+  entryAt(J, "answered-entry", corr([], ["- correction → check .agents/skills/close/scripts/land.ts:1"]));
+  let r = land(1, ["thread one"], { merge: true });
+  is("a check this landing did not change exits 3", r.rc, "3");
+  has("…naming the schema", r.out, "NOT CLOSED: journal entry fails the schema");
+  has("…and F13", r.out, "F13");
+  is("so nothing reached main", onMain(F.CODE, `journal/2026-09-13/${basename(J)}`), "no");
+
+  // The thread adds the check; the answer names it, and the same close lands.
+  write(join(F.WT1, "checks/pacific.test.ts"), "// fails without the fix\n");
+  entryAt(J, "answered-entry", corr([], ["- correction → check checks/pacific.test.ts:1"]));
+  r = land(1, ["thread one"], { merge: true });
+  is("a check this landing added lands", r.rc, "0");
+
+  // Closed again with the entry reused, the first answer is not re-required.
+  write(join(F.WT1, "checks/footer.test.ts"), "// fails without the fix\n");
+  entryAt(
+    join(F.WT1, `journal/2026-09-13/${basename(J)}`),
+    "answered-entry",
+    corr(
+      ['- "the footer is wrong"'],
+      ["- correction → check checks/pacific.test.ts:1", "- correction → check checks/footer.test.ts:1"],
+    ),
+  );
+  r = land(1, ["thread one again"], { merge: true });
+  is("a re-close keeps its first answer", r.rc, "0");
 });
 
 // ── Case 8 ────────────────────────────────────────────────────────────────
@@ -2750,6 +2824,74 @@ kase("Case 12x: a failed git read never reads as clean", () => {
   is("…and the script did not reach main", onMain(F.CODE, ".agents/skills/y/scripts/new.sh"), "no");
 });
 
+// ── Case 12s ──────────────────────────────────────────────────────────────
+//
+// The review ignores git's own merge scratch files (git-scratch.ts), so its
+// receipt no longer refuses one a killed merge left behind: the close does,
+// before it stages anything.
+
+kase("Case 12s: a merge's leftover scratch file never lands", () => {
+  const LEFT = ".merge_file_67RGsD";
+  fixture("c12s1");
+  write(join(F.WT1, "work.txt"), "work\n");
+  write(join(F.WT1, LEFT), "ours\n");
+  const MAIN = g(F.CODE, "ls-remote", "origin", "refs/heads/main");
+  let r = land(1, ["thread one"], { merge: true });
+  is("a leftover scratch file stops the close", r.rc, "3");
+  has(
+    "…naming it and what to do",
+    r.out,
+    `NOT CLOSED: a merge left ${LEFT} in ${F.WT1} — when no merge is running there, delete them, then re-run`,
+  );
+  is("…with nothing committed past the fixture's journal", g(F.WT1, "log", "-1", "--format=%s"), "journal");
+  is("…nothing staged", g(F.WT1, "diff", "--cached", "--name-only"), "");
+  is("…and nothing pushed", g(F.CODE, "ls-remote", "origin", "refs/heads/main"), MAIN);
+  rmSync(join(F.WT1, LEFT));
+  r = land(1, ["thread one"], { merge: true });
+  is("with it deleted, the re-run lands", r.rc, "0");
+  is("…the work", onMain(F.CODE, "work.txt"), "yes");
+
+  // A listing that failed is not "none left".
+  fixture("c12s2");
+  failingGit(join(F.S, "failleft"), " ls-files -z --others -- ");
+  write(join(F.WT1, "work.txt"), "work\n");
+  r = land(1, ["thread one"], { merge: true, extra: { PATH: `${join(F.S, "failleft")}:${process.env.PATH ?? ""}` } });
+  is("a failed leftover listing stops the close", r.rc, "3");
+  has("…saying so", r.out, `NOT CLOSED: could not list the files a merge left in ${F.WT1}`);
+  is("…and the work did not land", onMain(F.CODE, "work.txt"), "no");
+
+  // One that appears after that listing, as a merge started then would write
+  // it, is gone again once the commit is made; it is never in the commit.
+  fixture("c12s3");
+  const LATE = join(F.S, "late");
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  write(
+    join(LATE, "git"),
+    `#!/usr/bin/env bash
+case " $* " in
+  *" ls-files -z --others -- "*) "${real}" "$@"; rc=$?; echo ours > "${F.WT1}/${LEFT}"; echo made > "${LATE}/made"; exit $rc ;;
+  *" commit "*) "${real}" "$@"; rc=$?; rm -f "${F.WT1}/${LEFT}"; exit $rc ;;
+esac
+exec "${real}" "$@"
+`,
+  );
+  chmodSync(join(LATE, "git"), 0o755);
+  write(join(F.WT1, "work.txt"), "work\n");
+  r = land(1, ["thread one"], { merge: true, extra: { PATH: `${LATE}:${process.env.PATH ?? ""}` } });
+  is("one that appears after the listing does not stop the close", r.rc, "0");
+  ok("…it did appear", existsSync(join(LATE, "made")), r.out);
+  is("…the work lands", onMain(F.CODE, "work.txt"), "yes");
+  is("…and it does not", onMain(F.CODE, LEFT), "no");
+
+  // A failed stage of the change is not an empty one.
+  fixture("c12s4");
+  failingGit(join(F.S, "failadd"), " add -A ");
+  write(join(F.WT1, "work.txt"), "work\n");
+  r = land(1, ["thread one"], { merge: true, extra: { PATH: `${join(F.S, "failadd")}:${process.env.PATH ?? ""}` } });
+  is("a failed git add stops the close", r.rc, "3");
+  has("…saying so", r.out, `NOT CLOSED: could not stage ${F.WT1}`);
+});
+
 // ── Case 15r ──────────────────────────────────────────────────────────────
 //
 // A repo merged into the workbench with its history, its checkout removed. A
@@ -2825,7 +2967,8 @@ kase("Case 16: a session outside T3 that started in the main checkout", () => {
   if (!made) return;
   entry(J16, "outside-t3", "a session outside T3");
   const W16 = J16.slice(0, J16.indexOf("/journal/"));
-  write(join(W16, "work.txt"), "work\n");
+  // A record, so no review is owed: who needs one is verify.ts's own suite.
+  write(join(W16, "knowledge/work.md"), "work\n");
   // § 1 of the close, as the session runs it: land.ts refuses without a pass.
   const v = sh(process.execPath, [...NODE_TS, join(scripts, "verify.ts")], { cwd: F.CODE, env: NOT3, merge: true });
   is("verify passes for the session", v.rc, "0");
@@ -2835,7 +2978,7 @@ kase("Case 16: a session outside T3 that started in the main checkout", () => {
     merge: true,
   });
   is("it lands", r.rc, "0");
-  is("…with its work on main", onMain(F.CODE, "work.txt"), "yes");
+  is("…with its work on main", onMain(F.CODE, "knowledge/work.md"), "yes");
   is("…and the worktree the close made is removed", isDir(W16) ? "kept" : "removed", "removed");
   has("…ending on the proof line", lastLine(r.out), "— closing this tab loses nothing.");
 });
@@ -3024,6 +3167,8 @@ kase("Case 18: the repo lock another writer holds", async () => {
     );
 
     let exitedWhileHeld = false;
+    // The close is expected to keep waiting. Used only when its lock waiter cannot be seen.
+    // not a hang limit: it must stay inside land.ts's own 120 s lock wait
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       if (exitCode !== null) {
@@ -3418,8 +3563,8 @@ kase("Case 24: no verify, a stale verify, or no journal is NOT CLOSED", () => {
 
 // ── Case 24r ──────────────────────────────────────────────────────────────
 //
-// IMPLEMENTATION SOURCE LANDS ONLY ON A REVIEW OF WHAT IS PUSHED
-//. A thread whose report carries a coverage block
+// CHANGED SOURCE LANDS ONLY ON A REVIEW OF WHAT IS PUSHED, for every thread
+// that changes reviewed code. A thread whose report carries a coverage block
 // is refused without a receipt; with one, the trunk merge can still move a
 // dependency the review relied on, and the push is refused naming it — nothing
 // reaches main, and the merge stays for the remaining review allowance.
@@ -3467,8 +3612,71 @@ function approveReceipt(report: string, base = "HEAD"): void {
   if (!f.out.includes("APPROVED=1")) throw new Error(`receipt finish: ${f.out}`);
 }
 
-kase("Case 24r: implementation source lands only on a review receipt of what is pushed", () => {
+// Every change to reviewed code lands only on an independent review receipt
+//, and most cases here test something else. So
+// before each landing and each verify run, every worktree of the thread gets an
+// approved, report-free receipt of its content as it is now — begin and finish
+// as approveReceipt makes one, never the waiver. The review cases (24o, 24r,
+// 24s) set AUTO_RECEIPT false after their fixture and make their own.
+let AUTO_RECEIPT = true;
+const APPROVED_AT = new Map<string, string>();
+function approveLedger(n: 1 | 2, tid = n === 1 ? TID1 : TID2): void {
+  if (!AUTO_RECEIPT) return;
+  const wts = ledgerOf(n).filter((wt) => wt !== "" && (isDir(join(wt, ".git")) || isFile(join(wt, ".git"))));
+  if (wts.length === 0) return;
+  const key = contentKey(n);
+  if (APPROVED_AT.get(`${F.S}:${n}`) === key) return;
+  const rounds = join(F.S, `auto-rounds-${n}`);
+  const audit = (...args: string[]): Res =>
+    sh(process.execPath, ["--experimental-strip-types", AUDIT_TS, ...args], {
+      cwd: n === 1 ? F.WT1 : F.WT2,
+      env: { ...envOf(n, n === 1 ? F.WT1 : F.WT2), CODE_REVIEW_LOOP_ID: tid, CODE_REVIEW_ROUND_STATE_DIR: rounds },
+      merge: true,
+    });
+  if (audit("check", "--owner", tid, ...wts).rc !== 0) {
+    for (const wt of wts) {
+      const idx = join(F.S, `approve-index-${n}`);
+      rmSync(idx, { force: true });
+      const env = { ...process.env, GIT_INDEX_FILE: idx };
+      spawnSync("git", ["-C", wt, "read-tree", "HEAD"], { env, stdio: "ignore" });
+      spawnSync("git", ["-C", wt, "add", "-A"], { env, stdio: "ignore" });
+      const tree = sh("git", ["-C", wt, "write-tree"], { env }).out;
+      rmSync(idx, { force: true });
+      // A trunk only the fetch creates is fetched first, as verify.ts does: a
+      // review measured from HEAD would go stale the moment verify fetches it.
+      const trunkRef = (): string | undefined =>
+        ["origin/HEAD", "origin/main", "origin/master"].find((r) => gOk(wt, "rev-parse", "--verify", "-q", r));
+      if (!trunkRef()) gOk(wt, "fetch", "-q", "origin");
+      const trunk = trunkRef();
+      const base = (trunk && g(wt, "merge-base", trunk, "HEAD")) || "HEAD";
+      const b = audit(
+        "begin",
+        "--repo",
+        wt,
+        "--tree",
+        tree,
+        "--mode",
+        "range",
+        "--bucket",
+        "build",
+        "--base",
+        base,
+        "--scope",
+        ".",
+      );
+      if (!b.out.includes("RECEIPT=review")) continue;
+      const res = join(F.S, `auto-result-${n}.json`);
+      write(res, JSON.stringify({ vendor: "grok/grok-4", findings: [], coverage: [] }));
+      const fin = audit("finish", "--repo", wt, "--rc", "0", "--result", res);
+      if (!fin.out.includes("APPROVED=1")) throw new Error(`auto receipt for ${wt}: ${fin.out}`);
+    }
+  }
+  APPROVED_AT.set(`${F.S}:${n}`, key);
+}
+
+kase("Case 24r: changed source lands only on a review receipt of what is pushed", () => {
   fixture("c24r");
+  AUTO_RECEIPT = false;
   write(join(F.CODE, ".agents/skills/foo/dep.ts"), "export const dep = 1;\n");
   commitOnTrunk("a dependency");
   gDo(F.WT1, "fetch", "-q", "origin");
@@ -3489,11 +3697,11 @@ kase("Case 24r: implementation source lands only on a review receipt of what is 
 
   // (a) No receipt.
   let r = land(1, ["thread one"], { merge: true });
-  is("(a) implementation work with no receipt exits 3", r.rc, "3");
+  is("(a) a reviewed change with no receipt exits 3", r.rc, "3");
   has(
     "(a) …naming the unreviewed source",
     r.out,
-    `review: ${F.WT1}: no review receipt for implementation source (.agents/skills/foo/x.ts)`,
+    `review: ${F.WT1}: no review receipt for changed source (.agents/skills/foo/x.ts)`,
   );
   has("(a) …through the verify gate", r.out, "NOT CLOSED: verify has not passed");
 
@@ -3517,11 +3725,218 @@ kase("Case 24r: implementation source lands only on a review receipt of what is 
   is("(c) …with the change on main", onMain(F.CODE, ".agents/skills/foo/x.ts"), "yes");
 });
 
-// The user may override the review for one landing, in their own words with
-// their name and the date (.agents/skills/review/authorized-by.ts); verify and
-// land.ts both read it.
-kase("Case 24o: the user's override, in their words, lands what no review covers; anything less does not", () => {
+// ── Case 24s ──────────────────────────────────────────────────────────────
+//
+// A CHANGE WITH NO REPORT LANDS ONLY ON A RECEIPT.
+// A website fix or another direct fix never runs /implement, so it has no
+// report and no registered audit. It is refused, nothing reaches the remote,
+// and a report-free receipt of exactly
+// that content (a standalone /implement-audit) lands it.
+kase("Case 24s: a change with no report lands only on a receipt", () => {
+  fixture("c24s");
+  AUTO_RECEIPT = false;
+  write(join(F.WT1, ".agents/skills/foo/x.ts"), "export const x = 4;\n");
+  entry(jf(1, "adhoc"), "adhoc", "an ad-hoc fix");
+  const bare = g(F.CODE, "remote", "get-url", "origin");
+  const remoteMain = (): string => g(bare, "rev-parse", "refs/heads/main");
+  const before = remoteMain();
+  let r = land(1, ["thread one"], { merge: true });
+  is("(a) a change with no report and no receipt exits 3", r.rc, "3");
+  has("(a) …naming the source", r.out, `review: ${F.WT1}: no review receipt for changed source (.agents/skills/foo/x.ts)`);
+  is("(a) …and the remote's main does not move", remoteMain(), before);
+
+  // (b) A standalone review, with no report, approves exactly this content.
+  // The refused landing may already have committed the change; either way the
+  // approved content is the worktree's HEAD.
+  gDo(F.WT1, "add", "-A");
+  gOk(F.WT1, "diff", "--cached", "--quiet") || gDo(F.WT1, "commit", "-q", "-m", "ad-hoc fix");
+  const approved = g(F.WT1, "rev-parse", "HEAD");
+  const rounds = join(F.S, "rounds-24s");
+  const b = receipt(
+    rounds,
+    "begin",
+    "--repo",
+    F.WT1,
+    "--tree",
+    g(F.WT1, "rev-parse", "HEAD^{tree}"),
+    "--mode",
+    "range",
+    "--bucket",
+    "build",
+    "--base",
+    g(F.WT1, "merge-base", "HEAD", "origin/main"),
+    "--scope",
+    ".agents/skills/foo",
+  );
+  has("(b) the standalone review is asked for", b.out, "RECEIPT=review");
+  const res = join(F.S, "result-24s.json");
+  write(res, JSON.stringify({ vendor: "codex/gpt-5", findings: [], coverage: [] }));
+  has("(b) …and approves", receipt(rounds, "finish", "--repo", F.WT1, "--rc", "0", "--result", res).out, "APPROVED=1");
+  r = land(1, ["thread one"], { merge: true });
+  is("(b) the reviewed change lands", r.rc, "0");
+  ok(
+    "(b) …the remote's main holds the approved commit",
+    gOk(bare, "merge-base", "--is-ancestor", approved, "refs/heads/main"),
+    `${approved} is not on ${bare}'s main`,
+  );
+  // Read raw, never through g(), which strips the trailing newline it would compare.
+  const landed = spawnSync("git", ["-C", bare, "show", "refs/heads/main:.agents/skills/foo/x.ts"], { encoding: "utf8" }).stdout;
+  is("(b) …with the approved bytes", JSON.stringify(landed), JSON.stringify("export const x = 4;\n"));
+});
+
+// A row handed to a fresh thread was reviewed under
+// its first thread, the audit owner; the last thread lands it. verify and
+// land both read the receipt that owner holds, through the handoff note.
+kase("Case 24t: a handed-on row lands on its original audit owner's receipt", async () => {
+  const { newNote, writeNote } = await import("../../../implement/scripts/handoff-note.ts");
+  fixture("c24t");
+  AUTO_RECEIPT = false;
+  write(join(F.WT1, ".agents/skills/foo/x.ts"), "export const x = 5;\n");
+  entry(jf(1, "handed"), "handed", "a handed-on row");
+  gDo(F.WT1, "add", "-A");
+  gDo(F.WT1, "commit", "-q", "-m", "handed-on build");
+  const ORIG = "0a0a0a0a-0000-0000-0000-0000000000aa";
+  const rounds = join(F.S, "rounds-24t");
+  const asOrig = (...args: string[]): Res =>
+    sh(process.execPath, ["--experimental-strip-types", AUDIT_TS, ...args], {
+      cwd: F.WT1,
+      env: { ...envOf(1, F.WT1), CODE_REVIEW_LOOP_ID: ORIG, CODE_REVIEW_ROUND_STATE_DIR: rounds },
+      merge: true,
+    });
+  const b = asOrig(
+    "begin",
+    "--repo",
+    F.WT1,
+    "--tree",
+    g(F.WT1, "rev-parse", "HEAD^{tree}"),
+    "--mode",
+    "range",
+    "--bucket",
+    "build",
+    "--base",
+    g(F.WT1, "merge-base", "HEAD", "origin/main"),
+    "--scope",
+    ".agents/skills/foo",
+  );
+  has("the first thread's review is asked for", b.out, "RECEIPT=review");
+  const res = join(F.S, "result-24t.json");
+  write(res, JSON.stringify({ vendor: "codex/gpt-5", findings: [], coverage: [] }));
+  has("…and approves", asOrig("finish", "--repo", F.WT1, "--rc", "0", "--result", res).out, "APPROVED=1");
+  let r = land(1, ["thread one"], { merge: true });
+  is("(a) without the note the closing thread holds no receipt", r.rc, "3");
+  const note = newNote({
+    project: "projects/demo/p",
+    row: "R1",
+    worktree: F.WT1,
+    branch: g(F.WT1, "rev-parse", "--abbrev-ref", "HEAD"),
+    owner: TID1,
+    now: "t",
+  });
+  note.auditOwner = ORIG;
+  note.lineage = [ORIG];
+  writeNote(F.WT1, note);
+  // The note is outside the tree, so the content verify last saw is unchanged:
+  // run it again rather than reuse its failed record.
+  is("(b) verify passes on the original owner's receipt", verify(1).rc, "0");
+  r = land(1, ["thread one"], { merge: true });
+  is("(b) …and the row lands on it", r.rc, "0");
+  // (c) The review reads the audit owner's `landed` for a fresh allowance
+  // after a landing (landingEpoch), so the landing row reaches it too.
+  const ownerRows = isFile(threadFile(ORIG, "landed")) ? cat(threadFile(ORIG, "landed")) : "";
+  const landedSha = g(F.CODE, "rev-parse", "origin/main");
+  has("(c) the audit owner's landed rows name this worktree's landing", ownerRows, `\t${landedSha}\t${F.WT1}\tmain\t`);
+  is(
+    "(c) …the same row the landing thread keeps",
+    ownerRows,
+    cat(threadFile(TID1, "landed"))
+      .split("\n")
+      .filter((l) => l.includes(`\t${F.WT1}\t`))
+      .join("\n"),
+  );
+  // (d) A close killed right after its push writes neither row; its retry finds nothing to push and
+  // still gives the owner the landing, its trunk-before read back from the push record.
+  write(join(F.WT1, ".agents/skills/foo/x.ts"), "export const x = 6;\n");
+  entry(jf(1, "handed2"), "handed2", "a handed-on row's second push");
+  gDo(F.WT1, "add", "-A");
+  gDo(F.WT1, "commit", "-q", "-m", "handed-on second push");
+  const b2 = asOrig(
+    "begin",
+    "--repo",
+    F.WT1,
+    "--tree",
+    g(F.WT1, "rev-parse", "HEAD^{tree}"),
+    "--mode",
+    "range",
+    "--bucket",
+    "build",
+    "--base",
+    g(F.WT1, "merge-base", "HEAD", "origin/main"),
+    "--scope",
+    ".agents/skills/foo",
+  );
+  has("(d) the second change is reviewed", b2.out, "RECEIPT=");
+  asOrig("finish", "--repo", F.WT1, "--rc", "0", "--result", res);
+  is("(d) verify passes on it", verify(1).rc, "0");
+  r = land(1, ["thread one"], { merge: true, extra: { LAND_TEST_KILL_AT: "pushed:1" } });
+  const second = g(F.CODE, "rev-parse", "origin/main");
+  isnt("(d) the killed close pushed", second, landedSha);
+  // A later attempt for the same commit that was refused started elsewhere: its trunk-before is not this push's.
+  const pushesFile = threadFile(TID1, "landed-pushes");
+  const shared =
+    cat(pushesFile)
+      .split("\n")
+      .find((l) => l.startsWith("push\t") && l.endsWith(`\t${second}`))
+      ?.split("\t")[2] ?? "";
+  writeFileSync(
+    pushesFile,
+    `${readFileSync(pushesFile, "utf8")}push\tzz\t${shared}\tmain\t${"0".repeat(40)}\t${second}\nrefused\tzz\n`,
+  );
+  r = land(1, ["thread one"], { merge: true });
+  is("(d) …and its retry lands", r.rc, "0");
+  has(
+    "(d) the owner's landed rows name the second landing too",
+    cat(threadFile(ORIG, "landed")),
+    `\t${second}\t${F.WT1}\tmain\t${landedSha}\t`,
+  );
+  // (e) The owner's row cannot be written once: the close stops before its own row, so the retry writes it.
+  write(join(F.WT1, ".agents/skills/foo/x.ts"), "export const x = 7;\n");
+  entry(jf(1, "handed3"), "handed3", "a handed-on row's third push");
+  gDo(F.WT1, "add", "-A");
+  gDo(F.WT1, "commit", "-q", "-m", "handed-on third push");
+  asOrig(
+    "begin",
+    "--repo",
+    F.WT1,
+    "--tree",
+    g(F.WT1, "rev-parse", "HEAD^{tree}"),
+    "--mode",
+    "range",
+    "--bucket",
+    "build",
+    "--base",
+    g(F.WT1, "merge-base", "HEAD", "origin/main"),
+    "--scope",
+    ".agents/skills/foo",
+  );
+  asOrig("finish", "--repo", F.WT1, "--rc", "0", "--result", res);
+  is("(e) verify passes on it", verify(1).rc, "0");
+  const ownerFile = threadFile(ORIG, "landed");
+  renameSync(ownerFile, `${ownerFile}.kept`);
+  mkdirSync(ownerFile);
+  r = land(1, ["thread one"], { merge: true });
+  const third = g(F.CODE, "rev-parse", "origin/main");
+  isnt("(e) the close that could not write the owner's row pushed", third, second);
+  rmSync(ownerFile, { recursive: true });
+  renameSync(`${ownerFile}.kept`, ownerFile);
+  r = land(1, ["thread one"], { merge: true });
+  is("(e) …and its retry lands", r.rc, "0");
+  has("(e) the retry wrote the owner's row", cat(ownerFile), `\t${third}\t${F.WT1}\tmain\t${second}\t`);
+});
+
+// Verify and land both require the explicit dated waiver for this change.
+kase("Case 24o: only the explicit dated waiver lands what no review covers", () => {
   fixture("c24o");
+  AUTO_RECEIPT = false;
   write(join(F.WT1, ".agents/skills/foo/x.ts"), "export const x = 3;\n");
   write(
     join(F.WT1, "projects/demo/p/specs/001-x/report.md"),
@@ -3554,9 +3969,14 @@ kase("Case 24o: the user's override, in their words, lands what no review covers
   });
   gOk(F.CODE, "fetch", "-q", "origin");
   is("(a) …and nothing reaches main", g(F.CODE, "rev-parse", "origin/main"), before);
+  withOverride(`"Land and deploy!" — Robin, 2026-11-26`, () => {
+    const v = verify(1);
+    is("ordinary landing still requires review", v.rc, "1");
+    has("the missing review remains a failure", v.out, "FAIL review:");
+  });
 
-  // (b) The user's words: verify passes naming it, and the landing names it and lands.
-  withOverride(`"I'm overriding any further reviews" — Robin, 2026-11-19`, () => {
+  // (b) The explicit waiver passes verification and landing.
+  withOverride(`"Land without review" — Robin, 2026-11-26`, () => {
     const v = verify(1);
     has("(b) verify names the override", v.out, "ok review overridden for this landing");
     const r = land(1, ["thread one"], { merge: true });
@@ -3919,12 +4339,23 @@ kase("Case 27: live checks are owed, run and proved before a held close is relea
     r.out,
     'owed: rows/001-first/home — command on workbench: test -f "$LIVE_CHECKS_TEST_SOURCES.ok"',
   );
+  has(
+    "(a) …telling the reader what is staged and which checks still gate release",
+    r.out,
+    "Staged — ship R1\nRequired before release\n  owed: rows/001-first/home",
+  );
+  hasnt("(a) …and no shipped report before release", r.out, "**Shipped:**");
   has("(a) …and how to record the evidence one", r.out, "land.ts --live-start rows/001-first/shot; capture it;");
   has("(a) …ending on HELD", lastLine(r.out), "HELD: landed and deployed");
   const tip1 = originTip("code");
   is("(a) …each owed check bound to the commit it landed", owedCommit("rows/001-first/home"), tip1);
   const gate = land(1, ["--gate"]).out;
   is("(a) --gate says held", gate.split("\n")[0] ?? "", "held");
+  has(
+    "(a) …naming the staged release before its checks",
+    gate,
+    "held\nStaged — ship R1\nRequired before release\n  owed: rows/001-first/home",
+  );
   has("(a) …with the owed checks", gate, "owed: rows/001-first/shot");
   is("(a) --check while held exits 4", liveLand(["--check"]).rc, "4");
 
@@ -4073,6 +4504,7 @@ kase("Case 27: live checks are owed, run and proved before a held close is relea
       `slow | ${T} | command | if [ -f "$LIVE_CHECKS_TEST_SOURCES.hang" ]; then trap 'sleep 7; touch "$LIVE_CHECKS_TEST_SOURCES.cleaned"; exit 1' TERM; sleep 30 & wait; fi`,
       `rel | ${T} | command | test -f ./.agents/skills/close/scripts/land.ts`,
       `fresh | ${T} | command | test ! -e ./dirt.txt`,
+      `said | ${T} | command | echo run_abc COMPLETED; echo 'a warning after the last line' >&2`,
     ),
   );
   r = liveLand(["ship the other repo's check"]);
@@ -4094,7 +4526,7 @@ kase("Case 27: live checks are owed, run and proved before a held close is relea
   stubLive({ [T]: prodSeed });
   r = liveLand(["--release"]);
   is("(b) a live repo older than the landing is refused", r.rc, "3");
-  has("(b) …one NOT CLOSED line for the four checks it fails", r.out, "NOT CLOSED: 4 live checks not proved");
+  has("(b) …one NOT CLOSED line for the five checks it fails", r.out, "NOT CLOSED: 5 live checks not proved");
   has(
     "(b) …as not containing it",
     r.out,
@@ -4141,6 +4573,14 @@ kase("Case 27: live checks are owed, run and proved before a held close is relea
     "(b) …listing it",
     r.out,
     `- rows/001-first/rel — \`test -f ./.agents/skills/close/scripts/land.ts\` passed on ${T} at`,
+  );
+  // A passing check's line keeps its last STDOUT line — a run status — and a
+  // stderr warning after it cannot replace it.
+  const said = r.out.split("\n").find((l) => l.startsWith("- rows/001-first/said — ")) ?? "";
+  ok(
+    "(b) …a passing check's line ends with its last stdout line, past a stderr warning",
+    said.endsWith(" — run_abc COMPLETED"),
+    said || r.out,
   );
 
   // (c) A malformed block is refused before the push; an empty one owes
@@ -4602,6 +5042,8 @@ if (clone && what && (n === 0 || process.env.SLOW_CHECK_EVERY)) {
 }
 const ms = Number(process.env.SLOW_CHECK_MS ?? "0");
 if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const until = process.env.SLOW_CHECK_UNTIL ?? "";
+while (until && !existsSync(until)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 `,
   );
   gDo(F.WT2, "add", "-A");
@@ -4635,7 +5077,7 @@ kase("Case 29: the repo lock is free while the gates and an owed deploy run", as
   });
   const exited = new Promise<number>((done) => child.on("exit", (code) => done(code ?? 1)));
   const started = join(F.HOME_DIR, ".app-check-started");
-  const deadline = Date.now() + 60_000;
+  const deadline = Date.now() + CHILD_LIMIT_MS;
   while (!existsSync(started) && Date.now() < deadline) await sleep(50);
   const waiter = spawnSync("flock", ["-w", "1", LOCK, "true"]);
   const rc = await exited;
@@ -4777,13 +5219,12 @@ kase("Case 30: a held close keeps a product worktree until release", () => {
   is("(e) …with the product's file on its trunk", onMain(F.PROD, "one-prod.md"), "yes");
 });
 
-// ── Case 31: the set a close landed is recorded for the open step ────────
+// ── Case 31: the set of projects a close landed is recorded ──────────────
 //
 // Before each push that moves the trunk, land.ts records the projects whose
 // ROADMAP.md the push changes, plus the projects waiting on a row it finished,
 // read from the tree it is about to push; `--landed-projects` prints the lines
-// whose SHA reached the trunk. The close's open
-// step reads it through open-active.ts --for-landed (Case 32).
+// whose SHA reached the trunk.
 
 const C31_OTHER = "projects/demo/2026-01-02_other-proj";
 const C31_WAIT = "projects/fin/2026-01-01_waiting";
@@ -4882,12 +5323,29 @@ kase("Case 31: the set a close landed is recorded for the open step", () => {
   is("(a) the landing lands", r.rc, "0");
   if (r.rc !== 0) process.stdout.write(`${r.out.split("\n").slice(-3).join("\n")}\n`);
   ok("(a) …the shared checkout does not have the new dependent", !isDir(join(F.CODE, NEWDEP)), "it was advanced");
-  let p = landedProjects();
+  const gitTrace = join(F.S, "landed-projects-git.jsonl");
+  let p = landedProjects(F.WT1, { GIT_TRACE2_EVENT: gitTrace });
   is("(a) --landed-projects exits 0", p.rc, "0");
   is(
     "(a) …naming the project, the projects waiting on R2 (one only the pushed tree has), and the unreadable table",
     p.out,
     [C31_OTHER, C31_WAIT, NEWDEP, `unreadable ${BROKEN}: no \`# Roadmap\` heading in ROADMAP.md`].join("\n"),
+  );
+  const gitStarts = readFileSync(gitTrace, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { event: string; argv?: string[] })
+    .filter((entry) => entry.event === "start")
+    .map((entry) => entry.argv ?? []);
+  is(
+    "(a) …reads the dependent roadmaps in one Git batch",
+    String(gitStarts.filter((argv) => argv.includes("cat-file") && argv.includes("--batch")).length),
+    "1",
+  );
+  ok(
+    "(a) …does not read each dependent with git show",
+    !gitStarts.some((argv) => argv.includes("show") && argv.some((arg) => arg.endsWith(`:${C31_WAIT}/ROADMAP.md`))),
+    "the dependency scan still runs git show for an unchanged project",
   );
   is(
     "(a) …the unreadable project's README is unchanged on origin",
@@ -5298,4 +5756,155 @@ kase("Case 31: the set a close landed is recorded for the open step", () => {
     env: envOf(1, F.S),
   });
   is("(g) --landed-projects with no thread exits 2", none.rc, "2");
+});
+
+// ── Case 33 ───────────────────────────────────────────────────────────────
+//
+// A LANDING RUNS INSIDE ONE TURN. With verify and land chained in one background
+// command, the turn ends while verify runs and land.ts closes between two turns,
+// where no reply reports what it did or asks what it raised.
+// So a landing refuses to start between turns, and while one runs the
+// end-of-turn check refuses to end the turn (end-of-turn.ts rule 0c).
+
+/** Thread one's own turns, by status, in the v2 database helpersDb writes. */
+function turnsDb(statuses: string[], then = ""): void {
+  helpersDb([]);
+  const r = spawnSync(
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      "-e",
+      `
+const { DatabaseSync } = require("node:sqlite");
+const [path, t1, statuses, then] = process.argv.slice(1);
+const db = new DatabaseSync(path);
+JSON.parse(statuses).forEach((s, i) => db.prepare("insert into orchestration_v2_projection_runs values (?,?,?,'{}')").run("turn" + i, t1, s));
+if (then) db.exec(then);
+`,
+      join(F.S, "t3home/userdata/statev2.sqlite"),
+      TID1,
+      JSON.stringify(statuses),
+      then,
+    ],
+    { encoding: "utf8" },
+  );
+  if (r.status !== 0) throw new Error(`turnsDb: ${r.stderr}`);
+}
+
+kase("Case 33: a landing runs inside one turn", async () => {
+  const eot = join(HERE, "end-of-turn.ts");
+  /** End thread one's turn with this reply: the hook, run as Claude Code runs it. */
+  const endTurn = (reply: string, second = false): Res => {
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", eot, "--harness", "claude"], {
+      cwd: F.WT1,
+      env: envOf(1, F.WT1),
+      encoding: "utf8",
+      input: JSON.stringify({ cwd: F.WT1, stop_hook_active: second, last_assistant_message: reply }),
+      timeout: CHILD_LIMIT_MS,
+    });
+    return { rc: r.status ?? 1, out: chomp(r.stderr ?? "") };
+  };
+
+  // (a) Between turns: refused before anything changes.
+  fixture("c33a");
+  turnsDb(["completed"]);
+  write(join(F.WT1, "one.txt"), "one\n");
+  prereqs(1);
+  const before = g(F.WT1, "rev-parse", "HEAD");
+  for (const over of ["completed", "interrupted", "failed", "cancelled", "rolled_back"]) {
+    turnsDb(["completed", over]);
+    const r = land(1, ["between turns"]);
+    is(`(a) a landing after a ${over} turn, none running, is refused`, r.rc, "3");
+    has("(a) …saying why and what to do", r.out, "NOT CLOSED: no turn of this thread is running");
+  }
+  is("(a) …committing nothing", g(F.WT1, "rev-parse", "HEAD"), before);
+  is("(a) …and nothing reached the trunk", onMain(F.CODE, "one.txt"), "no");
+
+  // A thread's first close, its state folder not made yet: refused the same way,
+  // the lock taken, not skipped with a warning.
+  const state = join(F.HOME_DIR, ".cache/workbench/threads", TID1);
+  renameSync(state, `${state}.aside`);
+  const fresh = sh(process.execPath, ["--experimental-strip-types", LAND, "first close"], {
+    cwd: F.WT1,
+    env: envOf(1, F.WT1),
+    merge: true,
+  });
+  is("(a) with no state folder yet, a landing between turns is refused too", fresh.rc, "3");
+  hasnt("(a) …its lock taken with no warning", fresh.out, "cannot see this landing");
+  ok("(a) …in the folder the landing made", isFile(join(state, "landing.lock")), "no lock file");
+  rmSync(state, { recursive: true, force: true });
+  renameSync(`${state}.aside`, state);
+
+  // (b) A held close's release is a close too; --check and --gate are not.
+  turnsDb(["completed", "running"]);
+  let r = land(1, ["held", "--hold"], { merge: true });
+  is("(b) inside a turn the landing holds", r.rc, "4");
+  turnsDb(["completed", "completed"]);
+  const held = stateSnapshot();
+  r = land(1, ["--release"], { merge: true });
+  is("(b) a release between turns is refused", r.rc, "3");
+  is("(b) …the hold byte-identical", stateSnapshot(), held);
+  hasnt("(b) --check never asks", land(1, ["--check"], { merge: true }).out, "no turn of this thread");
+  is("(b) --gate answers as before", land(1, ["--gate"]).out.split("\n")[0] ?? "", "held");
+  turnsDb(["completed", "running"]);
+  r = land(1, ["--release"], { merge: true });
+  is("(b) the release inside a turn passes", r.rc, "0");
+
+  // (c) Every live status is a turn, and a thread with no turn on record, or a
+  //     record that cannot be read, lands as before.
+  for (const [i, live] of ["waiting", "queued", "starting"].entries()) {
+    turnsDb(["completed", live]);
+    write(join(F.WT1, `live-${i}.txt`), "x\n");
+    r = land(1, [`live ${live}`], { merge: true });
+    is(`(c) a ${live} turn is a turn: it lands`, r.rc, "0");
+  }
+  turnsDb([]);
+  write(join(F.WT1, "none.txt"), "x\n");
+  r = land(1, ["no turn on record"], { merge: true });
+  is("(c) no turn on record: it lands", r.rc, "0");
+  hasnt("(c) …with no warning", r.out, "turn not checked");
+  turnsDb(["running"], "drop table orchestration_v2_projection_runs");
+  write(join(F.WT1, "unread.txt"), "x\n");
+  r = land(1, ["unreadable"], { merge: true });
+  is("(c) an unreadable record does not stop the landing", r.rc, "0");
+  has("(c) …and one line says the turn was not checked", r.out, "land: turn not checked");
+
+  // (d) While a real landing runs, the turn cannot end, first stop or second;
+  //     a second landing of the thread is refused; when it ends, the turn can.
+  slowCheckFixture("c33d");
+  prereqs(1);
+  const go = join(F.HOME_DIR, ".app-check-go");
+  const child = spawn(process.execPath, ["--experimental-strip-types", LAND, "slow landing"], {
+    cwd: F.WT1,
+    env: envOf(1, F.WT1, { SLOW_CHECK_UNTIL: go }),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout?.on("data", (b: Buffer) => {
+    out += b.toString();
+  });
+  const exited = new Promise<number>((done) => child.on("exit", (code) => done(code ?? 1)));
+  let first: Res, again: Res, twice: Res, running: boolean;
+  try {
+    await waitUntil(() => existsSync(join(F.HOME_DIR, ".app-check-started")), "the slow landing's app check started");
+    first = endTurn("The landing is running. I will pick up when it finishes.");
+    again = endTurn("1. Which one?\n\na. This\n\nb. That", true);
+    twice = land(1, ["a second landing"], { merge: true, bare: true });
+    running = child.exitCode === null;
+  } finally {
+    write(go, "");
+  }
+  const rc = await exited;
+  ok("(setup) the landing was still running for all three", running, "it had ended");
+  is("(d) a turn cannot end while its landing runs", first.rc, "2");
+  has("(d) …saying so", first.out, "landing is still running");
+  has("(d) …and naming the wait", first.out, "--wait-landing");
+  is("(d) …nor at its second stop, whatever it says", again.rc, "2");
+  ok("(d) …which records no question as asked", !existsSync(threadFile(TID1, "asked")), "asked was written");
+  is("(d) a second landing of the thread meanwhile is refused", twice.rc, "3");
+  has("(d) …saying one is running", twice.out, "NOT CLOSED: a landing of this thread is already running");
+  is("(d) the first landing lands", rc, 0);
+  const report = cat(threadFile(TID1, "report"));
+  is("(d) after it, a reply with its report ends the turn", endTurn(`Done.\n\n${report}`).rc, "0");
+  hasnt("(d) …the landing having refused nothing", out, "NOT CLOSED");
 });

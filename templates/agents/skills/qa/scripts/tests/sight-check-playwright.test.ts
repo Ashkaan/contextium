@@ -29,6 +29,10 @@ const skip = NM === undefined ? "no Playwright with an installed chromium" : fal
 if (skip) process.stdout.write("sight-check-playwright.test.ts: SKIP — no Playwright with an installed chromium\n");
 
 const TMP = mkdtempSync(join(tmpdir(), "sight-pw-test-"));
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium
+// can leave one at exit; the suite, what it starts and their browsers all write
+// in a folder it removes.
+process.env.TMPDIR = TMP;
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
 // A PATH with no magick: only node and npm (the lookup asks `npm root -g`),

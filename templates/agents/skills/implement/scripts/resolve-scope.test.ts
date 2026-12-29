@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "resolve-scope.ts");
 const TMP = mkdtempSync(join(tmpdir(), "resolve-scope-test-"));
@@ -67,7 +68,7 @@ function spawn(args: string[], env: NodeJS.ProcessEnv, cwd?: string): Run {
     encoding: "utf8",
     env,
     cwd,
-    timeout: 60000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: `${r.stdout}${nodeNoise(r.stderr)}` };
 }
@@ -359,7 +360,7 @@ test("case12d projects-scope-asks-the-write-root-with-no-create", () => {
     {
       encoding: "utf8",
       env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
-      timeout: 60000,
+      timeout: CHILD_LIMIT_MS,
     },
   );
   assert.equal(r.status, 0, `expected zero; got ${r.status}: ${r.stdout}${r.stderr}`);
@@ -378,7 +379,7 @@ test("case13 blank-scope-large-staged-list-is-complete", () => {
     encoding: "utf8",
     env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
     maxBuffer: 64 * 1024 * 1024,
-    timeout: 60000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.equal(r.status, 0, `expected zero; got ${r.status}: ${r.stderr}`);
   const lines = r.stdout.split("\n").filter((l) => l !== "");
@@ -430,7 +431,7 @@ test("case14c z-flag-emits-nul-records", () => {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, "-z", "--scope", ""], {
     encoding: "utf8",
     env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
-    timeout: 60000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.equal(r.status, 0, `expected zero; got ${r.status}: ${r.stderr}`);
   assert.ok(r.stdout.endsWith("\0"), `expected NUL-terminated output: ${JSON.stringify(r.stdout)}`);

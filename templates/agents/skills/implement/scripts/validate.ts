@@ -66,7 +66,7 @@
 // independent)`: weaker than an independent review, never reported as one.
 //
 // `--phase qa-list` additionally prints one `QA_TARGETS=<abs path>` line per web
-// target, and `QA_TARGETS=` with nothing after it when there are none. A path
+// or email target, and `QA_TARGETS=` with nothing after it when there are none. A path
 // per line rather than one space-joined value, because a directory name may
 // contain a space and a caller splitting on one would half-QA it.
 //
@@ -75,11 +75,13 @@
 //   1  a layer failed, the reviewer left [must-fix]/[should-fix] open, the
 //      reviewer chain failed, --require-qa found a target with no marker for
 //      the given tree, or phase report found a changed test file and no red
-//      excerpt in the report
+//      excerpt in the report, or a declared walk step with no current passing
+//      record (e2e-record.ts check)
 //   2  caller error (including range or original-author provenance)
 //   3  the review is pending: no independent reviewer answered — run the
 //      fallback reviewer, then --fallback-review <file>
 //   4  review phase converged; distinct from a fresh clean review
+//   124  review timed out without a usable verdict; retry the same review
 //
 // ONE REVIEW PATH. Review and qa-revalidate call
 // the same runReview below: reuse a review receipt that still covers this
@@ -101,13 +103,16 @@
 // fact across two files.
 // Looking at screenshots stays in the skill because it is judgment.
 //
-// E2E IS NOT A PHASE HERE, ON PURPOSE. Walking SPEC § 6 against a running app is
-// human-attestable; a script that "ran E2E" would be a script that marked it
-// green. What this script owns is WHEN it has to happen: always once after
-// `--phase checks`, and again on every `NEED_E2E=1`.
+// E2E IS STILL NOT RUN HERE, ON PURPOSE. A script that "ran E2E" would be a
+// script that marked it green. What this script owns is WHEN the walk has to
+// happen — always once after `--phase checks`, and again on every
+// `NEED_E2E=1` — and, in phase report, that every step the spec's `e2e-walk`
+// block declares has a current passing record (e2e-record.ts check, keyed on
+// the source tree). It never runs or judges a step.
 //
 // peers:
 //   .agents/skills/implement/scripts/validate.test.ts
+//   .agents/skills/implement/scripts/e2e-record.ts     (phase report runs its check)
 //   .agents/skills/implement/scripts/layer-1.ts
 //   .agents/skills/implement/scripts/layer-2.ts
 //   .agents/skills/implement/scripts/layer-3.ts
@@ -133,7 +138,8 @@
 //                                  (in qa-revalidate, exit 1: the edits went unreviewed)
 //   - reviewer exit 3 (no independent vendor): NEED_FALLBACK_REVIEW=1, exit 3 —
 //                                  pending until --fallback-review records one
-//   - reviewer exit 1/124:         exit 1 — the audit did not happen
+//   - reviewer exit 1:             exit 1 — the audit did not happen
+//   - reviewer exit 124:           exit 124 — no verdict and no round spent
 //   - tree unchanged over review:  NEED_E2E=0
 //   - tree changed over review:    layers 1+2 re-run, NEED_E2E=1
 //   - a follow-up round's fixes:   layers 1+2 before the review, NEED_E2E=1
@@ -146,13 +152,17 @@
 //   - report, an untracked new test: counted, like a committed one
 //   - report, a deleted test:       not counted — nothing is left to see fail
 //   - report, git cannot list what changed: exit 1, never a pass over nothing
+//   - report, no e2e-walk block, or a declared step unrecorded, failed or
+//     recorded on another tree: one FAIL: e2e line each, NEED_E2E=1, exit 1
+//   - report, red-first and the walk both failing: both reported, exit 1
 
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { NO_SCRATCH_LS } from "../../close/scripts/git-scratch.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILLS_DIR = resolve(SCRIPT_DIR, "../..");
@@ -361,6 +371,15 @@ async function main(): Promise<void> {
     out(`NEED_E2E=${NEED_E2E}`);
   };
 
+  const exitForReviewTimeout = (): never => {
+    err("validate: the review timed out without a verdict. It spent no round and cannot approve the change.");
+    err(
+      "Retry the same review from the last completed review. Reuse any existing approval if the reviewed inputs are unchanged.",
+    );
+    emitFields();
+    exit(124);
+  };
+
   const withRepo = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
     ...process.env,
     CLAUDE_PROJECT_DIR: REPO_DIR,
@@ -380,11 +399,29 @@ async function main(): Promise<void> {
   // lints paths that do not exist. A git that fails is null, never an empty list
   // — when neither exit status was read, a failed listing ran the layers over
   // nothing and they reported PASS.
+  // Where this branch left its trunk: the merge-base with origin's trunk (a
+  // merge in progress counted as made), else the declared base. The same
+  // reading as audit-dedupe.ts branchBase, which the receipt's change uses.
+  const ownBase = (declared: string): string => {
+    const line = (args: string[]): string | null => {
+      const r = spawnSync("git", ["-C", REPO_DIR, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      return r.status === 0 && r.stdout.trim() !== "" ? r.stdout.trim() : null;
+    };
+    const merging = line(["rev-parse", "--verify", "-q", "MERGE_HEAD"]) !== null;
+    for (const ref of ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+      if (line(["rev-parse", "--verify", "-q", ref]) === null) continue;
+      const mb = line(["merge-base", ref, "HEAD", ...(merging ? ["MERGE_HEAD"] : [])]);
+      if (mb) return mb;
+    }
+    return declared;
+  };
   const filesSince = (tree: string): string[] | null => {
     const paths: string[] = [];
     for (const args of [
-      ["-C", REPO_DIR, "diff", "-z", "--name-only", tree],
-      ["-C", REPO_DIR, "ls-files", "-z", "--others", "--exclude-standard"],
+      // --no-renames: a moved file is its old path and its new one, as the
+      // review driver lists them.
+      ["-C", REPO_DIR, "diff", "-z", "--no-renames", "--name-only", tree],
+      ["-C", REPO_DIR, "ls-files", "-z", "--others", "--exclude-standard", ...NO_SCRATCH_LS],
     ]) {
       const r = spawnSync("git", args, {
         encoding: "utf8",
@@ -416,6 +453,35 @@ async function main(): Promise<void> {
       );
     } catch {
       return null;
+    }
+  };
+
+  // The receipt keeper's REVIEW_BASELINE_FILE: this repo's clean-merge baseline
+  // (audit-dedupe.ts mergeBaseline), or null when the file names none for it.
+  // A file that cannot be read is an error, never "no baseline": the checks
+  // would then read a different scope than the review.
+  type Baseline = { tree: string; prevTree: string; fallback: string[] };
+  const readBaseline = (file: string): Baseline | null | "unreadable" => {
+    try {
+      const all = JSON.parse(readFileSync(file, "utf8")) as Record<
+        string,
+        { tree?: unknown; prevTree?: unknown; fallback?: unknown }
+      >;
+      let self = REPO_DIR;
+      try {
+        self = realpathSync(REPO_DIR);
+      } catch {
+        // the path as given
+      }
+      const e = all[self] ?? all[REPO_DIR];
+      if (!e || typeof e.tree !== "string") return null;
+      const fallback = Array.isArray(e.fallback) ? e.fallback.filter((x): x is string => typeof x === "string") : [];
+      // A file git could not merge as text is compared with the last review, as
+      // the reviewer compares it; that needs the last review's tree.
+      if (fallback.length > 0 && typeof e.prevTree !== "string") return "unreadable";
+      return { tree: e.tree, prevTree: typeof e.prevTree === "string" ? e.prevTree : "", fallback };
+    } catch {
+      return "unreadable";
     }
   };
 
@@ -485,15 +551,19 @@ async function main(): Promise<void> {
   // run here, after the keeper has answered and before any vendor call, so an
   // upstream-merge review's path list applies to them too; run before, a
   // merged-in file the trunk left failing a lint blocked this branch's review
-  // (implement-audit, 2026-11-07).
+  // (implement-audit).
   const runReview = (bucket: "build" | "qa", tree: string, layerSince = "", checksBase = ""): Reviewed => {
     const mode = SINCE !== "" ? "since" : "range";
     let reviewSince = SINCE;
+    let reviewRangeBase = "";
     let reviewBucket: string = bucket;
     let itemsFile = "";
     // Set only for an upstream-merge review: the keeper's list of this branch's
     // files and the covered ones that moved (audit-dedupe.ts mergeReviewPaths).
     let pathsFile = "";
+    // Set when a trunk merge is in the delta, in either bucket: the clean-merge
+    // baseline the review diffs from, which the checks are scoped by too.
+    let baselineFile = "";
     const keep = isFile(AUDIT);
     if (!keep) err(`validate: WARN no receipt keeper at ${AUDIT} — this review cannot be reused or satisfy a close`);
     else {
@@ -517,7 +587,15 @@ async function main(): Promise<void> {
       }
       itemsFile = said.match(/^ITEMS_FILE=(.*)$/m)?.[1] ?? "";
       pathsFile = said.match(/^REVIEW_PATHS_FILE=(.*)$/m)?.[1] ?? "";
+      baselineFile = said.match(/^REVIEW_BASELINE_FILE=(.*)$/m)?.[1] ?? "";
+      // What the keeper says about the scope (a baseline it could not build, a
+      // file git could not merge, a landing that renewed the allowance).
+      for (const l of said.split("\n")) if (l.startsWith("NOTE:")) out(l);
       reviewSince = said.match(/^REVIEW_SINCE=(.*)$/m)?.[1] ?? SINCE;
+      reviewRangeBase = said.match(/^REVIEW_RANGE_BASE=(.+)$/m)?.[1] ?? "";
+      if (reviewRangeBase !== "") {
+        out("NOTE: the previous standalone change landed — reviewing the current change in full");
+      }
       reviewBucket = said.match(/^REVIEW_BUCKET=(.*)$/m)?.[1] ?? bucket;
       if (reviewBucket === "merge")
         out("NOTE: reviewing the upstream merge since the last completed review, with its own bounded allowance");
@@ -525,8 +603,17 @@ async function main(): Promise<void> {
     // Receipt recovery can widen the caller's delta. Validate that selected
     // source before dispatch, not merely the newer snapshot the caller supplied.
     let selectedLayeredAt: string | undefined;
-    const widened = reviewSince !== "" && reviewSince !== SINCE;
-    const checkFrom = widened ? reviewSince : checksBase;
+    const selectedBase = reviewRangeBase || (reviewSince !== SINCE ? reviewSince : "");
+    const widened = selectedBase !== "";
+    // With a baseline the checks read what changed against it, as the review
+    // does: a local edit that put back a trunk hunk's reviewed bytes is in it,
+    // though nothing changed since the last review's tree.
+    const baseline = baselineFile !== "" ? readBaseline(baselineFile) : null;
+    if (baseline === "unreadable") {
+      err(`validate: the review's baseline ${baselineFile} could not be read — no review call was made.`);
+      return { rc: 1, out: "", approved: false, validationFailed: true };
+    }
+    const checkFrom = (selectedBase || checksBase) && baseline ? baseline.tree : selectedBase || checksBase;
     if (checkFrom !== "" && !isFile(AUTOMATED_CHECKS)) err(`validate: WARN no automated checks at ${AUTOMATED_CHECKS}`);
     if (checkFrom !== "" && isFile(AUTOMATED_CHECKS)) {
       // MANDATORY, not optional. These are the six deterministic checks; skipping
@@ -536,7 +623,25 @@ async function main(): Promise<void> {
         ["--session-base", checkFrom, "--repo-dir", REPO_DIR, ...(pathsFile !== "" ? ["--paths-file", pathsFile] : [])],
         { env: withRepo() },
       );
-      if (statusOf(checks) !== 0) {
+      // The files git could not merge as text are compared with the last
+      // review instead, as the reviewer compares them.
+      let fallbackChecks = 0;
+      if (statusOf(checks) === 0 && baseline && baseline.fallback.length > 0) {
+        const listDir = mkdtempSync(join(tmpdir(), "validate-fallback-"));
+        try {
+          writeFileSync(join(listDir, "paths"), baseline.fallback.map((x) => `${x}\0`).join(""));
+          fallbackChecks = statusOf(
+            runTs(
+              AUTOMATED_CHECKS,
+              ["--session-base", baseline.prevTree, "--repo-dir", REPO_DIR, "--paths-file", join(listDir, "paths")],
+              { env: withRepo() },
+            ),
+          );
+        } finally {
+          rmSync(listDir, { recursive: true, force: true });
+        }
+      }
+      if (statusOf(checks) !== 0 || fallbackChecks !== 0) {
         err(
           widened
             ? "validate: the automated checks failed for the receipt-selected changes — no review call was made."
@@ -545,14 +650,38 @@ async function main(): Promise<void> {
         return { rc: 1, out: "", approved: false, validationFailed: true };
       }
     }
-    const layerFrom = widened ? reviewSince : layerSince;
+    // With a baseline the reviewer reads what differs from it even when the
+    // tree equals the last review's (a resolution back to the reviewed bytes),
+    // so the layers read it too.
+    const layerFrom = selectedBase || layerSince || (baseline ? baseline.tree : "");
     if (layerFrom !== "") {
       NEED_E2E = 1;
-      const selected = filesSince(layerFrom);
-      const listed = pathsFile !== "" ? readListedPaths(pathsFile) : null;
+      let selected = filesSince(baseline ? baseline.tree : layerFrom);
+      if (selected && baseline && baseline.fallback.length > 0) {
+        const sincePrev = filesSince(baseline.prevTree);
+        if (sincePrev === null) return { rc: 1, out: "", approved: false, validationFailed: true };
+        // A fallback file is compared with the last review only, as the
+        // reviewer compares it, never with the baseline.
+        const fb = new Set(baseline.fallback);
+        selected = [...new Set([...selected.filter((x) => !fb.has(x)), ...sincePrev.filter((x) => fb.has(x))])].sort();
+      }
+      let listed = pathsFile !== "" ? readListedPaths(pathsFile) : null;
       if (pathsFile !== "" && listed === null) {
         err(`validate: the review's path list ${pathsFile} could not be read — no review call was made.`);
         return { rc: 1, out: "", approved: false, validationFailed: true };
+      }
+      // A follow-up can pick up a newer trunk after its last snapshot, so the
+      // snapshot's delta holds other sessions' files too. The reviewer already
+      // limits this delta to the build's own change, and so do the checks, or a
+      // closing round stops on files a trunk merge brought in and the build never
+      // touched. The build's own change is measured from where it left the trunk.
+      const buildFollowUp = reviewBucket === "build" && reviewSince !== "" && reviewRangeBase === "" && BASE !== "";
+      // With a baseline what differs from it is the build's own work already,
+      // a conflict resolved to the trunk's side included.
+      if (listed === null && buildFollowUp && !baseline) {
+        const owned = filesSince(ownBase(BASE));
+        if (owned === null) return { rc: 1, out: "", approved: false, validationFailed: true };
+        listed = new Set(owned);
       }
       if (!runLayers12(selected && listed ? selected.filter((p) => listed.has(p)) : selected)) {
         err(
@@ -572,8 +701,9 @@ async function main(): Promise<void> {
         env.CODE_REVIEW_RESULT_FILE = resultFile;
         if (itemsFile !== "") env.CODE_REVIEW_COVERAGE_FILE = itemsFile;
         if (pathsFile !== "") env.CODE_REVIEW_PATHS_FILE = pathsFile;
+        if (baselineFile !== "") env.CODE_REVIEW_BASELINE_FILE = baselineFile;
       }
-      if (REBUTTAL !== "") env.CODE_REVIEW_REBUTTAL_FILE = REBUTTAL;
+      if (REBUTTAL !== "" && reviewRangeBase === "") env.CODE_REVIEW_REBUTTAL_FILE = REBUTTAL;
       const call = (extra: string[]) =>
         runTs(
           REVIEW,
@@ -610,7 +740,7 @@ async function main(): Promise<void> {
         // repairs (audit-dedupe finish): the build lists the first three in its
         // report's § Not built and changes its approach for the last.
         for (const l of (f.stdout ?? "").split("\n"))
-          if (/^(?:IDEA|NOTED|DISPROVED|STILL OPEN): /.test(l)) out(l);
+          if (/^(?:IDEA|NOTED|DISPROVED|LATE|OPEN|STILL OPEN): /.test(l)) out(l);
         const sp = (f.stdout ?? "").match(/^SLICE_PENDING=(\d+)$/m);
         if (sp)
           pending = {
@@ -746,10 +876,11 @@ async function main(): Promise<void> {
     }
     if (missing > 0) {
       err("");
-      err(`${missing} of ${checked} web target(s) have not finished /qa on this tree.`);
-      err("A UI change closes only after /qa completed on it — impeccable on");
-      err("@latest, screenshots, sight-check, visual review. Run /qa on each");
-      err("target above and let it write its marker; do not write one by hand.");
+      err(`${missing} of ${checked} target(s) have not finished /qa on this tree.`);
+      err("A target closes only after /qa completed on it. A web target needs impeccable");
+      err("on @latest, screenshots, sight-check and visual review. An email target needs");
+      err("the user's check of a delivered copy (step-5c-email), never screenshots. Run /qa");
+      err("on each target above and let it write its marker; do not write one by hand.");
       NEED_FIX = 1;
       emitFields();
       exit(1);
@@ -847,13 +978,17 @@ async function main(): Promise<void> {
         PENDING_FALLBACK = true;
         break;
       case 5:
-        out("NOTE: the fix loop hit the round ceiling and its final review already ran — report what is still open");
+        out(
+          "NOTE: a review limit stands — take the next step the reviewer names on stderr above (the final review, a closing round, prove, or restoring the counter); nothing approves while a finding is still open",
+        );
         NEED_FIX = 1;
         break;
       case 2:
         err("validate: reviewer input error (exit 2). Correct the range or original-author provenance named above.");
         exit(2);
         break;
+      case 124:
+        exitForReviewTimeout();
       default:
         err(`validate: the reviewer exited ${reviewRc} — the review did NOT happen.`);
         err("That is not a clean pass and it is not a nit to hold: there is no audit,");
@@ -945,7 +1080,7 @@ async function main(): Promise<void> {
     const targets = chomp(r.stdout);
     if (targets === "") {
       out("QA_TARGETS=");
-      out("NOTE: no web target in this change — record qa: skipped-not-web");
+      out("NOTE: no web or email target in this change — record qa: skipped-not-web");
     } else {
       for (const t of targets.split("\n")) {
         if (t === "") continue;
@@ -1040,11 +1175,12 @@ async function main(): Promise<void> {
         break;
       case 5:
         // The final review already spent: /qa's newest edits were NOT reviewed.
-        // That is not a note to carry to the close; it is the same
-        // unreviewed-code failure exit 1 and 124 are.
+        // A ceiling refusal leaves the edits unreviewed.
         err("validate: the post-QA review hit the round ceiling — /qa's edits are unreviewed.");
         NEED_FIX = 1;
         break;
+      case 124:
+        exitForReviewTimeout();
       default:
         err(`validate: the post-QA review exited ${reviewRc} — /qa's edits are unreviewed.`);
         NEED_FIX = 1;
@@ -1083,7 +1219,8 @@ async function main(): Promise<void> {
     }
     const tests = changed.filter((p) => isTestPath(p) && isFile(`${REPO_DIR}/${p}`));
     const line = redFirstLine(readFileSync(REPORT, "utf8"));
-    if (tests.length > 0 && line !== "present") {
+    const redOk = tests.length === 0 || line === "present";
+    if (!redOk) {
       for (const t of tests) out(`FAIL: red-first ${t}`);
       err("");
       err(
@@ -1093,17 +1230,32 @@ async function main(): Promise<void> {
       err("run the test, check the failure names the thing the test claims, restore it,");
       err("and put that failure's excerpt on the line. A test or fixture changed without");
       err("changing what any test expects is written `not-applicable — <why>`.");
-      NEED_FIX = 1;
-      emitFields();
-      exit(1);
+    } else {
+      out(
+        tests.length === 0
+          ? `PASS: red-first (no test file changed since ${BASE.slice(0, 12)})`
+          : `PASS: red-first (${tests.length} test file(s); excerpt present)`,
+      );
     }
-    out(
-      tests.length === 0
-        ? `PASS: red-first (no test file changed since ${BASE.slice(0, 12)})`
-        : `PASS: red-first (${tests.length} test file(s); excerpt present)`,
+    // The walk's records: e2e-record.ts owns their
+    // form and the tree they are keyed on. This only reads them — it never runs
+    // or judges a step.
+    const walk = runTs(
+      join(SCRIPT_DIR, "e2e-record.ts"),
+      ["check", "--spec", dirname(resolve(REPORT)), "--repo", REPO_DIR],
+      { capture: true },
     );
+    process.stdout.write(walk.stdout ?? "");
+    const walkOk = statusOf(walk) === 0;
+    if (!walkOk) {
+      NEED_E2E = 1;
+      err("");
+      err("validate: the E2E walk has no current passing record for every declared step — run each");
+      err("with e2e-record.ts on this tree (.agents/skills/implement/SKILL.md Phase 4), then re-run this phase.");
+    }
+    if (!redOk || !walkOk) NEED_FIX = 1;
     emitFields();
-    exit(0);
+    exit(redOk && walkOk ? 0 : 1);
   }
 }
 

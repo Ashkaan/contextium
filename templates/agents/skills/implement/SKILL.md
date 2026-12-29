@@ -1,20 +1,21 @@
 ---
 name: implement
-description: The "do" verb of the loop — execute a SPEC with rigorous self-validation. Use ONLY in a fresh context after running /project in a prior session.
+description: Builds an audited spec with full self-validation, then closes; use in a fresh context after /project.
 allowed-tools: "Bash(.agents/skills/implement/scripts/*:*) Bash(.agents/skills/close/scripts/*:*) Bash(git *:*) Bash(npm *:*) Bash(node *:*) Bash(npx *:*) Read Edit Write Task Skill"
 metadata:
-  peers: ".agents/skills/project/SKILL.md .agents/skills/implement-audit/SKILL.md .agents/skills/close/references/auto-close-gate.md .agents/skills/implement/scripts/setup-worktree.sh .agents/skills/close/scripts/write-root.sh .agents/skills/close/scripts/harness.sh .agents/hooks/check-shared-checkout-write.sh"
+  peers: ".agents/skills/project/SKILL.md .agents/skills/implement-audit/SKILL.md .agents/skills/close/references/auto-close-gate.md .agents/skills/close/SKILL.md .agents/skills/implement/scripts/setup-worktree.sh .agents/skills/close/scripts/write-root.sh .agents/skills/close/scripts/harness.sh .agents/hooks/check-shared-checkout-write.sh"
 ---
 
 # /implement — Plan-Driven Executor
 
 ## Critical
 
+- **Before drafting a build question**, follow [Before asking during a build](../close/SKILL.md#before-asking-during-a-build). This applies throughout, including a mechanism mismatch, review limit, finding without an owner, numbered choices and an explicit pause. If newer guidance resolves the stop, continue without asking.
 - **Fresh-context boundary matters, and nothing enforces it.** A session that wrote the SPEC and invested in its choices defends them mid-stream instead of checking them, so open a new session (or `/clear`) before invoking — that is a judgment you make, not one the harness makes for you.
 - **The worktree is mandatory.** Phase 0.5 sets `${WORKTREE_DIR}`; every edit MUST target absolute paths under it. The shared-checkout guard (`.agents/hooks/check-shared-checkout-write.sh`) refuses writes into the checkout other sessions share. Do NOT edit in the main repo. A row whose code is in ANOTHER repo (a product) adds a second worktree, of that repo, and every edit to its code and every check and review of it target that one — § "A row whose code is in another repo" below.
 - **The check ORDER is a script, not a table.** Phase 4 calls `scripts/validate.ts`, which runs lint → tests → quality → review → re-lint-if-dirty in one fixed sequence. You do not choose the order and there is no argument that spells "review before lint". The table that used to live here put the code review at layer 4, ahead of E2E — so a clean review landed on a session that had run none, and the old session-only audit marker then no-op'd the real review when it finally came (a review receipt is now reused only for the content it covered).
-- **E2E (Phase 4) is a hard gate, and it always runs.** Static checks + unit tests are never sufficient. Re-read the spec's E2E walk (tasks.md's test tasks) and execute every step against a running app before claiming complete — once after `--phase checks`, and again every time a later phase prints `NEED_E2E=1`. An unchanged review does not buy a skipped E2E.
-- **If it is a UI, `/qa` runs fully before the first code review (Phase 4.6).** `validate.ts --phase qa-list` says whether a web app changed; that is a lookup, not a judgment. Any target it prints gets a complete `/qa` — the installed impeccable, screenshots, sight-check, visual review — and `--require-qa` refuses the close until every target has a marker for the tree that is about to ship.
+- **E2E (Phase 4) is a hard gate, and it always runs.** Static checks + unit tests are never sufficient. The walk is the spec's `e2e-walk` block in `tasks.md`; run every step through `e2e-record.ts` (`run`, or `start` and `capture` for an evidence step) against a running app on the tree that ships — once after `--phase checks`, and again every time a later phase prints `NEED_E2E=1`. `validate.ts --phase report` refuses the build while a declared step has no current passing record. An unchanged review does not buy a skipped E2E.
+- **If it is a UI, `/qa` runs fully before the first code review (Phase 4.6).** `validate.ts --phase qa-list` says whether a web app or a client email changed; that is a lookup, not a judgment. Any web target it prints gets a complete `/qa` — the installed impeccable, screenshots, sight-check, visual review — an email target gets the user's check of a delivered copy instead (Phase 4.6), and `--require-qa` refuses the close until every target has a marker for the tree that is about to ship. A web target's marker exists only after a sighted review was recorded on that tree (`sight-check.ts verify --repo`).
 - **Mechanism-match (Phase 4.5) is a hard gate.** Before reporting done, write the one-line verification — agreed mechanism vs. what the diff did. If they don't match, fix the diff or surface the divergence; never paper over it.
 - **implement-audit (Phase 4.7) is a hard gate.** The built diff gets its ONE machine review via `/implement-audit` — the single code reviewer for the repo, the diff-side mirror of `/spec-audit`. Fix every blocking finding inside this row (phase-4.7 § findings-stay-in-row) and handle cosmetic suggestions by the audit skill's nit rule. This writes the `implement-audit:` line the report carries.
 - **Auto-close (Phase 6) is the loop tail.** On clean completion `/implement` invokes `/close` itself per `close/references/auto-close-gate.md` — the user does not type `/close`. It HALTS instead only on a deferral or a mechanism-match FAIL.
@@ -67,7 +68,7 @@ repo gets a worktree of its own, and the build and its audit read IT:
   pathspec relative to `$PRODUCT_WT` (a glob such as `src/**`);
   a project slug or `apps/<app>` names nothing there.
 - Every `code-review.ts --snapshot` runs, in place of the `$WORKTREE_DIR` form, as
-  `CODE_REVIEW_LOOP_ID="<audit-owner thread id>" CODEX_REVIEW_REPO="$PRODUCT_WT" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot`.
+  `CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" CODEX_REVIEW_REPO="$PRODUCT_WT" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot`.
 - `/implement-audit` takes the same `$PRODUCT_WT` (its own steps say where).
 - Each repo the row changes gets its own review-coverage declaration (phase-5
   says what one holds), written before that repo's first review: `report.md`
@@ -79,6 +80,14 @@ repo gets a worktree of its own, and the build and its audit read IT:
   recorded run kept in this repo's `evidence/` is named from the product's
   file with `"repo": "$WORKTREE_DIR"`, on a claim's `negativeTest` as on a
   dependency. `--phase report` still reads `report.md`.
+- Run the product's own checks in `$PRODUCT_WT` as well — the commands its
+  `AGENTS.md` and `package.json` name (`npm run check`, `npm test`, …) — before
+  the E2E walk, and record them in the report. Each time, run
+  `node --experimental-strip-types .agents/skills/qa/scripts/deps.ts "$PRODUCT_WT"` immediately
+  before them, so they use the packages the worktree's own lockfile names
+  rather than whatever `node_modules` is nearest (a check that passes against
+  an older major proves nothing about the one that ships). Exit 4 stops the
+  checks: quote its `deps:` line in the report and fix what it names.
 
 Without these, every command defaults to this repo's worktree, which holds only
 the spec: the checks pass over nothing and the review reads the wrong diff,
@@ -131,7 +140,7 @@ NAME; the rest of this skill uses these names:
 | the boundary cases | spec.md `### Edge Cases` |
 | the supported inputs | spec.md `### Supported inputs` |
 | the acceptance commands | spec.md `### Acceptance` |
-| the E2E walk (hard gate) | tasks.md's test tasks |
+| the E2E walk (hard gate) | `tasks.md`'s `e2e-walk` block |
 | the tasks | tasks.md's task lines |
 | the patterns to mirror | plan.md `### Patterns to follow` |
 | the inputs and data sourcing | plan.md `## Technical Context` → Inputs / Outputs, `### Data sourcing` |
@@ -297,16 +306,30 @@ clean — a clean review says the code reads right, which is a different claim f
 the thing working. `--phase checks` prints `NEED_E2E=1` on every run for exactly
 this reason.
 
-Re-read the E2E walk — tasks.md's test tasks. Execute every one as a checklist:
+Re-read the E2E walk — `tasks.md`'s `e2e-walk` block (the form is
+`.agents/skills/implement/scripts/e2e-record.ts`). Every step is run through the
+recorder, which keeps what it printed and the source tree it ran against:
+
+```bash
+node --experimental-strip-types .agents/skills/implement/scripts/e2e-record.ts run --spec "<spec folder>" --repo "$WORKTREE_DIR" <id>
+# an evidence step: declare the capture's path, capture it, then record what it shows
+# (a new <n> on every walk: start refuses a path that already exists)
+node --experimental-strip-types .agents/skills/implement/scripts/e2e-record.ts start --spec "<spec folder>" --repo "$WORKTREE_DIR" <id> --file /tmp/<id>-<n>.png
+node --experimental-strip-types .agents/skills/implement/scripts/e2e-record.ts capture --spec "<spec folder>" --repo "$WORKTREE_DIR" <id> --file /tmp/<id>-<n>.png --saw "<what it shows>"
+```
 
 - [ ] Start the application (worker, dev server, etc.)
-- [ ] For EACH test task:
-  - [ ] Execute the test exactly as described
-  - [ ] Verify expected outcome matches the SPEC
-  - [ ] If it fails: fix, re-run, confirm
-- [ ] Confirm all E2E tests pass before proceeding
+- [ ] For EACH step: `run` it, or `start`, capture, `capture`
+  - [ ] Verify the outcome matches the SPEC
+  - [ ] If it fails: fix, re-run the step, confirm
+- [ ] Confirm every step passes on the final tree before proceeding
 
-If the spec has no test tasks, perform a basic smoke test of the new behavior.
+A spec with no `e2e-walk` block gets one before the first walk, in the
+reviewed diff: written from its test tasks; else from those of its
+`### Acceptance` commands that run on their own (never one that reads the
+walk's records, the report check or the close); else as at least one smoke step
+of the new behavior. Never an empty block. For a row whose code is in another
+repo, `--repo` is `"$PRODUCT_WT"`.
 
 #### Checks only the deployed thing can answer
 
@@ -336,6 +359,16 @@ verify against that run. Wait only for what a run cannot produce on demand:
   would book the wrong day.
 
 The user would rather see the run now than be told to come back tomorrow.
+
+**A run started only as a check leaves nothing behind for people to deal with.**
+When it files an item that exists only because you ran it (a draft to approve, a
+test ticket, a test order), read what the check needs, record the run id and what
+the item showed, then remove or close that item before the session closes, saying
+it was a test. Wait for the run to end first: an item is often filed near the end.
+Find it by the run id, never by its title or date, and never use an answer path
+that starts new work or teaches the system from words nobody said. What stays: an
+item from a scheduled run, one the user asked for, and a real finding the run
+happened to surface.
 
 What remains on that list never holds the close, and is never a live check.
 Prove the changed behavior now with what can be run — a test, a replay of real
@@ -397,24 +430,28 @@ UI change would get `skipped-not-web` for a diff that was all pixels.
 
 `qa-targets.ts` walks up from each changed file to the nearest directory owning a
 `package.json`, asks `detect-app.ts` what it is, and keeps the ones it calls web
-(`astro-cf`, `astro`, `next`, `vite`, `static`, `node-server`). A change outside
-any web app — a shared component, or a document a page imports — fans out to the
-web apps that import it, so one edit to a shared component still sends both
-consumers through `/qa`. A
+(`astro-cf`, `astro`, `next`, `vite`, `static`, `node-server`), and an `email`
+target, an app that emails clients, when the email itself comes out different.
+A change outside any web app — a shared component, or a document a page
+imports — fans out to the web apps that import it, so one edit to a shared
+component still sends both consumers through `/qa`. A
 detector that CRASHES is a HALT, never "not web" — reading a failure as "no UI
 here" is how a UI ships with no QA and a green run.
 
 **No nonempty `QA_TARGETS` values** → skip `/qa`, record `qa: skipped-not-web` in the
 report, go to phase-4.7.
 
-**One or more** → run `/qa --before <target>` on each, to COMPLETION. "Fully"
+**One or more** → run `/qa --before <target>` on each, to COMPLETION. For an
+`email` target that is [/qa § step-5c-email](../qa/SKILL.md#step-5c-email):
+the user checks a delivered test copy, and the build halts for their answer. It
+gets no server, no screenshots and no visual review. For a web target, "fully"
 means all of it: `/qa`'s own `impeccable-detect.ts` against the live page and
 its fixes, then screenshots, then the sight-check, then the fresh-context visual
 review. That script runs the `impeccable` npm shim, which the script installs
 if it is missing from PATH and upgrades when a newer version is published; there is no skill folder. Do not pin impeccable, do not
 skip the detect step, and do not let the visual reviewer stand in for it.
 
-If QA edits source, rerun `--phase checks`, walk the E2E steps, check
+If QA edits source, rerun `--phase checks`, re-run every walk step with `e2e-record.ts`, check
 mechanism-match, and update the review-coverage evidence before QA takes its
 final snapshot. Proceed to phase-4.7 on the tree QA marked.
 
@@ -425,6 +462,8 @@ final snapshot. Proceed to phase-4.7 on the tree QA marked.
 The code is built, validated, and mechanism-matched. Now it gets its ONE machine review — `/implement-audit`, the single code reviewer for the whole repo. This is the diff-side mirror of the SPEC-side `/spec-audit`: each artifact the loop produces gets exactly one machine reviewer, fired automatically by the producer.
 
 Use the review-coverage block prepared in phase-4.6. Invoke /implement-audit once, passing this worktree, BASE_SHA, scope, that report's path and verified original authors (.agents/skills/review/SKILL.md § Where things are found). That skill owns the review driver, snapshots, fix rounds and trailer. Do not also call validate.ts --phase review here: doing both spends two reviews on the same work.
+
+This thread runs every review command itself, from its own shell, with this thread's id as the audit owner, and never in a child (.agents/skills/review/SKILL.md § Where things are found). A review or post-QA revalidation still running is review work in flight: wait for that same process to exit, and read its result, before an edit or the next phase.
 
 For a product worktree, pass PRODUCT_WT and its merge-base as described above. Include authors of any QA fixes in the writer set and preserve all authors through fixes. The audit runs deterministic checks before each vendor call, reviews only fixes after round 1, and sends NEED_E2E=1 back to the E2E walk. Fix every blocking finding in this session.
 
@@ -451,8 +490,22 @@ cases:
 - **Zero, one, or many defects of mixed severity**: all are fixed and
   re-validated before Phase 5; severity orders the work, it never schedules any
   of it for later.
+- **A defect on a page, screen or file this row changed is inside the row**,
+  even where its spec's scope line or a "kept unchanged" requirement left that
+  part out: the scope line says what the build was asked to change, not which
+  defects it may leave. Fix it here with its test, and list it in the report's
+  Deviations. The one exception is a `LATE:` finding from the last closing
+  round, which has no review left for its fix: add it to this project as a
+  `planned` row of its own, named for what the user would notice, and name that
+  row on its § Not built line. Any other one-line defect filed as a row of its
+  own because the spec "kept this line unchanged" costs a whole plan, build and
+  review for one line.
+- **A finding in the row's other repo**, printed `<worktree>::<path>`: it is
+  this row's, and holds the review that found it. Fix it in that worktree and
+  close it as `.agents/skills/implement-audit/SKILL.md` § What holds the build says.
 - **A finding outside the row's outcome** (a page or app this row did not
-  touch), which is what the driver's `NOTED:` lines are: it is a new outcome.
+  touch), which is what the driver's `NOTED:` lines are — no changed file of
+  any of the row's repos matched: it is a new outcome.
   File it in the project that owns that page, as a
   row named for what the user would notice and passing the row-split test, or
   fix it here when that is smaller than filing it; ask the user only when no project owns
@@ -480,12 +533,12 @@ never carries a finding.
 
 ## Phase 4.8 — CONFIRM QA COVERS THE FINAL TREE (phase-4.8-final-qa)
 
-Rerun the phase-4.6 target lookup on the audited tree. If it lists UI targets,
+Rerun the phase-4.6 target lookup on the audited tree. If it lists any targets,
 save the nonempty target paths without their `QA_TARGETS=` prefixes, one per
 line, and check their markers:
 
 ```bash
-AUDITED_TREE=$(CODE_REVIEW_LOOP_ID="<audit-owner thread id>" CODEX_REVIEW_REPO="$WORKTREE_DIR" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot)
+AUDITED_TREE=$(CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" CODEX_REVIEW_REPO="$WORKTREE_DIR" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot)
 node --experimental-strip-types .agents/skills/implement/scripts/validate.ts --repo "$WORKTREE_DIR" --require-qa \
   --targets-file <the QA_TARGETS list> --tree "$AUDITED_TREE"
 ```
@@ -493,7 +546,8 @@ node --experimental-strip-types .agents/skills/implement/scripts/validate.ts --r
 If a target has no marker for that tree, run its QA again. If that QA edits
 source, run `validate.ts --phase qa-revalidate --since "$AUDITED_TREE"` with
 the same repo and coverage report as the audit. Add any writers of the new QA
-fixes to the author set. Follow its fix and E2E results, then repeat this phase
+fixes to the author set. Run it in this thread's shell and wait for that process as the
+[shared review rule](../review/SKILL.md#where-things-are-found) says. Follow its exit code, fix and E2E results, then repeat this phase
 on the resulting tree.
 A marker is written only by `/qa` itself at full completion. If a later edit
 invalidates another target's marker, that target runs again.
@@ -503,7 +557,14 @@ invalidates another target's marker, that target runs again.
 Write `report.md` INSIDE the spec folder, `specs/NNN-name/report.md`, with
 `spec: NNN-name`.
 
-**The frontmatter is not decoration — it is how every later reader knows whether this spec is finished.** `spec-status:` is `complete` only when nothing in the spec is still owed; anything else (a slice done, code done but not shipped, a task list half-run, a rejected approach) is `partial`. `close/scripts/spec-state.ts` reads it — for a folder, ONLY that folder's `report.md` frontmatter counts — and `/close`, `/project` and this skill's own spec resolution all read spec-state. Asking the filesystem "does `<name>-report.md` exist?" instead calls a SPEC finished the moment any report is filed under its exact name, and unstarted forever when the report is named for the slice it covered.
+Set the report's only status field, `spec-status:`, to `complete` when the
+agreed scope is implemented and its pre-deploy checks pass. Use `partial`
+while any of that work is unfinished. Declared `live-checks` keep the release
+staged and its roadmap row in progress until the live deployment passes them.
+`close/scripts/spec-state.ts` reads the field from the spec's own
+`report.md` frontmatter, and `/close`, `/project` and this skill all use
+that reader. State inferred from report filenames instead would call a
+part-done spec finished the moment any report is filed under its name.
 
 **The review-coverage block is written in phase-4.6.** The
 report's one `<!-- review-coverage:v1 -->` … `<!-- /review-coverage -->` block
@@ -518,7 +579,8 @@ The review receipt hashes those exact bytes, so later report prose is free and
 an edit inside the block needs a new review. The template shows the shape;
 `.agents/skills/implement-audit/scripts/audit-dedupe.ts` validates it.
 
-The report's format is [`references/templates/report.md`](references/templates/report.md). Fill it in, setting `spec-status:` and `**Status**` by the rule above — the template shows `complete`, which is right only when nothing in the spec is still owed.
+Use the [report template](references/templates/report.md) and set
+`spec-status:` by the rule above.
 
 Then check that every test the work added or changed was seen failing:
 
@@ -532,7 +594,15 @@ The report path is absolute because the report is in this worktree whatever
 replaces `"$WORKTREE_DIR"` and `BASE_SHA` is that repo's; the report path stays
 (§ "A row whose code is in another repo").
 
-Exit 1 prints `FAIL: red-first <path>` for each test file changed since the base
+The same phase reads the walk's records (`e2e-record.ts check`): it prints
+`FAIL: e2e <id> (<why>)` and `NEED_E2E=1` for each declared step with no
+record, a failed last run, or a record made on another tree, and exits 1. Re-run
+those steps with `e2e-record.ts` on the current tree, then re-run the phase.
+The records live in the spec folder's `evidence/e2e/` and are committed with
+it; the spec folder is left out of the tree they are keyed on, so writing the
+report never makes them stale.
+
+Exit 1 also prints `FAIL: red-first <path>` for each test file changed since the base
 while the report's `test-failure-observed:` line is missing, empty, `none` or
 the template's placeholder. Go back and see each one fail: break the code or the
 fixture on purpose, run the named test, check the failure names the thing the
@@ -548,11 +618,13 @@ re-derives the README's `next:`. A `partial` report does not land: the
 close refuses a half-built piece (`.agents/skills/close/references/auto-close-gate.md`
 precondition (iii)). Finish the spec; or narrow it — move spec scope that was
 not built (never a review or QA finding: § findings-stay-in-row)
-out of spec.md and tasks.md into a new `planned` row's Intent (Sub-spec `—`
-passes the close; what Intent holds is the ROADMAP template's rule,
-`.agents/skills/project/references/templates/ROADMAP.md`), re-run `/spec-audit` on the narrowed folder, and only then
-write the report `complete`; or, when the approach is dropped, set the row
-`closed: <why>`. Do not edit ROADMAP.md's Status otherwise.
+out of spec.md and tasks.md into the Intent of a different open roadmap row
+that covers it, or a new `planned` row if none does. Sub-spec `—` passes the
+close. The [ROADMAP template](../project/references/templates/ROADMAP.md)
+defines Intent. For agreed staging, record the activation work and its specific
+blocker in that row. Re-run `/spec-audit` on the narrowed folder before
+writing the report `complete`. If the approach is dropped, set the row
+`closed: <why>`. Leave other Status changes to the close.
 
 ### Not built, and the improvements row
 
@@ -566,26 +638,31 @@ are none:
 ## Not built
 
 - IDEA (review round 2): <the line as printed>
-- NOTED (review round 1): <the line> — filed as <slug> R<n> | fixed here
+- NOTED (review round 1): <the line, in a file no repo of this row changed> — filed as <slug> R<n> | fixed here
 - DISPROVED Fa1b2c3 (review round 1): <the finding> — <the evidence, a few words>
 ```
 
 Write each as what was found, never as a step waiting on the user: the close
 refuses a report line worded that way (precondition (iii)).
 
-**The improvements row.** When the section holds an `IDEA` line, add ONE
-`planned` row to this project's `ROADMAP.md`, unless this row is itself an
-improvements row. Whether it is one is a lookup — its Sub-feature starts
-`Improvements found building R`:
+**The improvements row.** An idea stays in `## Not built` unless it has
+independent value: it can name an outcome worth planning even if this review
+had never happened. Check open rows in the project that owns the outcome.
+Record an existing row that covers it and reuse that row. Only if no row
+covers it may the build add one `planned` follow-up in `ROADMAP.md` for the independently
+valuable ideas. Never move a blocker within the agreed outcome into that
+follow-up. An improvements row itself adds no further improvements row.
+Identify it by its Sub-feature starting with `Improvements found building R`:
 
 ```bash
-node --experimental-strip-types .agents/skills/close/scripts/roadmap.ts <project-folder> | awk -F'\t' '$1=="<ID>"{print $5}'
+node --experimental-strip-types .agents/skills/close/scripts/roadmap.ts <project-folder> | awk -F'\t' '$(1)=="<ID>"{print $(5)}'
 ```
 
-The row, with `<n>` the highest numeric ID plus one and `R<k>` this row:
+When a new follow-up is warranted in this project, use `<n>` as the highest
+numeric ID plus one and `R<k>` as this row:
 
 ```markdown
-| R<n> | Improvements found building R<k> | Build what R<k>'s reviews suggested beyond its spec (the improvements row builds automatically) | in: the IDEA lines in specs/NNN-name/report.md § Not built | R<k> | planned | — |
+| R<n> | Improvements found building R<k> | Deliver the independently valuable outcomes listed for this follow-up | in: <the selected IDEA lines in specs/NNN-name/report.md § Not built> | R<k> | planned | — |
 ```
 
 It rides this close and turns ready when this row lands, so the next
@@ -602,14 +679,19 @@ The spec folder is a committed artifact — it does not move on completion. Git 
 
 "Wrap" is no longer a verb the user types. On clean completion `/implement` auto-invokes `/close` itself per the shared SSOT [close/references/auto-close-gate.md](../close/references/auto-close-gate.md).
 
-Print the completion summary first:
+Prepare the verification summary for the reply. When the release is staged,
+lead with what landed, what people still cannot use and what must happen
+before they can use it. Put this before the close proof even when the staging
+spec itself is complete. For a held close, follow
+[Hold for the live checks](../close/SKILL.md#hold-for-the-live-checks).
 
 ```markdown
-## Implementation Complete
+## Implementation checks
 
 **Spec**: `{project-folder}/specs/NNN-name/` — row {ID} (stays in place)
 **Branch**: `{branch-name}`
-**Status**: ✅ Complete
+
+**Pending activation** — {what people still cannot use and what must happen first. Omit when released.}
 
 ### Validation
 | Check | Result |
@@ -638,8 +720,8 @@ Print the completion summary first:
 
 Then the auto-close gate:
 
-- **Precondition (all five must hold):** (i) no deferral question is outstanding (a mechanism-match FAIL at phase-4.5 halts here and auto-close does NOT fire — the user must see it); (ii) phase-4.8 found no web target or `validate.ts --require-qa` exited 0 — an incomplete `/qa` on a changed UI is a halt, not a note on the report; (iii) the gate's open-items sweep is empty — every question, issue and improvement the run surfaced is done or asked, a reviewer's `IDEA` recorded per phase-5 § Not built (precondition (iii) of the SSOT); (iv) `node --experimental-strip-types .agents/skills/close/scripts/land.ts --gate` returns `not-fired`; (v) `validate.ts --phase report` exited 0 on the report as written.
-- **Action when all hold:** run `/close` per the gate. `/close` verifies, updates the project, journals, and lands every worktree this thread owns. The `implement-audit:` line is already in the report — see phase-5. The user does NOT type `/close`.
+- **Precondition (all five must hold):** (i) no deferral question is outstanding (a mechanism-match FAIL at phase-4.5 halts here and auto-close does NOT fire — the user must see it); (ii) phase-4.8 found no target, web or email, or `validate.ts --require-qa` exited 0 — an incomplete `/qa` on a changed UI or client email is a halt, not a note on the report; (iii) the gate's open-items sweep is empty — every question, issue and improvement the run surfaced is done or asked, a reviewer's `IDEA` recorded per phase-5 § Not built (precondition (iii) of the SSOT); (iv) `node --experimental-strip-types .agents/skills/close/scripts/land.ts --gate` returns `not-fired`; (v) `validate.ts --phase report` exited 0 on the report as written.
+- **Action when all hold:** run `/close` per the gate, with the row in its subject. `/close` verifies, updates the project, journals, and lands every worktree this thread owns. The `implement-audit:` line is already in the report — see phase-5. The user does NOT type `/close`.
 - `/close` runs its own internal gates unchanged. See the SSOT for the full halt-case table.
 
 For work explicitly using a pull request, follow that repo’s workflow and prepare the pull request yourself; preserve its required merge gate in the close.
@@ -648,7 +730,7 @@ For work explicitly using a pull request, follow that repo’s workflow and prep
 
 ### Example 1: Fresh-context invocation (the golden path)
 
-User opens a new session (or T3 Code thread) and types the `/implement <slug>` command a close printed. The context is fresh. Phase 0.5 runs `setup-worktree.sh <slug>`, which validates the slug, reuses the thread's own worktree or creates one named `<slug>` where the harness keeps its worktrees, records it in the thread's ledger, and prints `WORKTREE_DIR=...`. Phase 1 asks `detect-stage.ts`, which names row R2 and `specs/002-sync/spec.md`; it reads spec.md, plan.md and tasks.md by section name. Phase 3 executes each task with Verify-Assumptions → Implement → Validate-Immediately. Phase 4 runs `validate.ts --phase checks`; E2E is exercised against the running surface because `NEED_E2E=1` always comes back from that phase. Phase 4.5 writes "Agreed to X. Diff does X." Phase 4.7 runs `/implement-audit` — the reviewer reads the diff plus a blast-radius pack, and its receipt approves. Phase 4.8 runs `--phase qa-list`; a toolchain-only change prints `QA_TARGETS=` with nothing after it, so `/qa` is skipped and the report records `skipped-not-web`. Phase 5 writes `specs/002-sync/report.md` with `spec-status: complete`, and `validate.ts --phase report` passes; the close sets R2 `done` and verifies the landing.
+User opens a new session (or T3 Code thread) and types the `/implement <slug>` command a close printed. The context is fresh. Phase 0.5 runs `setup-worktree.sh <slug>`, which validates the slug, reuses the thread's own worktree or creates one named `<slug>` where the harness keeps its worktrees, records it in the thread's ledger, and prints `WORKTREE_DIR=...`. Phase 1 asks `detect-stage.ts`, which names row R2 and `specs/002-sync/spec.md`; it reads spec.md, plan.md and tasks.md by section name. Phase 3 executes each task with Verify-Assumptions → Implement → Validate-Immediately. Phase 4 runs `validate.ts --phase checks`; E2E is exercised against the running surface because `NEED_E2E=1` always comes back from that phase. Phase 4.5 writes "Agreed to X. Diff does X." Phase 4.7 runs `/implement-audit` — the reviewer reads the diff plus a blast-radius pack, and its receipt approves. Phase 4.8 runs `--phase qa-list`; a toolchain-only change prints `QA_TARGETS=` with nothing after it, so `/qa` is skipped and the report records `skipped-not-web`. Phase 5 writes `specs/002-sync/report.md` with `spec-status: complete` once the agreed implementation and pre-deploy checks pass, and `validate.ts --phase report` passes. The close verifies the landing and sets R2 `done` after any declared live checks pass.
 
 ### Example 2: Long context
 
@@ -676,10 +758,10 @@ A close printed two blocks, `/implement sync-engine r4` and `/implement sync-eng
 | Tests fail (Phase 4) | `FAIL: layer-2 <package>` | Fix implementation or the test; observe RED first; re-run until green. |
 | Lint fails (Phase 3.3) | `FAIL: layer-1 lint (<package>)` | Use the package's own fixer if it has one (`npm run lint -- --fix`, `biome check --write`, …); then manual fixes for anything it left. Do NOT add to an exclude list. |
 | `validate.ts` prints `NEED_FIX=1` | the reviewer left a `[must-fix]`/`[should-fix]` open, or a layer failed | Fix it, then re-enter the same phase with `--since $PRE_TREE`. Do not proceed on a non-zero exit; there is no "note it in the report" path. |
-| `validate.ts` prints `NEED_E2E=1` | the tree moved after the layers ran | Re-walk the E2E before continuing. The bytes that were tested are not the bytes that ship. |
+| `validate.ts` prints `NEED_E2E=1` | the tree moved after the layers ran, or a walk step has no current passing record | Re-run each walk step with `e2e-record.ts` before continuing. The bytes that were tested are not the bytes that ship. |
 | `--phase qa-list` exits 2 | `detect-app.ts` crashed, or is missing | HALT. Run `detect-app.ts` on the target by hand and fix it. Never read a detector failure as "no UI changed" — that is the one path by which a UI ships unreviewed with a green run. |
-| `--phase report` exits 1 | a test file changed since the base, and the report has no red excerpt for it | See it fail now, as Phase 5 says, then re-run. Never set the line just to make the step pass. |
-| `--require-qa` exits 1 | a web target has no `/qa` marker for the tree about to ship | Run `/qa` on that target to completion. If it already ran, a LATER `/qa` moved the tree and invalidated this one's marker — run it again. Never `touch` a marker by hand. |
-| E2E fails (Phase 4) | A test task against the running app does NOT match expected output | Diagnose; class-fix if it's a shared pattern; if the approach itself is wrong, revise the SPEC and re-run /implement. NEVER declare complete with E2E red. |
+| `--phase report` exits 1 | a test file changed since the base and the report has no red excerpt for it (`FAIL: red-first`), or a walk step has no current passing record (`FAIL: e2e`) | See the test fail now, as Phase 5 says; re-run each named step with `e2e-record.ts`; then re-run. Never set the line just to make the step pass. |
+| `--require-qa` exits 1 | a target, web or email, has no `/qa` marker for the tree about to ship | Run `/qa` on that target to completion. If it already ran, a LATER `/qa` moved the tree and invalidated this one's marker — run it again. Never `touch` a marker by hand. |
+| E2E fails (Phase 4) | A walk step against the running app does NOT match expected output | Diagnose; class-fix if it's a shared pattern; if the approach itself is wrong, revise the SPEC and re-run /implement. NEVER declare complete with E2E red. |
 | SPEC reference doesn't exist (Phase 3.1) | A function, KV key, or path the SPEC names is missing | Document in §Deviations; check if the SPEC was based on stale state; if so, revise the SPEC and re-run. |
 | Phase 4.5 mismatch | "Agreed to X. Diff does Y." | Either fix the diff to actually implement X, OR ask the user, as a numbered list in the reply, recommendation first, whether the divergence is acceptable. MUST NOT proceed to Phase 5 with a known mismatch. |

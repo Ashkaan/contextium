@@ -17,13 +17,19 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { qaPlaywrightNodeModules } from "./lib.ts";
+
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
+const SCRATCH = mkdtempSync(join(tmpdir(), "a11y-touch-"));
+process.env.TMPDIR = SCRATCH;
+after(() => rmSync(SCRATCH, { recursive: true, force: true }));
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 

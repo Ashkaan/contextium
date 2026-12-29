@@ -17,9 +17,8 @@
 // so planning and hands-on work can each run in a session of its own.
 //
 // "<slug> <lane> auto" (a one-word slug too) is the same lane with a fourth line, `auto: yes`: the
-// form an automation that opens a released step's lane uses. Such a thread
-// first checks whether another
-// chat holds its lane and settles itself if one does (SKILL.md § Lanes).
+// form an automation that opens a released step's lane would use. It works the
+// lane exactly as the typed one does (SKILL.md § Lanes).
 //
 // Usage:
 //   parse-arg-mode.ts "$ARGUMENTS"
@@ -96,8 +95,7 @@ async function main(): Promise<void> {
     }
   }
 
-  // The auto form is written only by an automation, from a project
-  // folder, so a one-word slug is a project there. It comes after the verbs,
+  // The auto form selects a project even for a one-word slug. It comes after the verbs,
   // which keep their precedence; typed without `auto`, a hyphenless word
   // before a lane word stays a new project, as before.
   const oneWord = /^([a-z0-9]+) (\S+) auto$/.exec(INPUT);

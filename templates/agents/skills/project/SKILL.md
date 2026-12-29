@@ -1,6 +1,6 @@
 ---
 name: project
-description: Single entry point for project work — shows the project index, creates a project, or loads one to plan it, work its hands-on steps or change its status. Use when the user says "/project", "/project [slug]", "/project [slug] plan|hands-on", "let's work on [project]", "create a project for [X]", "complete [slug]", "update [slug]", or "/project triage blocked|monitored|mine".
+description: Lists, creates, plans and updates projects when the user asks to manage one or uses /project.
 allowed-tools: "Bash(.agents/skills/project/scripts/*:*) Bash(node --experimental-strip-types .agents/skills/project/scripts/*:*) Bash(node --experimental-strip-types .agents/skills/close/scripts/project-remaining-work.ts:*) Bash(node --experimental-strip-types .agents/skills/close/scripts/roadmap.ts:*) Bash(git merge --no-edit origin/main:*) Bash(node .agents/generators/project-index.generate.ts:*) Read Edit Write Task Skill"
 metadata:
   peers: "AGENTS.md .agents/skills/implement/SKILL.md .agents/skills/close/SKILL.md .agents/skills/spec/SKILL.md .agents/generators/project-index.generate.ts .agents/skills/project/scripts/triage.ts .agents/skills/close/scripts/roadmap.ts"
@@ -8,11 +8,11 @@ metadata:
 
 # /project — the project entry point
 
-`/project` is the **single entry point for project work**. It composes the loop's three verbs (think → do → wrap) into one skill that picks the right action based on what you asked and what stage the project is in.
+`/project` opens, plans and manages projects. It picks the next action from what you asked and the project's stage. Root `AGENTS.md` § Skills routes contained build requests with settled outcomes through the ad hoc `/spec` entry.
 
 ## Critical
 
-- **Goal-alignment ALWAYS comes first** when the think flow runs. The think flow's `think-step-0-goal-alignment` produces (goal in plain language + simplest mechanism + explicit ask "does this match?") and MUST wait for explicit user approval before context-load, design, or SPEC writing. Silence is NOT approval. Skipping this is the single most expensive mistake the loop makes: a goal or shape mismatch caught here costs one turn, and caught after the build it costs the rebuild. The one exception is an improvements row, whose approval is already given (§ think-step-0-goal-alignment). What the gate does not reach outside this flow is in `references/think-flow-deep.md`.
+- **Goal-alignment ALWAYS comes first** when the think flow runs. Use § `think-step-0-goal-alignment` and wait for explicit user approval before context-load, design, or SPEC writing. Silence is NOT approval. A goal or shape mismatch caught here costs one turn; caught after the build it costs the rebuild. The one exception is an improvements row, whose goal is already approved. What the gate does not reach outside this flow is in `references/think-flow-deep.md`.
 - **SPEC writing + machine review live in `/spec`, not here.** Per `think-step-4-dispatch-spec`, `/project` does the thinking (goal-alignment → context-load → explore → design → row split → categorize) then hands the design to `/spec`, which writes one spec folder per designed roadmap row, dispatches `/spec-audit` (reviewer consensus + spirit-check), folds findings, and auto-closes. `/project` never writes the SPEC itself and never runs the machine review. The user is NEVER the first reviewer — the SPEC is machine-audited before it lands. Each artifact has exactly ONE machine reviewer: SPECs get `/spec-audit` (inside `/spec`); shipped diffs get `/implement-audit` (inside `/implement`).
 - **`/project` never builds.** A row ready to build gets its own fresh `/implement` session: `/project` prints the row's `/implement <slug> <row>` command (the row ID lowercased) for the user to run in a new session, then goes on to the planning or hands-on work beside it. Building inline would hand the build to the session that planned it, which defends its own plan instead of judging it (§ Why a fresh context between think and do), and planning or hands-on work never has to wait for a build to finish. A `/project` session therefore holds no row. Never invoke `/implement` from here.
 - **Stage detection is a script result, not a judgment.** Run `scripts/detect-stage.ts` to get the stage; don't infer from prose.
@@ -25,7 +25,7 @@ metadata:
 
 | Argument | What /project does | Mechanism |
 |---|---|---|
-| blank | Run `scripts/render-index.ts` — one call, whole render — and **paste its stdout verbatim into your response** (the tool card may be collapsed — the user sees only what your reply text contains). The index, the lapsed-window block and the closing prompt are all in that stdout; add nothing. | `step-0.5-render-index` |
+| blank | Run `scripts/render-index.ts` — one call, whole render — and **paste its stdout verbatim into your response** (the tool card may be collapsed — the user sees only what your reply text contains). The index, the lapsed-checks block and the closing prompt are all in that stdout; add nothing. | `step-0.5-render-index` |
 | `create <description>` or bare freeform new | New project + think flow | inline think flow |
 | `<domain>/<slug>` or `<slug>` (existing) | Load README → detect stage → route | `step-1-stage-detect-and-route` + table below |
 | `<slug> plan` / `<slug> hands-on` | One lane only (`parse-arg-mode.ts` prints `lane:`): the think flow for every row `plan-rows:` names that can be designed now, or the manual-steps path for the ready `manual` rows. Lets planning and hands-on work run as separate sessions | `step-1-stage-detect-and-route`, § Lanes |
@@ -33,13 +33,22 @@ metadata:
 | `update <slug>` | Frontmatter edit only | inline (no delegation) |
 | `triage blocked` / `triage monitored` / `triage mine` | A numbered table to answer by number, then the edits | § Triage |
 
-### Lapsed monitor windows (part 3 of `step-0.5-render-index`)
+### Reading the index
 
-A `monitor` project is "shipped, watching, not actionable" — which is correct
-until its `monitoring-until:` date passes, at which point nothing distinguishes
-it from a project nobody decided about. A window that lapses silently lets the
-post-ship defects it existed to catch go unnoticed, and lapsed windows pile up
-unless something prints them — the silence becomes the norm.
+**Active** projects have work ready now, including ones with a check elsewhere
+on their roadmap. **Blocked** projects have work left that cannot start yet:
+it waits on someone, another project, or a date (a result due that day).
+**Monitoring** projects are finished: every open row is a
+[verification check](references/templates/ROADMAP.md). So Active and Blocked
+have work left; Monitoring and Completed do not.
+
+**Open rows** counts unfinished work, including rows waiting on a result or
+another row. Verification-only checks are excluded from the count, so a
+Monitoring project with a readable roadmap shows zero. A dash means the count
+could not be read. **Next check** shows the earliest dated check, including
+verification. Completed projects are counted in the footer.
+
+### Lapsed checks (part 3 of `step-0.5-render-index`)
 
 `scripts/render-index.ts` already emits this block beneath the index (it calls
 `check-staleness.ts --expired-only` and formats the rows), newest-lapse last —
@@ -61,11 +70,9 @@ date` in the same block; that is the same decision, missing its deadline.
 
 `OVERDUE:` lines render as `<domain>/<slug> <ID> — check due <date> (<N> days
 ago): <words>` in the same block, ranked by age with the windows, the words cut
-at 80 characters: a dated check (`blocked: <date> …`) on a row of an active or
-blocked project, past its date. A monitor project's own rows stay with its
-window. A dated check that passes unseen on an active project is a step
-missed, so every project's overdue checks are listed, one line each
-(`check-staleness.ts` § WHY OVERDUE EXISTS); triage lists the same rows.
+at 80 characters. Active and Blocked projects show each overdue
+check, because one that passes unseen on an active project is a step missed.
+Monitoring projects show the project's earliest verification window.
 
 Three constraints, each of which is why this is a printed list:
 
@@ -87,13 +94,13 @@ For existing-project-slug paths only. Load `projects/<domain>/<date>_<slug>/READ
 
 | Detected stage | Detection signal | What /project does |
 |---|---|---|
-| **needs-planning** | `status: active` + `ROADMAP.md` with no rows yet, or a ready row whose Sub-spec is `—`, whose spec folder is missing on disk, or whose spec still carries a `NEEDS CLARIFICATION` marker (`next-row:` names it) | Run the think flow (steps 0 through 3.5 below) for that row and every other row `plan-rows:` names that can be designed now, in one session, then `think-step-4-dispatch-spec` hands off to `/spec` (writes + audits the spec folders, then auto-closes). No user sign-off halt here (option A). |
+| **needs-planning** | `status: active` + `ROADMAP.md` with no rows yet, or a ready row whose Sub-spec is `—`, whose spec folder is missing on disk, or whose spec still carries a `NEEDS CLARIFICATION` marker (`next-row:` names it) | Run the think flow (steps 0 through 3.5 below) for that row and every other row `plan-rows:` names that can be designed now, in one session, then `think-step-4-dispatch-spec` hands off to `/spec` (writes + audits the spec folders, then auto-closes). |
 | **all-specs-reported** | `status: active` + no ready row owed a spec or implementation | **Do NOT start a think flow.** Run `step-1.5-remaining-work-gate`: `node --experimental-strip-types .agents/skills/close/scripts/project-remaining-work.ts <project-folder>`, report what is actually left, and ask whether the project wants a next chunk, a watch window, closing out, or nothing. See § Every SPEC reported below. |
 | **manual-steps** | `status: active` + `ROADMAP.md`, and the only ready rows are `manual` ones — a message, a call, a decision, a console click (`next-row:` names the first) | **Do NOT start a think flow**: no spec is written for these. List every ready `manual` row (ID + Sub-feature, from `roadmap.ts <project-folder>`) except each one a `taken:` line from `detect-stage.ts` names: another open session holds it, so it is never marked or worked here. Before working a row, mark it `in-progress` (`node --experimental-strip-types .agents/skills/close/scripts/roadmap.ts <project-folder> --set <ID> in-progress`): that mark is how the close knows which rows are this session's, and how another hands-on session knows to leave them alone. First check whether the step is already done (sent mail, the vendor, the repo) or the agent can do all of it, and do that; a step goes to the user's task list only when they ask. Then do the part of each an agent can — a draft for the user to send, a brief, a lookup — into the project folder, and list what is left for the user; a step that is part of the row being worked is finished together before closing. The drafts stay in this session's worktree. End every row you marked one of three ways: `done` when the step is finished (`--set <ID> done`); `closed: <why>` when it will not be done here; or `blocked: YYYY-MM-DD <what>` when it happens on a later day (a booked appointment, a reply due). Until each marked row is ended, halt WITHOUT dispatching `/close`: an `in-progress` row holds the close (`.agents/skills/close/references/auto-close-gate.md` precondition (iii)). Rows you did not mark are not this session's and never hold it; once every marked row is ended and nothing the user must answer is left, dispatch `/close`. Never close per turn of a back-and-forth: that buries each answer under a landing block. |
 | **taken** | `status: active` + every ready row owed work is held by another open T3 thread, whatever that thread is doing with it (one `taken: <ID> by "<title>" (<worktree>)` line per holder) | **Report and nothing else.** Name each holder from its `taken:` line and say "settle it if it is finished" — a finished thread the user has not settled still holds its row. No think flow, no `/implement`, no `/close`. `taken:` lines can also appear beside another stage (`ready-to-implement` on the next free row, `needs-planning`, `manual-steps`, `ready-to-close`): mention them, then route by the stage. Outside T3 Code nothing is ever taken. |
 | **ready-to-implement** | `status: active` + the first ready row (in-progress before planned) whose spec folder has no `complete` report and no open marker | **Never build it** (Critical). Print `next-row:`'s command for the user to run in a fresh session — `/implement <project-slug> <row>`, the row ID lowercased, in its own fenced block — always the PROJECT slug (not a sub-SPEC name, not a path — `/implement`'s worktree setup rejects both; see note in `think-step-4-dispatch-spec`). Then route by what is beside it: `plan-rows:` set → the think flow for every row it names that can be designed now, as needs-planning; else `manual-row:` set → the manual-steps path; else report and stop. |
 | **ready-to-close** | `status: active` + `ROADMAP.md`, and a ready row whose spec is reported `complete` while the row is not yet `done` (`next-row:` names it) — a close that did not finish. It outranks new work, because the row the close flips may be what unblocks the next one | Invoke `/close` inline; it flips the row to `done` and re-derives `next:`. |
-| **monitor** | `status: monitor` | Read `monitoring-until:` + watch criteria. Report state. No further action. |
+| **monitor** | `status: monitor` | Read `monitoring-until:` and the open rows. Report it as finished work under verification. |
 | **blocked** | `status: blocked` | Read `blocked-on:`. Report what's blocking. No further action. |
 | **completed** | `status: completed` | Read `## Outcome` section. Report. No further action. |
 | **unknown** | an active project with no `ROADMAP.md` or one `roadmap.ts` cannot read (`roadmap-error:`), or a crashed `spec-state.ts` (`spec-state-error:`) | Report the error line. A missing roadmap means the project predates the roadmap layout: scaffold `ROADMAP.md` from the template and run the think flow for its rows. |
@@ -130,7 +137,7 @@ README before the answer arrives.
 | Answer | What /project does |
 |---|---|
 | Start the next chunk | Proceed to `think-step-0-goal-alignment` and run the think flow normally. |
-| Shipped, just needs watching | A row `blocked: YYYY-MM-DD` naming what is being observed; any open row that is not the watch is closed or kept as it truly stands. Ask for the date if the remaining item does not carry one. `--sync-next` then derives `monitor`. |
+| Shipped, just needs watching | Record a verification check per the [roadmap template](references/templates/ROADMAP.md). Close any other open row only if it is finished or abandoned. Ask for the date if the remaining item does not carry one. `--sync-next` then derives `monitor`. |
 | Set it aside until a date | The next row's Status becomes `blocked: until YYYY-MM-DD <why>` (`roadmap.ts <folder> --set <ID> "blocked: until …"`). `--sync-next` derives `blocked`. Nothing sets the row back on its own: once the date passes, `/project triage blocked` lists it as a date passed, and `unblock` there sets it `planned`, so the project reads `active` again. |
 | It is done | The § Complete path. |
 | Leave it active | Report and stop. Nothing is edited. |
@@ -165,10 +172,11 @@ same roadmap. With `lane:` set, ignore `stage:` beyond the status override
 
 A numbered table the user answers by number to change many projects at once.
 `blocked` is every Blocked project by the wait that decides it, the user's
-moves first; `monitored` is every Monitoring project by its earliest watch,
-lapsed first; `mine` is every step waiting on the user — each open wait that
-names them, then each active project's hands-on steps. Ordering, columns and
-the "whose move" rule are `scripts/triage.ts`'s header.
+moves first, a result due on a date among the date waits; `monitored` is every
+Monitoring project by its earliest check, lapsed first; `mine` is every step
+waiting on the user — each open wait that names them, then each active project's
+hands-on steps. Ordering, columns and the "whose move" rule are
+`scripts/triage.ts`'s header.
 
 1. Bring the worktree up to date (`git merge --no-edit origin/main`): the
    answers become edits here, and the script refuses a worktree behind it.
@@ -189,7 +197,7 @@ the "whose move" rule are `scripts/triage.ts`'s header.
    | `until <date>` | `blocked: until <date> <the wait>` |
    | `done` | `done` |
    | `drop` | `closed: <the user's reason, or "dropped in triage">` |
-   | `extend <date>` | `blocked: <date> <the watch>` |
+   | `extend <date>` | Replace the date in the row's current status, preserving the rest |
    | a new wait | `blocked: <the user's words>` |
 
    ```bash
@@ -259,11 +267,20 @@ Before any context-load, codebase reading, or SPEC writing, produce a one-turn s
 1. **The goal in plain language**, sized to the work (a sentence for simple work, a paragraph or bullet list for complex projects, a numbered list of outcomes when scope is wide).
 2. **The simplest mechanism** you think achieves it (also plain language; cite an existing pattern if one fits — e.g. "reuse the existing retry helper" — to avoid authoring new infrastructure).
 3. **When the work moves or redesigns existing pages or screens**, whether each section is re-imagined — what it is for, which pages are kept, merged, split or cut — or deliberately only restyled. Re-imagined is the default, and its first artifact is the section map (jobs served, pages current → proposed), approved before any page is mocked; a restyle is a named narrowing the user approves. A row reading "each page" does not narrow it: carrying every page across as it was, restyled, is how a redesign ships the old structure in new colours.
-4. An explicit ask: "Does this match what you want?"
+4. **One numbered alignment question.** If the row will deploy, name what will go live and where. Bundle agreement and release in the recommended answer:
 
-MUST wait for explicit approval or revision before proceeding to `think-step-1-context-load`. Approval = "yes" / "do it" / "ship it"; revision = any change to the goal or mechanism. Silence is NOT approval. MUST NOT bundle goal-alignment into the same turn as the first design artifact — present goal+mechanism first, get acknowledgment, THEN move to step-1.
+   1. How should this change proceed?
+      a. Approve the goal and deploy after testing and verification pass. Verify it live afterward. (Recommended)
+      b. Approve the goal and show me the tested change before deployment.
+      c. Change the goal or approach.
 
-**An improvements row skips the wait.** A row whose Sub-feature starts `Improvements found building R` (the ROADMAP template's rules) is approved by the rule that creates it, for the scope the row records: the `IDEA` lines in the named report's `## Not built`. Its plan lane states the goal and mechanism and goes straight on to plan, spec and audit unattended. Its grill adopts each recommendation as `adopted (improvements row)`; the choices § think-step-2.5-grill never adopts (one the user or their team would notice, a `proposed` record) are still asked, and an idea needing one may instead go to the spec's `Not covered:` list. When the row's plan lane also plans other rows, their goals still wait for the user's approval.
+   When one question covers several rows, name every change and destination it clears. For work without a deployment, ask whether the goal and approach match. If the production change or its destination is still unknown, leave release out of the opening choice. Settle any needed clearance once the scope is known in § `think-step-2.5-grill`. Honor any applicable release rule and standing authorization.
+
+Wait for explicit goal approval or revision, then continue with context-load, explore, and the grill in order before producing a design artifact. "A" or "a" for one question (or the matching numbered answer) grants advance clearance for the deployments described in that option. "B" approves the goal and requires approval of a tested candidate before production deployment, even where standing permission would usually allow a push. For B, give `/implement` a task to show the tested candidate and pause before invoking `/close` for the production push. A reply that merely agrees with the goal leaves release to the existing authorization.
+
+Start the decision ledger (§ `think-step-2.5-grill`, Record) with the exact release answer, the change and its destination for each row covered by the choice. Hand it to `/spec` even if the grill has no questions. Reuse clearance throughout the row and ask again only if a material change falls outside it and needs approval.
+
+**An improvements row starts with its goal approved.** A row whose Sub-feature starts `Improvements found building R` (the ROADMAP template's rules) is approved by the rule that creates it, for the scope the row records: the `IDEA` lines it names. Production release follows the site's existing authorization. When clearance is needed and the change and destination are known, use the opening question above. Otherwise state the goal and mechanism and continue to planning. In the grill, adopt technical recommendations as `adopted (improvements row)` and ask about the choices § think-step-2.5-grill never adopts, including any release clearance still needed. An idea needing a decision may go to the spec's `Not covered:` list. Continue to seek goal approval for any other rows in the lane.
 
 The point of this gate: catch goal/shape mismatch before hours of design + machine review + implementation amplify it. See [references/think-flow-deep.md § think-step-0-goal-alignment](references/think-flow-deep.md#think-step-0-goal-alignment--why-this-gate-exists) for the failure shapes it catches.
 
@@ -300,7 +317,7 @@ Origin: the "grill me" skill from Matt Pocock's *Workflow for AI Coding* walkthr
 
 Runs AFTER `think-step-2-explore` so the questions are repo-informed (a question the codebase already answers is not a question), and BEFORE `think-step-3-design` so the design is built on settled decisions instead of being revised by them.
 
-**This is not a second goal-alignment gate.** The approval was spent at `think-step-0` and MUST NOT be re-requested. These are decisions *inside* the approved scope. Never end a grill turn with "approve?" or "shall I proceed?".
+**Carry forward goal and release decisions.** Ask only about open decisions. If release clearance was needed but the opening turn could not name the change or destination, settle that specific release choice here before design. Keep the recorded answer from the opening turn even if this step has no questions.
 
 #### 1. Build the open-decisions list
 
@@ -315,6 +332,8 @@ A transport, model, vendor, host or framework choice is not the user's to make: 
 **A choice that fails all three is NOT a question.** If both candidate answers produce an identical design, adopt the recommendation silently and record it as adopted — asking it spends a turn to buy nothing. This filter is the whole defense against the 40-to-100-question session Pocock describes; without it the step becomes the back-and-forth it exists to prevent.
 
 **A decision settled in an earlier session is not open.** On a project older than this session, search its earlier sessions for each candidate's terms before asking — in T3 Code, `node --experimental-strip-types .agents/skills/close/scripts/corrections.ts --since <iso> --until <iso> --json` prints what the user typed in every thread of that window from T3's live store (every harness T3 runs writes there; a Claude `.jsonl` covers one), and T3's `t3_thread_search` gives a quick bounded look at active threads; elsewhere, the project's journal entries and its records. A settled answer is quoted, recorded as adopted with its date, and written into the project record so the next session does not need the transcript: a settled decision asked again reads to the user as the work going backward.
+
+**What an earlier build stopped to ask the user is open now, in the first round.** For a row that continues, repeats or depends on another row, read that row's `report.md` before asking anything: every question its build put to them mid-run (a run or round cap raised, a narrowing, a ship-below-the-bar choice) is a decision this row's build would stop on too, unless it is already settled for this row (the rule above) or no longer applies to it. And a task that repeats until a measured bar is met (eval runs, retries, rounds) is open until its cap and what happens at the cap are settled: a build may run unattended, so a cap set mid-build is a stall.
 
 **A choice the user or their team would notice is asked, never adopted** — one that removes a field or page, stops or deletes a job, or moves work to a person — whatever the filter says. An "unless you say otherwise" line beside a question is read past, not answered, so a choice adopted that way is one the user never made.
 
@@ -380,8 +399,8 @@ decide the rows this design becomes in `ROADMAP.md`:
   per-site checklist in its `tasks.md`, unless a site's change is an outcome
   they would notice on its own. Problems a row's review or QA finds are part of
   that row (`.agents/skills/implement/SKILL.md` § findings-stay-in-row), never rows of
-  their own; a reviewer's ideas beyond the spec go to the one improvements row
-  its build adds (the ROADMAP template's rules). What not to do: a dependency-upgrade sweep planned as nine rows
+  their own. Apply [the build's follow-up rule](../implement/SKILL.md#not-built-and-the-improvements-row)
+  to ideas beyond the spec. What not to do: a dependency-upgrade sweep planned as nine rows
   that grew to 25 as rows like "layout fixes from R4's QA" were added, each
   paying for its own plan, plan review, build and review rounds. The same test
   applies whenever a row is added later — by `/spec`'s ad-hoc route, a close,
@@ -396,6 +415,8 @@ decide the rows this design becomes in `ROADMAP.md`:
   names it the same way, `<slug> <ID>` (`billing-migration R38`), never a
   made-up `blocked: until` date: the project reads blocked on it and turns
   ready on its own when that row lands.
+  For each dependency, identify the concrete output the downstream row needs,
+  such as the new permissions schema.
 - **Design every row you can foresee, now.** A project's first session —
   and every plan lane — designs every row it can name and hands them all to
   `/spec` in one call, which writes one `specs/NNN-name/` per row so each can
@@ -421,8 +442,8 @@ decide the rows this design becomes in `ROADMAP.md`:
   rules (`references/templates/ROADMAP.md`).
 - **IDs**: `R` + (the highest existing numeric ID + 1), from `R1`. An ID is
   never reused or renumbered — specs, reports and commits cite it.
-- **Work that is not a spec is still a row.** A watch is a row whose Status is
-  `blocked: <YYYY-MM-DD> <what>`; a manual step is a row with Sub-spec `manual`,
+- **Work that is not a spec is still a row.** Use the [roadmap template](references/templates/ROADMAP.md)
+  for a dated check. A manual step is a row with Sub-spec `manual`,
   which `/project` lists rather than plans. Adding one sets that step for a
   later session, so it does not hold this session's close; what does is
   `.agents/skills/close/references/auto-close-gate.md` precondition (iii). The table
@@ -447,13 +468,13 @@ SPECs with any uncategorized new artifact fail machine-review.
 
 ### `think-step-4-dispatch-spec` — hand the design to /spec
 
-The design is complete (decisions settled in the grill, files mapped, boundary cases enumerated, artifacts categorized, rows split). Hand `/spec` every row designed, in one call, and the `think-step-2.5-grill` decision ledger with the design — it writes the ledger into spec.md's `## Clarifications`, which is also what `/spec-audit`'s spirit-check reads. `/project` does NOT write the SPEC itself — it dispatches `/spec`, which owns SPEC-writing, the machine review, and the auto-close. This is the terminal step of the think flow.
+The design is complete (decisions settled, files mapped, boundary cases enumerated, artifacts categorized, rows split). In one call, hand `/spec` every designed row, its upstream row IDs and required outputs from the row split, and the decision ledger from goal alignment and the grill. It writes the ledger into spec.md's `## Clarifications`, which is also what `/spec-audit`'s spirit-check reads. `/project` does NOT write the SPEC itself — it dispatches `/spec`, which owns SPEC-writing, the machine review, and the auto-close. This is the terminal step of the think flow.
 
 Dispatch `/spec` via the Skill tool. `/spec`:
 
 1. Writes one `specs/NNN-name/` folder per row from `.agents/skills/spec/references/templates/`, writes the rows into `ROADMAP.md` (creating it from the template when absent), and re-derives the README's `next:`.
 2. Dispatches `/spec-audit` on each folder (reviewer consensus + spirit-check on spec.md's Input, Clarifications and behavior contract plus plan.md's Simplest shape), folds findings, writes the `spec-audit:` line into plan.md.
-3. Auto-invokes `/close` on clean completion (commit + push the specs), surfacing the `## SPEC Created` summary in the close output, with each ready row's `/implement <slug> <id>` in its own block for the user to run in a fresh session. There is NO separate user sign-off halt here — option A: the machine-audited SPEC is committed + revisable on the trunk, reviewed by the user in the fresh `/implement` session.
+3. Auto-invokes `/close` on clean completion (commit + push the specs), surfacing the `## SPEC Created` summary in the close output, with each ready row's `/implement <slug> <id>` in its own block for the user to run in a fresh session. The audited SPEC is revisable on the trunk, reviewed by the user in the fresh `/implement` session.
 
 **HALT only** if `/spec` surfaces a hard stop (a held reviewer escalation or a spirit-check DRIFT the user must adjudicate), proposes a deferral, or its open-items sweep leaves a question for the user (auto-close gate precondition (iii)). Otherwise the think flow ENDS when `/spec` auto-closes; each ready row's `/implement` runs in a fresh session the user opens with the printed command. Nothing starts it automatically.
 
@@ -462,6 +483,27 @@ The think→do fresh-context boundary is preserved: `/spec`'s auto-close ends th
 `/spec-audit` writes its `spec-audit:` line into each folder's plan.md Constitution Check; it is a record, never a gate on a commit.
 
 ## Complete
+
+Before reporting loose ends here or recommending a status in § Every SPEC
+reported, compare every open roadmap row with the current README goal and the
+agreed outcome. State which result still depends on each proposed blocker.
+When asking how to proceed, use this comparison to recommend a disposition.
+Apply edits only after the user chooses a path that calls for them.
+
+- Keep a row open when its result is required for the agreed outcome or by
+  another open row. When responsibility moves, point each affected
+  `Depends on` entry to the receiving project's open row (`<slug> <ID>`).
+  Leave otherwise-ready dependent rows `planned` so they become ready when
+  the dependency clears. Name who owns the result and what would clear the wait.
+- Mark finished work `done`. When a handoff satisfies the goal, close the row
+  with the receiving owner and a reference to the handoff once no open row
+  still needs the result.
+- Close optional follow-up once the agreed outcome is delivered. Record the
+  event that would justify reopening it. Ask the user only when the existing
+  decisions leave it unclear whether the work is required.
+
+For example, a finished checkout redesign can hand off its loyalty-points work
+and close its second-currency follow-up until there is a decision to pursue it.
 
 Two paths reach `status: completed`, and they differ in who decides:
 
@@ -496,16 +538,22 @@ The fresh-context boundary between think (`/project`) and do (`/implement`) keep
 
 | Script | Purpose | Inputs → Output |
 |---|---|---|
-| [`scripts/render-index.ts`](scripts/render-index.ts) | **The whole blank-mode render in one call** — runs the index generator, appends the lapsed-window block (formatting `check-staleness.ts --expired-only`'s rows per § Lapsed monitor windows), appends the closing prompt. A few seconds, most of it fetching origin/main. Composition only, no judgment; nothing is left for the model to assemble | none → finished markdown on stdout, pasted verbatim; `--json` → the same rows as JSON |
+| [`scripts/render-index.ts`](scripts/render-index.ts) | Renders the index, the lapsed checks and the closing prompt in one call | none → finished markdown on stdout, pasted verbatim; `--json` → the project rows as JSON |
 | [`scripts/parse-arg-mode.ts`](scripts/parse-arg-mode.ts) | Parse `$ARGUMENTS` into a mode tag | `[input]` → `mode: blank\|create\|existing-slug\|complete\|update\|triage` + `payload: [remainder]` + `lane: plan\|hands-on` after `<slug> <lane>` + `auto: yes` after `<slug> <lane> auto` |
 | [`scripts/triage.ts`](scripts/triage.ts) | § Triage: one numbered table, finished markdown | `blocked\|monitored\|mine` → the table and the answer line |
 | [`scripts/find-project.ts`](scripts/find-project.ts) | Resolve a slug to a project folder path; suggest nearest matches if not found | `[slug or domain/slug]` → `PATH:...`, `NOT_FOUND`, or `NOT_FOUND:nearest: ...` |
 | [`scripts/detect-stage.ts`](scripts/detect-stage.ts) | Detect project stage from filesystem + frontmatter + ROADMAP rows | `[project-path]` → `stage: needs-planning\|manual-steps\|all-specs-reported\|taken\|ready-to-implement\|ready-to-close\|monitor\|blocked\|completed\|unknown` + active spec path (`specs/NNN-name/spec.md`) + spec/report counts + `next-row:` + `plan-row:` / `manual-row:` (the first free ready row of each kind, even behind a row to build) + `plan-rows:` (every free open row owed planning, whatever its Depends on) + `taken:` per holder of a ready row another open T3 thread holds (`close/scripts/rows-taken.ts`) + `roadmap-error:` when an active project's ROADMAP.md is missing or malformed + `spec-state-error:` (and `stage: unknown`) when `spec-state.ts` crashed + `behind-main:` when `origin/main` changed the project after the worktree was cut |
-| [`scripts/check-staleness.ts`](scripts/check-staleness.ts) | Three scans. `--expired-only`: monitor projects whose `monitoring-until:` has passed, and each active or blocked project's dated check rows past their date (`OVERDUE:`) — fires on EVERY blank-mode render (`step-0.5-render-index`) and every triage worklist, ~0.4s with node's start. No flag: also scans active/blocked/monitor for no recent journal mention — optional, fire when the user asks "anything I'm forgetting?", ~1.2s | `--expired-only` \| `[days]` (default 14) → zero+ lines `EXPIRED:[domain]/[slug]:monitoring-until=[date]:days-overdue=[N]`, `NOWINDOW:[domain]/[slug]`, `STALE:[domain]/[slug]:days-since-last-mention=[N\|never]` |
+| [`scripts/check-staleness.ts`](scripts/check-staleness.ts) | Finds lapsed checks per § Lapsed checks. Without `--expired-only`, also scans for projects with no recent journal mention when the user asks what they might be forgetting | `--expired-only` \| `[days]` (default 14) → `EXPIRED:`, `NOWINDOW:`, `OVERDUE:`, `STALE:` lines |
 
 Each has a `*.test.ts` beside it.
 
-Note: `node --experimental-strip-types .agents/generators/project-index.generate.ts --compact` is invoked by `render-index.ts` (not by the model directly) and produces the slim priority-sorted view as finished markdown: **Active — N**, **Blocked — N** and **Monitoring — N** tables (`glyph | slug | one-line`), then **Completed — N**. The BLANK LINE between each heading and its table header is load-bearing and MUST NOT be tidied away: glued together they are one paragraph, and in common chat markdown renderers a table cannot interrupt a paragraph, so the index collapses into a blob of literal pipes. Every heading carries its own count in the same shape, so bucket sizes read without counting rows. `render-index.ts` holds the Completed line back and re-prints it beneath the lapsed block, which is why that line is emitted last here. Shape is fixed in `buildCompact` precisely so the skill's paste is a copy, not a composition. It reads every project README as `origin/main` has it (fetched first), with this thread's own unlanded README edits laid over them — never this worktree alone, which is cut when the thread opens and goes stale with every landing after, so a project blocked on main hours ago would still list as Active; the `render-index.ts` header has the mechanism.
+`render-index.ts` invokes `.agents/generators/project-index.generate.ts --compact`
+and puts the Completed line below the lapsed checks. The blank line between each
+heading and its table header is load-bearing: glued together they are one
+paragraph, and common chat markdown renderers then show the table as literal
+pipes. The render reads project READMEs and roadmaps from freshly fetched
+`origin/main` with this worktree's edits overlaid, so it shows both recent
+landings and local changes.
 
 ## Examples
 
@@ -516,9 +564,11 @@ User: `/project`
 Actions:
 1. `step-0-resolve-mode` → `parse-arg-mode.ts` returns `mode: blank`.
 2. `step-0.5-render-index` → run `node --experimental-strip-types .agents/skills/project/scripts/render-index.ts` via Bash.
-3. Paste the entire captured stdout into the assistant response as user-visible text, verbatim — index, lapsed-window block and closing prompt are all already in it. Add nothing.
+3. Paste the entire captured stdout into the assistant response as user-visible text, verbatim — index, lapsed-checks block and closing prompt are all already in it. Add nothing.
 
-Output: the reply body itself contains the `**Active — N**`, `**Blocked — N**` and `**Monitoring — N**` markdown tables, then any `**Lapsed — N**` block, then `**Completed — N**`, then the prompt. If the reply is shorter than the script's stdout, step 3 didn't happen.
+Output: the reply body contains the Active, Blocked and Monitoring tables, any
+Lapsed block, the Completed count and the closing prompt, verbatim. If the reply
+is shorter than the script's stdout, step 3 didn't happen.
 
 ### Example 2: existing slug, needs-planning stage
 
@@ -561,7 +611,7 @@ Output: "Blocked on: the payment provider approving production API access. No ac
 | `parse-arg-mode.ts` returns `mode: create` for what looks like a slug | Slug has no hyphen (e.g., `test`) so the kebab heuristic doesn't fire | Use the full `domain/slug` form, or rename the project folder to a multi-word kebab slug |
 | `detect-stage.ts` returns `stage: unknown` | README missing, status: frontmatter unrecognized, an active project with no `ROADMAP.md`, or a `roadmap-error:` line | Open the project's README.md and verify the frontmatter `status:` line uses one of: active, blocked, monitor, completed; for a `roadmap-error:`, create the missing `ROADMAP.md` from the template or fix the table it names |
 | A ready row was built in the planning session | `/project` invoked `/implement` instead of printing its command | Stop; run the printed `/implement <slug> <row>` in a fresh session. Nothing refuses an in-context build, so § Critical is the only guard |
-| Multi-SPEC project: wrong SPEC picked as active | `detect-stage.ts` asks `close/scripts/spec-state.ts` which SPECs are still owed work — a declared `spec-status:`/`**Status**:` beats the filename, and a report named for a slice (`specs/002-phase-2/report-sync-freshness.md`) counts as `partial`, not done | Read the report's own Status line. If it says the SPEC is finished, say so there rather than renaming the file — the declaration is the SSOT and renaming loses which slice the report covered |
+| Multi-SPEC project: wrong SPEC picked as active | `detect-stage.ts` uses `close/scripts/spec-state.ts`, which reads `spec-status:` from the spec's `report.md` frontmatter | Check the frontmatter and use the [implementation report rule](../implement/SKILL.md#phase-5--report-phase-5-report) to record the scope that passed |
 | `stage: ready-to-close` on a project nobody is closing | A spec was reported complete but the close that should have flipped its row to `done` did not finish | Invoke `/close`; it flips the row and re-derives `next:` |
 | `rows-taken-error:` on stderr | `close/scripts/rows-taken.ts` crashed | Routing goes on as if nothing were held; read the helper's own stderr note above the line |
-| Goal-alignment skipped, went straight to context-load | Violates § Critical: `think-step-0` comes first | Stop, restate goal+mechanism, ask "does this match?", wait for explicit yes before continuing |
+| Goal-alignment skipped, went straight to context-load | Violates § Critical: `think-step-0` comes first | Stop and return to § `think-step-0-goal-alignment` for its opening question before continuing |

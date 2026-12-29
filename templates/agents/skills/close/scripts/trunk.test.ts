@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "trunk.ts");
 const TMP = mkdtempSync(join(tmpdir(), "trunk-test-"));
@@ -27,7 +28,7 @@ function git(...args: string[]): string {
 function trunk(...args: string[]): { code: number | null; out: string; stdout: string } {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { code: r.status, out: `${r.stdout}${r.stderr}`, stdout: r.stdout.replace(/\n+$/, "") };
 }

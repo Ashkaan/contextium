@@ -11,9 +11,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "serve.ts");
+// The programs this suite starts keep their compile cache in TMPDIR: they write in the folder it removes.
 const TMP = mkdtempSync(join(tmpdir(), "qa-lifecycle-"));
+process.env.TMPDIR = TMP;
 const REPO = join(TMP, "old build");
 const DIST = join(REPO, "dist");
 mkdirSync(join(DIST, "about"), { recursive: true });
@@ -30,7 +33,10 @@ writeFileSync(join(REPO, "wrangler.toml"), 'name="must-not-use-live-bindings"\n'
 let runfile = "";
 
 function run(args: string[]) {
-  const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], { encoding: "utf8", timeout: 25_000 });
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
+    encoding: "utf8",
+    timeout: CHILD_LIMIT_MS,
+  });
   return { rc: r.status, out: `${r.stdout}${r.stderr}`, stdout: r.stdout ?? "" };
 }
 

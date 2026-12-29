@@ -4,6 +4,54 @@ A newer version of the template will ship better skills, refined standards, new 
 Pulling those in should never put your own work at risk. The installer is built around exactly that
 split: it refreshes the methodology layer and leaves your data alone.
 
+## Upgrading to v9.4.0: every code change gets a review, and the close repeats less work
+
+Re-run the installer. One thing changes for you: the close now asks for an independent review of
+every code change, where it used to ask only for work `/implement` built.
+
+- **Small fixes are reviewed too.** A session that edits code without `/implement` runs
+  `/implement-audit` over its change before the close lands it. Records (the journal, `knowledge/`,
+  `decisions/`, a project's planning files) still need none. When you want a change landed without a
+  review, the agent shows you what is unreviewed and offers a choice labelled "Land without review".
+  Your pick is recorded with your name and the date.
+- **The close re-runs only what a change reaches.** An edit after a pass, or a merge of your trunk,
+  used to run every changed folder's tests again. Now a folder that passed keeps its result unless
+  its own files changed, or code it imports or names did. A test
+  that reads a file it neither imports nor names is not re-run by a change to that file alone.
+- **A test that leaves files behind fails.** Each suite the close runs gets an empty temp folder.
+  Anything still in it afterwards is named in the output, and the test has to clean up after itself.
+- **The review loop has a written end.** After the final review, up to three closing rounds check
+  only that the known bugs are fixed and that the fixes broke nothing. A new bug found that late is
+  printed as `LATE:` and no longer holds the build, unless a repair caused it. A last fix can also be
+  proved by a test that passes on it and fails with the reviewed code put back.
+- **Builds record their end-to-end walk.** A spec's `tasks.md` lists the steps in an `e2e-walk`
+  block, `/implement` runs each one through `e2e-record.ts`, and the report is refused while a step
+  has no passing record on the code that ships. A spec without the block gets one when it is built.
+- **`/spec` takes small requests directly.** A contained change whose outcome you have already
+  settled can start at `/spec` and skip the longer planning conversation.
+- **Corrections and changed skills are answered in the journal.** Each correction you made is
+  followed by the check that now catches it, or the reason no check can. A session that changed a
+  skill runs it once on a real input and says what came back. The close refuses an entry without
+  these lines.
+- **Skill descriptions are one sentence of at most 120 characters.** Some tools load every
+  description into every session. `/author` holds the skills it writes to this; the close does not
+  check yours, so a longer description keeps working.
+- **Questions are checked against your latest rules.** Before a build asks you something, it reads
+  the trunk's current rules and drops a question they already answer.
+- **`/qa` walks slide decks and waits for slow pages.** A deck has every slide checked at projector
+  and phone sizes. Lists that load as you scroll are drawn, a page is loaded again when the
+  machine's network changes under it, and a build uses the packages its own lockfile names. Astro
+  sites configured with `cloudflare.config.ts` are served too. Visual reviewers now answer
+  `<filename> = <code>` for each picture, and one wrong character is accepted when it can only mean
+  one picture.
+- **`--after` builds moved.** `/qa --after` makes its worktrees in `~/.cache/workbench/qa-worktrees`
+  instead of `/tmp/qa-worktrees`. Anything left in the old folder can be deleted.
+- **In T3 Code, a landing stays inside the turn that reports it.** `land.ts` refuses to start when
+  no turn of the thread is running, so a close can no longer finish with nobody told.
+- **Reaching a web page.** `integrations/README.md` gained an order to work through when a site will
+  not load. The installer never overwrites that file, so copy the section from the Contextium repo
+  if you want it.
+
 ## Upgrading to v9.3.0: reviews judge each finding, and the close checks the merged tree once
 
 Re-run the installer. Nothing of yours changes, and there is no step to take; review receipts saved

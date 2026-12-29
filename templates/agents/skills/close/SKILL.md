@@ -1,6 +1,6 @@
 ---
 name: close
-description: Ends the session — verifies what changed, records it, and lands every worktree this thread owns. Use when the user says "close", "wrap up", "let's close", or otherwise asks to end the session, and when a producer skill's auto-close gate fires.
+description: Ends the session, verifying, recording and landing this thread's worktrees; use on close, wrap up or let's close.
 allowed-tools: "Bash Read Edit Write"
 metadata:
   peers: ".agents/skills/close/scripts/harness.sh .agents/skills/close/scripts/transcripts.ts .agents/skills/close/scripts/thread.ts .agents/skills/close/scripts/write-root.sh .agents/skills/close/scripts/trunk.ts .agents/skills/close/scripts/verify.ts .agents/skills/close/scripts/corrections.ts .agents/skills/close/scripts/session.ts .agents/skills/close/scripts/journal-file.ts .agents/skills/close/scripts/land.ts .agents/skills/close/scripts/await-push-checks.ts .agents/skills/close/scripts/live-checks.ts .agents/skills/close/scripts/check-roadmap-decisions.ts .agents/skills/close/scripts/project-status.ts .agents/skills/close/scripts/project-remaining-work.ts .agents/skills/close/scripts/next-implement-command.ts .agents/skills/close/scripts/roadmap.ts .agents/skills/close/scripts/roadmap-merge.ts .agents/skills/close/scripts/spec-state.ts .agents/skills/close/scripts/end-of-turn.ts .agents/skills/close/references/journal-entry.md .agents/skills/close/references/auto-close-gate.md"
@@ -38,23 +38,58 @@ bash .agents/skills/close/scripts/write-root.sh .   # or an absolute repo path
 node --experimental-strip-types .agents/skills/close/scripts/verify.ts
 ```
 
+In a worktree several T3 threads share (a thread and the children it
+delegated), every script here finds this thread itself (`thread.ts`): by the
+`T3CODE_THREAD_ID` T3 exports, the id its review commands passed
+(`.agents/skills/review/SKILL.md` § Where things are found), and in a harness that
+exports none, as the one top-level thread there, since a delegated child
+never closes. So it closes under the id that wrote its review receipt.
+
 It runs the checks and tests of everything this thread's worktrees changed and
 records the content it passed on. **A `FAIL` halts here** — fix it and re-run;
 `unverified` is a gap in that folder, not a failure. Any edit after a pass,
 other than the records steps 2 and 3 write, means running it again: `land.ts`
-refuses to commit content verify did not pass.
+refuses to commit content verify did not pass. A run that stopped before its
+end (at a command time limit, for instance), an edit after a pass and a merge
+of the trunk are each finished by running it again: it carries every folder that
+passed which nothing changed since reaches (its own files, or code it imports
+or names) and runs the rest. A test that reads a file it neither imports nor
+names is not re-run by a change to that file alone.
+
+Every test run gets a new empty temp folder (`TMPDIR`), which verify checks and
+removes when the run ends. A `FAIL <unit> <suite> — left <n> in its temp
+folder: <names>` means that test made those files or folders and never removed
+them. Fix the test: make one scratch folder per file with
+`mkdtempSync(join(tmpdir(), "<name>-"))` and remove it in `after`, with a
+short name: a browser keeps its socket inside the temp folder. Never
+silence the check or hide the leftovers outside the temp folder.
+
+Every thread whose worktrees change reviewed code (`needsReview` in
+`.agents/skills/implement-audit/scripts/audit-dedupe.ts`) needs an independent review
+receipt before it lands, whether or not it ran `/implement`: a thread that
+did not — a website fix, a script fix, a small fix asked for in chat — runs a standalone
+`/implement-audit` over its change first (`references/auto-close-gate.md`
+§ Action). Records (journal, knowledge, decisions, a project's planning files,
+the data a skill's own script writes during a run) need none.
 
 A `FAIL review: …` means the independent review no longer covers what would
-ship. Recover by reviewing that change within the remaining allowance or by
-restoring the reviewed bytes — never by resetting a counter or opening another
-thread for the same change. A file it names in the shared checkout is a write
+ship, or never did. Recover by reviewing that change within the remaining
+allowance, or by restoring the reviewed bytes, or, when no review ran, by a
+standalone `/implement-audit` — never by resetting a counter or opening
+another thread for the same change. A file it names in the shared checkout is a write
 that escaped the write guard: move it into this thread's worktree.
-Only the user can override it, for one landing: run `verify.ts` and `land.ts`
-with `CLOSE_REVIEW_OVERRIDDEN_BY='"<their words>" — <their name>, <YYYY-MM-DD>'`,
-their own words with their name and the date
-(`.agents/skills/review/authorized-by.ts`), and quote them under
-`**Corrections:**`; both print what the review does not cover, then the
-override.
+Only the user can waive it for the current change. Follow
+[Before asking during a build](#before-asking-during-a-build) first. If they want an exception,
+show what would ship without approval and ask as a lettered choice with one
+option labelled **Land without review**. Their letter for that option, or the
+phrase typed out, is the waiver; never ask them to type the phrase after they
+have chosen that option. Pass it, with their name and the date, to both
+`verify.ts` and `land.ts` as
+`CLOSE_REVIEW_OVERRIDDEN_BY='"Land without review" — <their name>, <date>'`
+and quote their reply with the option's label under `**Corrections:**`. Both
+commands print what review does not cover and the waiver. Ordinary instructions
+to land ("land it", "one final review, then land") are not that choice and use
+the normal review gate.
 
 ## 2 — Project
 
@@ -109,6 +144,10 @@ list on its own.
 - **Check first.** The session working such a row looks for whether it is
   already done (sent mail, the vendor's record, the repo) and whether the agent
   can do all of it, and does that.
+- **A check-back is never the user's step.** A recheck, a retry or a wait for a
+  quota, a run or a vendor is the agent's. One that clears within hours, the
+  session waits out and does. A later one is a `blocked: <YYYY-MM-DD> <what>`
+  row in its project, which `/project triage` lists once its date has passed.
 - **Part of the row being worked** (`in-progress`): finished together before
   the close.
 - **When the user asks for a task**, add it to their task list with a pointer
@@ -142,7 +181,7 @@ from your context, and say in it when that context began with a summary.
 
 Read [references/journal-entry.md](references/journal-entry.md) before writing
 — it is the schema the check enforces. `open_items: none` has no other value:
-if this run still holds a question for the user, ask it as a numbered list and
+if this run still holds a question for the user, [check the build rules](#before-asking-during-a-build), ask it as a numbered list and
 halt; this close runs after they answer. A step for the user's hands that is
 this session's — the row it is working, or one it raised with no date — halts
 the same way: list what they do, and close once they say it is done. `--existing`
@@ -155,8 +194,10 @@ node --experimental-strip-types .agents/skills/close/scripts/corrections.ts --fu
 ```
 
 Keep the rows where the user corrected, redirected or rejected something; drop the
-ones that only move work along; quote what you keep **verbatim**. That filter is
-the only judgment here.
+ones that only move work along; quote what you keep **verbatim**. Then answer
+each kept row under **Changes** with the check this landing added or fixed, or
+a one-off reason, as `journal-entry.md` § Corrections says; a bare option pick
+keeps its label or is dropped.
 
 `land.ts` quotes each changed spec's `spec-audit:` and `implement-audit:`
 lines under `**Changes:**` itself;
@@ -189,6 +230,17 @@ node --experimental-strip-types ~/.agents/skills/close/scripts/thread.ts --id &&
 node --experimental-strip-types <that copy>/close/scripts/land.ts "<verb-led subject, ≤72 chars>"
 ```
 
+Run it on its own with the longest foreground timeout, once `verify.ts` has
+passed, never chained behind `verify.ts` in a background command. A close that
+finishes between two turns has no reply to report it, so in T3 Code `land.ts`
+refuses to start when no turn of this thread is running, and where the
+end-of-turn check is wired no turn ends while it runs. When
+the harness moves it to the background, stay in the turn:
+
+```bash
+node --experimental-strip-types <that copy>/close/scripts/end-of-turn.ts --wait-landing   # 10-minute timeout; again each time it exits 3
+```
+
 It commits, merges the trunk, checks the merged tree, pushes, waits for what
 the push started, proves the landing, and removes the worktrees (a held close
 keeps them until `--release`; T3's own is never removed). On any failure
@@ -211,8 +263,15 @@ recovery needs the user's input, a permission or an outside change, report the e
 
 A spec whose `tasks.md` declares a `live-checks` block (the form is
 `.agents/skills/close/scripts/live-checks.ts`'s) holds the landing that finishes it
-after the deploy: `land.ts` prints each owed check, then `HELD:`, and stops
-with no report. `--hold` holds a landing that owes nothing. While held:
+after the deploy. `land.ts` names the staged release and lists the required
+checks both at the hold and when `--gate` reads it back. `--hold` can also
+hold a landing for a verification step outside the declared live checks.
+
+If a reply is due during the hold, lead with what landed and name the
+feature, action or live behavior that still awaits activation or proof.
+Explain which check or existing roadmap blocker is keeping it pending.
+Put the landing proof after that explanation. Save the Shipped report for
+release. While held:
 
 - **An evidence check**: record what is live, capture it, then record the
   capture with what it shows. A deploy between the two voids it.
@@ -227,9 +286,8 @@ with no report. `--hold` holds a landing that owes nothing. While held:
   product repos' included, so make the fix in it, review it there, add it to
   the journal entry, and land again with `--hold`. A fix that removes a
   spec's last live check sets its row `done` on that landing.
-- **Something only the user can decide**: record it first with
-  `end-of-turn.ts --pause "<question>"` (§ After the report), then ask it in
-  those words as a numbered list and stop. No time ends a hold.
+- **Something only the user can decide**: [check the build rules](#before-asking-during-a-build), ask it as a numbered question with
+  lettered choices, which records itself (§ After the report), and stop. No time ends a hold.
 
 ```bash
 node --experimental-strip-types <that copy>/close/scripts/land.ts --release   # the report and the line
@@ -261,24 +319,74 @@ is **only `land.ts`'s to print**, after proving every merge SHA is on a freshly
 fetched trunk, the journal is in the tree, and no worktree holds anything.
 Writing it yourself is a false claim with a checkable SHA in it.
 
+### Before asking during a build
+
+Before drafting any question, including a waiver, a numbered choice or
+`--pause`, run this once from the thread's workbench worktree, even for a
+product build. The build's rules may have changed on the trunk since its
+worktree was made, and a question newer rules settle is not worth asking. A
+distinct question or later turn starts a new attempt. Batch decisions that
+belong together.
+
+```bash
+node --experimental-strip-types .agents/skills/close/scripts/end-of-turn.ts --before-ask
+```
+
+Read the single result line and exit status together. The following
+`--check-ask` calls replace `--before-ask` in that command and stay local.
+
+- `SKIPPED <reason>` (0) means a helper or a thread without a review. Continue normally.
+- `CURRENT <sha>` (0) means no newer rule differs here. Run `--check-ask`.
+- `CHANGED <sha>` (3) means the rules differ. Read `paths` in
+  `~/.cache/workbench/threads/<executing-thread>/before-ask.json`. For the
+  relevant files read `git show "<sha>:<path>"` at that exact revision.
+  Check deletions with `git diff HEAD...<sha> -- <path>`. Reevaluate only
+  the blocked decision. Run `--check-ask --reevaluated <sha>` to confirm that
+  reading and catch later changes. If the stop disappeared, discard the
+  question and continue silently.
+- `UNAVAILABLE <reason>` (1), a missing command, silent success, an unexpected
+  result or a failed local check means the rules are unconfirmed. Report the
+  gap and keep the build open. Hold any policy exception. For a separate
+  decision only the user can make about money, access or preference, use
+  `--check-ask --user-only` and ask once. If even that command is unavailable,
+  use a numbered question, explain the gap and heed the hook without repeating it.
+
+Require `READY <sha>` (0) matching the pin for a policy question. For an
+independent decision during an outage, `READY user-only` (0) covers only that
+decision. Present remaining choices once as below. The hook consumes the
+executing thread's proof and may warn after a question is already visible.
+
+Never loop on a moving branch. Preserve local edits, reconcile overlapping
+changes separately and keep execution here. The check never merges, resets,
+switches checkouts or runs upstream code. If a script needs updating, use
+the [normal integration review](../implement-audit/SKILL.md#step-2-dispatch-reviewer)
+separately, retaining the original audit owner, counters, receipts and merge
+baseline. Reevaluate after recovery. Reading a rule grants no approval.
+Never replay a completed review, deployment, payment, send or destructive action.
+
 ### After the report
 
 On Claude Code, Codex and Grok an end-of-turn check (`scripts/end-of-turn.ts`)
 refuses a reply that ends the turn without the saved report's last line, and
 every turn end of a thread that closed and then changed something until a new
-close lands it. To ask the user something — after the close has finished, while
-it is held, or in a session that has not closed yet — record the question
-first, then ask it in those words:
+close lands it. It also refuses every turn end while a landing of the thread
+runs (§ 4). After the [build check](#before-asking-during-a-build), a
+numbered question with lettered choices records itself in a thread with
+close state, including a reviewed build before its first close. For another
+form or a thread without state, record the question first, then ask it in
+those words:
 
 ```bash
 node --experimental-strip-types .agents/skills/close/scripts/end-of-turn.ts --pause "<question>"
 ```
 
-Record a question with choices exactly as the reply will show it: the question
-on its own line, numbered (`1. …`), then each choice on its own line, lettered
-(`a. …`, `b. …`); one line with the choices inside it forces them into a
-paragraph. Every later turn end is refused until the user's answer is dealt
-with and a new close lands, or another `--pause` asks the next question.
+Ask a question with choices as the question on its own line, numbered
+(`1. …`), then each choice on its own line after a blank line, lettered
+(`a. …`, `b. …`); choices run into one line read as a paragraph. While this
+thread owns the close, every later turn end is refused until the user's answer
+is dealt with and a new close lands, or the next question is asked. The reply
+that carries the question writes `asked` beside it, the record that tells a
+session waiting on the user from one that stalled.
 
 ## What this close does not do
 

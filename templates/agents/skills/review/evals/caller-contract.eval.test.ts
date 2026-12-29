@@ -32,6 +32,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "../../close/scripts/tests/sqlite-child.ts";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUT = join(HERE, "caller-contract.eval.ts");
@@ -101,7 +102,7 @@ function run(...args: string[]): number | null {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT, ...args], {
     encoding: "utf8",
     env: ENV,
-    timeout: 300_000,
+    timeout: CHILD_LIMIT_MS,
   });
   stdout = r.stdout;
   stderr = r.stderr;
@@ -258,7 +259,7 @@ test("6. the documented invocation, with no review variables inherited, reaches 
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT], {
     encoding: "utf8",
     env: bare,
-    timeout: 300_000,
+    timeout: CHILD_LIMIT_MS,
   });
   stdout = r.stdout;
   stderr = r.stderr;
@@ -288,7 +289,7 @@ test("7. an inherited executing-thread id does not stop the scripted review", ()
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT], {
     encoding: "utf8",
     env: inherited,
-    timeout: 300_000,
+    timeout: CHILD_LIMIT_MS,
   });
   stdout = r.stdout;
   stderr = r.stderr;

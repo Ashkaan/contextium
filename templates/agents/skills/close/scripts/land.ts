@@ -29,7 +29,7 @@
 //   land.ts "<commit subject>"   — land, check, then emit the final report
 //   land.ts --check              — the checks only; land nothing
 //   land.ts --verbose            — also print each repo's SHA
-//   land.ts --gate               — `fired` / `not-fired`, for the auto-close gate
+//   land.ts --gate               — `fired`, `not-fired` or `held` on line one
 //   land.ts --landed-projects    — the projects this close put on the trunk:
 //                                  every ROADMAP.md its own pushes changed and
 //                                  the net range changed, and the projects
@@ -37,8 +37,7 @@
 //                                  by git between where the trunk stood before
 //                                  its first push (`landed-pushes`) and its last
 //                                  landed SHA; then `unreadable <folder>: …`.
-//                                  For open-active.ts --for-landed, the close's
-//                                  open step
+//                                  For a step that says what a close unblocked
 //   land.ts "<subject>" --hold   — land and wait for the deploy, then stop
 //                                  before the report: the live checks run now
 //   land.ts --release            — the checks again, every owed live check
@@ -52,6 +51,9 @@
 // form) holds the landing that finishes it after the deploy, whatever flag was
 // given; --release runs each command check and accepts each evidence check only
 // from a --live-pass record taken on the deployment live now.
+//
+// A landing and a release run inside one turn: neither starts between turns, and
+// each holds `landing.lock` so end-of-turn.ts keeps the turn open until it ends.
 //
 // Rows: a landing sets `done` every row naming a spec its push writes
 // `complete`, except a spec it holds for its live checks (heldSpecs), whose row
@@ -91,7 +93,7 @@
 //   check-roadmap-decisions.ts, write-root.sh, await-push-checks.ts, live-checks.ts,
 //   lock.sh
 //   .agents/checks/check-decision-records.ts, check-integration-manifest.ts (when present),
-//   check-scripts.ts, check-skills.ts, check-secrets.ts and check-standards-refs.ts
+//   check-scripts.ts, check-secrets.ts and check-standards-refs.ts
 //   (when present), check-harness-config-links.ts (after each landing, from the
 //   shared checkout; `--fix` on drift, never refuses)
 //
@@ -116,6 +118,8 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Exit, exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { LANDING_LOCK } from "./completion.ts";
+import { scratchLeft, stageAll } from "./git-scratch.ts";
 import { importerClosure, sharedUnit } from "./importers.ts";
 import {
   contains,
@@ -128,11 +132,13 @@ import {
   sourceRepo,
   targetParts,
 } from "./live-checks.ts";
-import { authorizedBy } from "../../review/authorized-by.ts";
+import { authorizedToOverrideReview } from "../../review/authorized-by.ts";
 import { listRows, projectsNaming, rowsFinished, waitingOn } from "./roadmap.ts";
 import { reportClaimsComplete } from "./spec-state.ts";
 import { isDir, isFile } from "./trunk.ts";
-import { unfinishedHelpers } from "./t3-db.ts";
+import { betweenTurns, unfinishedHelpers } from "./t3-db.ts";
+import { holdLock, LockError } from "../../../packages/file-lock/file-lock.ts";
+import { rowAuditOwner } from "../../implement/scripts/handoff-note.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const THREAD = `${SCRIPT_DIR}/thread.ts`;
@@ -261,6 +267,7 @@ function lastLine(text: string, fallback: string): string {
     .filter((l) => l !== "");
   return ls[ls.length - 1] ?? fallback;
 }
+
 
 // THE TEST SEAM for an interrupted state write. `LAND_TEST_KILL_AT=<point>:<n>`
 // kills this process with SIGKILL the n-th time it reaches <point>, the one
@@ -542,12 +549,19 @@ async function main(): Promise<void> {
   const readPassed = (): Record<string, Passed> => readJson<Record<string, Passed>>(LIVE_PASSED, {});
   const writePassed = (p: Record<string, Passed>): void => writeAtomic(LIVE_PASSED, `${JSON.stringify(p, null, 2)}\n`);
   const short = (s: string): string => (/^[0-9a-f]{40}$/.test(s) ? s.slice(0, 12) : s);
-  const owedLines = (): string[] =>
-    readLiveOwed().map((o) =>
-      o.kind === "command"
-        ? `  owed: ${o.key} — command on ${o.target}: ${o.body} (land.ts --release runs it)`
-        : `  owed: ${o.key} — evidence on ${o.target}: ${o.body} (land.ts --live-start ${o.key}; capture it; land.ts --live-pass ${o.key} <file> --saw "<what it shows>")`,
-    );
+  const printStagedRelease = (): void => {
+    const owed = readLiveOwed();
+    if (owed.length === 0) return;
+    say(`Staged — ${firstLine(HELD)}`);
+    say("Required before release");
+    for (const check of owed) {
+      say(
+        check.kind === "command"
+          ? `  owed: ${check.key} — command on ${check.target}: ${check.body} (land.ts --release runs it)`
+          : `  owed: ${check.key} — evidence on ${check.target}: ${check.body} (land.ts --live-start ${check.key}; capture it; land.ts --live-pass ${check.key} <file> --saw "<what it shows>")`,
+      );
+    }
+  };
   // What is live on <target>, served from the checkout <repo> (live-checks.ts).
   const readLive = async (target: string, repo: string): Promise<Revision> => {
     try {
@@ -635,7 +649,7 @@ async function main(): Promise<void> {
   if (MODE === "gate") {
     if (isFile(HELD)) {
       say("held");
-      for (const l of owedLines()) say(l);
+      printStagedRelease();
       exit(0);
     }
     if (!isFile(CLOSED) || !isFile(LEDGER)) {
@@ -769,7 +783,32 @@ async function main(): Promise<void> {
           .split("\0")
           .map((path) => ROADMAP_PATH.exec(path)?.[1])
           .filter((rel): rel is string => rel !== undefined);
-        const waiting = waitingOn(tables, (rel) => show(end, `${rel}/ROADMAP.md`), finished);
+        // Read the immutable tables in one process so a whole-tree scan fits
+        // within the settlement check's deadline even on a busy host.
+        const batch = spawnSync("git", ["-C", repo, "cat-file", "--batch", "-Z"], {
+          input: tables.map((rel) => `${end}:${rel}/ROADMAP.md\0`).join(""),
+          maxBuffer: 256 * 1024 * 1024,
+        });
+        if (batch.error || batch.status !== 0) {
+          const reason = batch.error?.message ?? lastLine(batch.stderr.toString(), "git failed");
+          fail(`could not read the tables at ${end} in ${repo}: ${reason}`);
+        }
+        const roadmaps = new Map<string, Buffer>();
+        let offset = 0;
+        for (const rel of tables) {
+          const headerEnd = batch.stdout.indexOf(0, offset);
+          const header = headerEnd < 0 ? "" : batch.stdout.toString("ascii", offset, headerEnd);
+          const size = /^[0-9a-f]+ blob (\d+)$/.exec(header)?.[1];
+          if (size === undefined) {
+            fail(`could not read ${rel}/ROADMAP.md at ${end} in ${repo}: ${header || "missing Git response"}`);
+          }
+          const bodyEnd = headerEnd + 1 + Number(size);
+          if (batch.stdout[bodyEnd] !== 0) fail(`incomplete Git response for ${rel}/ROADMAP.md at ${end} in ${repo}`);
+          roadmaps.set(rel, batch.stdout.subarray(headerEnd + 1, bodyEnd));
+          offset = bodyEnd + 1;
+        }
+        if (offset !== batch.stdout.length) fail(`unexpected Git response after the tables at ${end} in ${repo}`);
+        const waiting = waitingOn(tables, (rel) => roadmaps.get(rel)!, finished);
         for (const folder of waiting.rels) folders.add(folder);
         for (const u of waiting.unreadable) unreadable.add(`unreadable ${u.rel}: ${u.why}`);
       }
@@ -781,9 +820,33 @@ async function main(): Promise<void> {
     exit(0);
   }
 
+  // A landing runs inside one turn, start to finish: one that ends between two
+  // turns has no reply to report it, and a question it raised is missed. The
+  // lock is held until this process ends, and end-of-turn.ts refuses to end the
+  // turn while it is. Taken first, so a turn that ends now either sees it or is
+  // seen as over here. A lock or a turn that cannot be read warns and lands.
+  if (MODE === "land" || MODE === "release") {
+    try {
+      holdLock(`${STATE}/${LANDING_LOCK}`, { waitSeconds: 5 });
+    } catch (e) {
+      if (e instanceof LockError && e.status === 1 && e.stderr.trim() === "")
+        notClosed(
+          "a landing of this thread is already running — wait for it with end-of-turn.ts --wait-landing and read its output",
+        );
+      warn(`land: the end-of-turn check cannot see this landing — ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const between = betweenTurns(TID);
+    if (between !== null && typeof between === "object") warn(`land: turn not checked — ${between.error}`);
+    else if (between)
+      notClosed(
+        "no turn of this thread is running, so this close would finish where no reply can report it. Run land.ts on its own, not chained behind verify.ts in a background command, and stay in the turn until it ends",
+      );
+  }
+
   // A close waits for every helper to report back: a helper that comes back
-  // with more information could cause a second, unneeded close; t3-db.ts unfinishedHelpers says when one has. Asked before anything
-  // below changes state. An unreadable database warns and lands.
+  // with more information could cause a second, unneeded close; t3-db.ts
+  // unfinishedHelpers says when one has. Asked before anything below changes
+  // state. An unreadable database warns and lands.
   if (MODE === "land" || MODE === "release") {
     const waiting = unfinishedHelpers(TID);
     if ("error" in waiting) warn(`land: helpers not checked — ${waiting.error}`);
@@ -1113,13 +1176,15 @@ async function main(): Promise<void> {
   };
 
   // The journal entry against journal-entry.md's schema, in the worktree that
-  // holds it. A missing checker refuses rather than skips.
+  // holds it. A missing checker refuses rather than skips. --since <base> lets
+  // the check read which files this landing changed: a correction answered by a
+  // check is answered by one this landing added or fixed (F13).
   const FM_CHECK = `${SCRIPT_DIR}/check-journal-entry.ts`;
-  const journalGate = (wt: string): void => {
+  const journalGate = (wt: string, base: string): void => {
     const JREL = holdsJournal(wt) ? journalRel() : null;
     if (JREL === null || !isFile(`${wt}/${JREL}`)) return;
     if (!isFile(FM_CHECK)) notClosed(`journal check missing: ${FM_CHECK}`);
-    const r = run(process.execPath, nodeArgs(FM_CHECK, [JREL]), {
+    const r = run(process.execPath, nodeArgs(FM_CHECK, ["--since", base, JREL]), {
       cwd: wt,
       env: { ...process.env, PWD: wt },
       out: "inherit",
@@ -1818,7 +1883,9 @@ c.on("exit", (code, sig) => {
           );
           continue;
         }
-        lines.push(`${o.key} — \`${o.body}\` passed on ${at}`);
+        // The command's own last stdout line (a trigger-run status, say) rides the
+        // report; a stderr warning printed after it cannot replace it.
+        lines.push(`${o.key} — \`${o.body}\` passed on ${at} — ${lastLine(r.stdout ?? "", "no output")}`);
         continue;
       }
       const rec = passed[o.key];
@@ -1956,9 +2023,8 @@ c.on("exit", (code, sig) => {
   // moved again and brought only Markdown does not repeat them.
   const APP_CHECKS_PASSED = new Map<string, string>();
 
-  // A trunk change can pass alone and fail beside this branch (2026-10-15:
-  // one branch added an argument to a shared builder, another a caller; it
-  // landed and deployed a crash). After a merge, every unit the branch changed
+  // A trunk change can pass alone and fail beside this branch (one
+  // branch adds an argument to a shared function, another adds a caller). After a merge, every unit the branch changed
   // and every unit importing a shared file it changed (importers.ts) runs its
   // own `check` over the merged tree.
   const mergedAppChecks = (WT: string, base: string): void => {
@@ -2090,8 +2156,19 @@ c.on("exit", (code, sig) => {
     // which refuse on their own terms first, and before anything is staged.
     requireVerified();
     const commitAll = (paths: string[] | null, subject: string): void => {
-      if (!git(WT, ["add", ...(paths === null ? ["-A"] : ["--", ...paths])], { out: "inherit", err: "inherit" }).ok)
-        notClosed(`could not stage ${WT}`);
+      if (paths === null) {
+        // The review leaves git's merge scratch files out (git-scratch.ts), so
+        // one a killed merge left behind is named here, never committed.
+        const left = scratchLeft(WT);
+        if (left === null) notClosed(`could not list the files a merge left in ${WT} — git failed; re-run`);
+        if (left.length > 0)
+          notClosed(
+            `a merge left ${left.join(" ")} in ${WT} — when no merge is running there, delete them, then re-run`,
+          );
+      }
+      const staged =
+        paths === null ? stageAll(WT) : git(WT, ["add", "--", ...paths], { out: "inherit", err: "inherit" }).ok;
+      if (!staged) notClosed(`could not stage ${WT}`);
       if (git(WT, ["diff", "--cached", "--quiet"]).ok) return;
       if (!git(WT, ["commit", "-q", "-m", subject], { out: "inherit", err: "inherit" }).ok)
         notClosed(`could not commit ${WT}`);
@@ -2159,7 +2236,7 @@ c.on("exit", (code, sig) => {
     const quoted = holdsJournal(WT) ? quoteAuditLines(WT, BASE) : null;
     if (quoted !== null) booked.push(quoted);
     if (booked.length > 0) commitAll(booked, `${SUBJECT} (rows set done, audit lines quoted)`);
-    journalGate(WT);
+    journalGate(WT, BASE);
     runGates(WT, BASE, HELD_SPECS);
     const unpushedMerges = git(WT, ["rev-list", "--merges", `${FETCHED}..HEAD`]);
     if (!unpushedMerges.ok)
@@ -2168,11 +2245,21 @@ c.on("exit", (code, sig) => {
     resyncNext(WT, FETCHED);
     if (PROJECT_REL && holdsJournal(WT)) deriveNext(`${WT}/${PROJECT_REL}`);
 
+    const reviewCheckedAt = Date.now();
     // The review receipt, asked again of what the push publishes: the merge
     // can move a file the review covered or relied on. Stale stops the close
     // with the paths named and the merge kept.
     if (!isFile(AUDIT)) notClosed(`review receipt reader missing: ${AUDIT}`);
-    const receipt = run(process.execPath, nodeArgs(AUDIT, ["check", "--owner", TID, WT]), { out: "pipe", err: "pipe" });
+    // A row handed to a fresh thread was reviewed under its original audit
+    // owner; the handoff note names it.
+    const ledgerWts = readLines(readFileSync(LEDGER, "utf8"))
+      .map((l) => tabFields(l, 3)[0] ?? "")
+      .filter((wt) => wt !== "" && isDir(wt));
+    const owner = rowAuditOwner(TID, [WT, ...ledgerWts]);
+    const receipt = run(process.execPath, nodeArgs(AUDIT, ["check", "--owner", owner, WT]), {
+      out: "pipe",
+      err: "pipe",
+    });
     // The user may override it for one landing, in their own words with their
     // name and the date (CLOSE_REVIEW_OVERRIDDEN_BY; .agents/skills/review/authorized-by.ts):
     // what the review does not cover is printed, then the override, and the
@@ -2183,7 +2270,7 @@ c.on("exit", (code, sig) => {
         .split("\n")
         .filter((l) => l.startsWith("review: "));
       for (const l of why) say(`  ${l}`);
-      if (why.length > 0 && authorizedBy(overriddenBy)) say(`  review: overridden for this landing — ${overriddenBy}`);
+      if (why.length > 0 && authorizedToOverrideReview(overriddenBy)) say(`  review: overridden for this landing — ${overriddenBy}`);
       else
         notClosed(
           why.length > 0
@@ -2298,7 +2385,44 @@ c.on("exit", (code, sig) => {
       }
       killPoint("pushed");
 
-      appendFileSync(LANDED, `${SHARED}\t${SHA}\n`);
+      // Keep the worktree and review-check boundary for actual pushes. An
+      // observation of an unchanged trunk cannot retire a worktree's review.
+      const reviewLanding = SHA === TRUNK_BEFORE ? "" : `\t${WT}\t${TRUNK}\t${TRUNK_BEFORE}\t${reviewCheckedAt}`;
+      // A handed-on row's review lives under its original audit owner, and the
+      // review reads that owner's `landed` to start a fresh allowance after a
+      // landing (audit-dedupe.ts landingEpoch, standaloneLanded); the row lands
+      // from a later thread, so the owner gets the row too.
+      // Written before this close's own row: a retry returns early once its own
+      // row exists, so a failed write here leaves the retry to write it. A retry
+      // after the push finds nothing to push: the trunk-before is then read back
+      // from this close's push record (the last attempt not refused).
+      if (owner !== TID) {
+        const ownerLanded = `${dirname(STATE)}/${owner}/landed`;
+        const has =
+          isFile(ownerLanded) &&
+          readLines(readFileSync(ownerLanded, "utf8")).some((l) => l.startsWith(`${SHARED}\t${SHA}\t${WT}\t`));
+        const attempts = readLines(isFile(LANDED_PUSHES) ? readFileSync(LANDED_PUSHES, "utf8") : "").map((l) =>
+          l.split("\t"),
+        );
+        const refused = new Set(attempts.filter(([kind]) => kind === "refused").map(([, id]) => id));
+        const pushedFrom = attempts
+          .filter(
+            ([kind, id, root, trunk, before, landed]) =>
+              kind === "push" &&
+              !refused.has(id) &&
+              root === SHARED &&
+              trunk === TRUNK &&
+              landed === SHA &&
+              before !== SHA,
+          )
+          .at(-1)?.[4];
+        const before = SHA === TRUNK_BEFORE ? pushedFrom : TRUNK_BEFORE;
+        if (!has && before) {
+          mkdirSync(dirname(ownerLanded), { recursive: true });
+          appendFileSync(ownerLanded, `${SHARED}\t${SHA}\t${WT}\t${TRUNK}\t${before}\t${reviewCheckedAt}\n`);
+        }
+      }
+      appendFileSync(LANDED, `${SHARED}\t${SHA}${reviewLanding}\n`);
       killPoint("landed");
       return null;
     };
@@ -2614,7 +2738,7 @@ c.on("exit", (code, sig) => {
 
   const FETCHED_REPOS = new Set<string>();
   for (const row of readLines(readFileSync(LANDED, "utf8"))) {
-    const [SHARED = "", SHA = ""] = tabFields(row, 2);
+    const [SHARED = "", SHA = ""] = row.split("\t");
     if (!SHARED) continue;
     // A repo since retired (merged into another with its history) proved its
     // landing when that close ran — gone,
@@ -2806,7 +2930,7 @@ c.on("exit", (code, sig) => {
   }
 
   if (STAYS_HELD) {
-    for (const l of owedLines()) say(l);
+    printStagedRelease();
     say(
       "HELD: landed and deployed. Run the live checks now; land a fix with --hold again, ask what only the user can answer and stop. When they pass: land.ts --release",
     );

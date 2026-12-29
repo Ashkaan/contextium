@@ -1,6 +1,6 @@
 ---
 name: author
-description: Scaffolds a skill, hook, agent or output style that already passes the repo's format checks. Use when authoring or compressing any skill, hook, agent or output style.
+description: Scaffolds a skill, hook, agent or output style that passes the repo's checks; use when authoring or compressing one.
 allowed-tools: Bash Read Edit Write
 metadata:
   peers: ".agents/skills/author/references/skill.md .agents/skills/author/references/hook.md .agents/skills/author/references/agent.md .agents/skills/author/references/output-style.md .agents/skills/author/scripts/scaffold.ts .agents/skills/author/scripts/verify.ts .agents/agents/ai-layer-reviewer.md .agents/skills/review/policy-review.ts"
@@ -9,7 +9,7 @@ metadata:
 # /author — Unified AI-Layer Artifact Scaffolder
 
 One skill, four branches. `/author <type> [name]` scaffolds a conforming
-AI-layer artifact that already passes the workbench's format checks, then runs that
+artifact that already passes the repo's format checks, then runs that
 check as a backstop. AI judgment is confined to CONTENT (filling a skeleton),
 never STRUCTURE (the scaffold is deterministic). Per-branch detail lives in
 `references/<type>.md` — loaded on demand (progressive disclosure), not inlined.
@@ -32,7 +32,7 @@ Every artifact `/author` emits must satisfy four principles from the original as
 | Principle | How it's enforced |
 |---|---|
 | Anthropic best practices | `verify.ts` delegates skill conformance to `.agents/checks/check-skills.ts`; the format contract is root `AGENTS.md` § Skill shape. Other branches validate their documented fields and tool scope. |
-| Low token usage | `verify.ts` checks the skill description's published cap and third-person wording. The one-sentence description check applies to agents and output styles; skills have no sentence or body-length cap. |
+| Low token usage | `verify.ts` checks the skill description's length cap (root `AGENTS.md` § Skill shape) and third-person wording. The one-sentence description check applies to skills, agents and output styles; a skill body has no length cap. |
 | High determinism | `scaffold.ts` emits correct-by-construction (right hook shape + exit code per placement); every type has a non-zero-on-violation backstop; skill branch's determinism inventory pushes data steps to `scripts/` |
 | Low context usage | `verify.ts` checks `references/` for second-hop Markdown links. Put only invocation-needed judgment in the body, with detail loaded on demand. |
 
@@ -126,6 +126,9 @@ The table describes native Claude agent metadata. In T3, the actual execution
 provider/model is selected by the delegation call that starts the subagent and
 the policy row; `model: inherit` in a file does not select a different provider for a
 Codex or Grok parent. Preserve that policy selection in the delegated task.
+A policy row the table routes through `policy-review.ts` is a program call: the
+dispatching thread runs it in its own shell, and only the repo-context half is
+a delegate.
 
 ## scaffold
 
@@ -162,31 +165,61 @@ the review policy table (`.agents/skills/review/policy.json`), not chosen here:
    node --experimental-strip-types .agents/skills/review/policy-review.ts adversarial-review <artifact-path> <brief-file>
    ```
 
-   First supply verified original authors after reading `.agents/skills/review/SKILL.md`
-   § Where things are found (including T3 execution lineage), including that provenance in any child brief.
+   Run it from this thread's shell and wait for that process
+   (`.agents/skills/review/SKILL.md` § Where things are found); no child runs it. First
+   supply verified original authors as that section says.
    The script excludes those providers from its policy chain. An unavailable
-   adversary is not replaced by the context reviewer below; report it as such.
+   adversary (exit 3: no vendor but the author answered) is not replaced by the
+   context reviewer below; report it as such.
    Parse findings by
    line-anchored grep (`^\[must-fix\]`, `^\[should-fix\]`, `^\[nit\]`).
 
-2. **`ai-layer-reviewer` agent** — dispatch with `{type, path, intent}` and
-   NOTHING else. Withhold the design rationale on purpose: a reviewer shown the
-   "why" rationalizes the flaw.
-   This is the repo-context read — the agent can grep for overlapping artifacts
-   and read the branch docs, which a one-shot CLI call cannot.
+2. **Policy-selected repo-context reviewer** — the `ai-layer-reviewer` job,
+   on the model the policy picks, never one inherited from this thread. This is the
+   repo-context read — the reviewer can grep for overlapping artifacts and read
+   the branch docs, which a one-shot CLI call cannot. Before every launch, the
+   first and each design re-check:
+
+   1. Establish the writer set: every provider that wrote the artifact or any
+      fix to it, verified as
+      [`.agents/skills/review/SKILL.md` § Where things are found](../review/SKILL.md#where-things-are-found)
+      reads original authors, whichever thread runs `/author`. In T3 that is
+      the writing thread's T3 record plus every thread or child that wrote a
+      fix. A writer set that cannot be verified leaves this pass incomplete
+      before any selection.
+   2. Read the ordered `rows.adversarial-review.chain` in
+      `.agents/skills/review/policy.json`. Select the first provider outside
+      the writer set that the harness can start with repository access. With
+      none, take the writer's own provider and report the pass as
+      `fresh context, NOT independent`.
+      Use the slot's model selection, or the provider's default if its
+      `tracks` is empty.
+   3. Launch that provider and model in a fresh context with access to this
+      checkout. The task is the body of
+      `.agents/agents/ai-layer-reviewer.md` (below its frontmatter),
+      then `{type, path, intent}` and NOTHING else. Omit the design rationale
+      so the reviewer can assess the artifact independently.
+   4. A usable verdict follows that body's Output Contract: its
+      `# ai-layer-reviewer:` heading and a `findings:` list giving each finding
+      one of its verdicts, or `findings: []` for a clean artifact.
+
+   Missing provenance, no slot the harness can start, a failed or cancelled
+   reviewer, or no usable verdict leaves this pass incomplete. Report the failing
+   step and its diagnostic and stop before `verify`.
 
 Act on every `must-fix` / `fix-now`, `should-fix` and `nit` before the branch
 completes; `speculative`
 and `out-of-scope` need no action. Zero findings is a valid
 result — do not pad. Re-run after
-fixes only if a fix changed the design (not for typos); stop the loop when a
+fixes only if a fix changed the design (not for typos), each pass with every
+fixer's provider added to its writer set; stop the loop when a
 round mostly re-opens ground an earlier round already touched, and in no case
 past round 4. No user question.
 
-`on_fail: halt` — no clean verdict, no completion. A newly-authored agent is not
-dispatchable until the next session (the registry loads at session start); when
-that blocks the agent half, the policy-assigned adversary still runs, and a
-general-purpose agent carrying the `ai-layer-reviewer` body covers the rest.
+`on_fail: halt` — no clean verdict, no completion; only an adversary that
+exited 3 may be missing, and neither pass stands in for the other. Every repo-context launch carries the reviewer's
+body in its task, so a new or edited `ai-layer-reviewer` needs no agent
+registry reload, and a general-purpose launch takes the same selection.
 
 ## verify
 
@@ -198,14 +231,16 @@ node --experimental-strip-types .agents/skills/author/scripts/verify.ts <type> <
 
 On failure, fix at the source and re-run — never override, never exclude.
 
-`verify.ts hook` WARNs (non-blocking) when no hook manifest names a top-level hook (Claude Code `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Antigravity `.agents/hooks.json`). It says nothing about what fires a check under `.agents/checks/`: a check that must block is a close gate in `.agents/skills/close/scripts/land.ts`. `/author` writes the check and its test.
+After verify passes, the skill branch runs the skill once on a real input and records it ([references/skill.md](references/skill.md) Step 4.5).
+
+`verify.ts hook` WARNs (non-blocking) when no hook manifest names a top-level hook (Claude Code `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Antigravity `.agents/hooks.json`). It says nothing about what fires a check under `.agents/checks/`: a check that must block, and meets the admission rule in [references/hook.md](references/hook.md) Step 5, is a close gate in `.agents/skills/close/scripts/land.ts`. `/author` writes the check and its test.
 
 ## register
 
 Meaningful for exactly one type — **hook** — because hooks are the only artifact that needs explicit wiring to fire:
 
 - **skill** — none; auto-discovered from `.agents/skills/<name>/SKILL.md`.
-- **hook** — a PreToolUse/PostToolUse hook is wired per [references/hook.md](references/hook.md) Step 5: a matcher block in each harness's hook manifest, its command running the workbench's copy by absolute path; `verify.ts hook` WARNs (non-blocking) while none names it. A check under `.agents/checks/` is not wired here: one that must block becomes a close gate in `.agents/skills/close/scripts/land.ts`.
+- **hook** — a PreToolUse/PostToolUse hook is wired per [references/hook.md](references/hook.md) Step 5: a matcher block in each harness's hook manifest, its command running the workbench's copy by absolute path; `verify.ts hook` WARNs (non-blocking) while none names it. A check under `.agents/checks/` is not wired here: one that must block, and meets the admission rule there, becomes a close gate in `.agents/skills/close/scripts/land.ts`.
 - **agent** — none; auto-discovered from `.agents/agents/<name>.md` through the `~/.claude/agents` home link.
 - **output-style** — NOT auto-selected by existing. To make it the default set `outputStyle` in `.agents/claude-user-settings.json` (`~/.claude/settings.json`, the user default; never `.agents/hooks/claude-hooks.json`); to carry it into subagents add the agent types to the fail-closed allowlist of a `SubagentStart` hook in `.agents/hooks/`.
 
@@ -228,4 +263,4 @@ Meaningful for exactly one type — **hook** — because hooks are the only arti
 | `scaffold.ts` exits 1 "exists" | artifact already at the surface path | Pick a new name — never overwrites. |
 | `verify.ts` non-zero | conformance backstop failed | Read the stderr, fix at source, re-run. Never exclude. |
 | `verify.ts hook` WARNs "not wired" | no hook manifest names a top-level hook | Wire it per references/hook.md Step 5, or accept that it will never fire. |
-| A check under `.agents/checks/` never runs | no close gate calls it | Add it to `.agents/skills/close/scripts/land.ts` as a gate with a change predicate; run it by hand until then. |
+| A check under `.agents/checks/` never runs | no close gate calls it | Often right: a close keeps a check only when it meets the admission rule in references/hook.md Step 5. One that qualifies becomes a gate in `.agents/skills/close/scripts/land.ts` with a change predicate. Otherwise say where it is documented that it runs by hand, or delete it when it guards nothing. |

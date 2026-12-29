@@ -50,6 +50,8 @@ import { fileURLToPath } from "node:url";
 // node:sqlite through a child Node that has it (tests/sqlite-child.ts): on
 // Node 22.5–22.12 it loads only behind a flag this suite cannot give itself.
 import { DatabaseSync } from "../close/scripts/tests/sqlite-child.ts";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
+import { pastCeilingApproval } from "./code-review.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REVIEW = join(SCRIPT_DIR, "code-review.ts");
@@ -78,6 +80,12 @@ function exe(path: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
+// A path as one bash word, whatever the temp folder's name holds (a space, an
+// apostrophe): every path a stub's source names goes through this.
+function shq(s: string): string {
+  return `'${s.replaceAll("'", "'\\''")}'`;
+}
+
 // Model resolution reads a vendor's live catalog; these cases stub the vendor,
 // so they stub the resolver too (POLICY_CHAIN_RESOLVER, policy-chain.ts). It
 // resolves the fixture families the way a real catalog would and
@@ -98,7 +106,7 @@ esac
 // the reviewer SAW reads the dump.
 const SEEN = `${TMP}/seen.txt`;
 const STUB = `${TMP}/dump-prompt.sh`;
-exe(STUB, `#!/usr/bin/env bash\ncat > "${SEEN}"\necho NO_FINDINGS\n`);
+exe(STUB, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\necho NO_FINDINGS\n`);
 
 const BASE_ENV: NodeJS.ProcessEnv = {
   ...process.env,
@@ -140,7 +148,7 @@ function review(args: string[], env: NodeJS.ProcessEnv, cwd?: string): Result {
     encoding: "utf8",
     env,
     cwd,
-    timeout: 120_000,
+    timeout: CHILD_LIMIT_MS,
     maxBuffer: 1 << 26,
   });
   return { rc: r.status, out: r.stdout, err: r.stderr };
@@ -160,6 +168,100 @@ test("original-author exclusion reaches the executable review and missing proven
   assert.match(refused.err, /original-author provenance/);
   writeFileSync(SEEN, "");
 });
+
+test("a requested Grok review uses the existing round and records Grok in the result", () => {
+  const reply = "BEGIN_REVIEW_V1\n" + JSON.stringify({ findings: "NO_FINDINGS", coverage: [] }) + "\nEND_REVIEW_V1";
+  const answer = join(TMP, "requested-review-answer.sh");
+  exe(answer, `#!/usr/bin/env bash\nprintf '%s\\n' ${shq(reply)}\n`);
+  const result = join(TMP, "requested-review-result.json");
+  const env = {
+    ...BASE_ENV,
+    CODEX_REVIEW_REPO: REPO,
+    POLICY_JSON: POLICY,
+    CODE_REVIEW_LOOP_ID: "requested-review-rounds",
+    CODE_REVIEW_ROUND_STATE_DIR: join(TMP, "requested-review-rounds"),
+    CODE_REVIEW_VENDOR: "grok",
+    CODE_REVIEW_RESULT_FILE: result,
+    CODEX_BIN: answer,
+    GROK_BIN: answer,
+  };
+  // A full review needs a diff. Use an edit so retrying the same range spends
+  // the same ordinary allowance.
+  appendFileSync(join(REPO, "alpha.txt"), "requested reviewer\n");
+  try {
+    for (const _ of upTo(1, MAX)) {
+      const r = review(["HEAD", "HEAD"], env);
+      assert.equal(r.rc, 0, r.err);
+      assert.match(r.err, /answered: grok\//);
+      assert.match(JSON.parse(readFileSync(result, "utf8")).vendor, /^grok\//);
+    }
+    const spent = review(["HEAD", "HEAD"], env);
+    assert.equal(spent.rc, 5, spent.err);
+    assert.doesNotMatch(spent.err, /answered:/);
+  } finally {
+    g("checkout", "--", "alpha.txt");
+  }
+});
+
+test("a requested review refuses an author, an off-policy vendor, and a simultaneous override", () => {
+  const fixture = join(SCRIPT_DIR, "tests/fixtures/planted-bugs");
+  const mark = join(TMP, "ineligible-reviewer-ran.txt");
+  const caller = join(TMP, "ineligible-reviewer.sh");
+  exe(caller, `#!/usr/bin/env bash\ntouch ${shq(mark)}\necho NO_FINDINGS\n`);
+  const env = { ...BASE_ENV, POLICY_JSON: POLICY, CODEX_BIN: caller, GROK_BIN: caller, CLAUDE_BIN: caller };
+  for (const [flags, diagnostic] of [
+    [{ CODE_REVIEW_VENDOR: "grok", POLICY_CHAIN_AUTHOR_VENDORS: "grok" }, /requested reviewer "grok" is not eligible/],
+    [{ CODE_REVIEW_VENDOR: "gemini" }, /requested reviewer "gemini" is not eligible/],
+    [
+      { CODE_REVIEW_VENDOR: "grok", CODE_REVIEW_REVIEWER_OVERRIDE_BY: '"override: use claude" — Robin, 2026-11-19' },
+      /CODE_REVIEW_VENDOR cannot be combined with CODE_REVIEW_REVIEWER_OVERRIDE_BY/,
+    ],
+  ] as const) {
+    const r = review(["--fixture", fixture], { ...env, ...flags });
+    assert.equal(r.rc, 2, r.err);
+    assert.match(r.err, diagnostic);
+    assert.equal(existsSync(mark), false);
+  }
+});
+
+test("an unavailable requested Grok review does not silently use an eligible Codex slot", () => {
+  const fixture = join(SCRIPT_DIR, "tests/fixtures/planted-bugs");
+  const r = review(["--fixture", fixture], {
+    ...BASE_ENV,
+    POLICY_JSON: POLICY,
+    CODE_REVIEW_VENDOR: "grok",
+    CODEX_BIN: STUB,
+    GROK_BIN: join(TMP, "missing-grok"),
+  });
+  assert.equal(r.rc, 1, r.err);
+  assert.doesNotMatch(r.err, /answered:/);
+});
+
+test("code review gives each reviewer 45 minutes by default and honors explicit timeout overrides", () => {
+  const fixture = join(SCRIPT_DIR, "tests/fixtures/planted-bugs");
+  const budgetFile = join(TMP, "review-slot-timeout.txt");
+  const reviewer = join(TMP, "record-review-timeout.sh");
+  exe(
+    reviewer,
+    `#!/usr/bin/env bash\nprintf '%s' "$POLICY_CHAIN_SLOT_TIMEOUT_S" > ${shq(budgetFile)}\necho NO_FINDINGS\n`,
+  );
+  const env = { ...BASE_ENV, POLICY_JSON: POLICY, CODEX_BIN: reviewer };
+  for (const [slotTimeout, legacyTimeout, expected] of [
+    ["", "", "2700"],
+    ["invalid", "", "2700"],
+    ["1e308", "", "2700"],
+    ["", "60", "60"],
+    ["90", "60", "90"],
+  ]) {
+    const r = review(["--fixture", fixture], {
+      ...env,
+      POLICY_CHAIN_SLOT_TIMEOUT_S: slotTimeout,
+      CODEX_REVIEW_TIMEOUT_S: legacyTimeout,
+    });
+    assert.equal(r.rc, 0, r.err);
+    assert.equal(readFileSync(budgetFile, "utf8"), expected);
+  }
+});
 // Each call is its own fix loop, with its own round state in this suite's
 // scratch dir. A repeated full review of one owner spends a round
 // (it no longer resets the loop), so cases that only look at WHICH BYTES reach
@@ -169,9 +271,14 @@ let LOOP = 0;
 // The shipped ceiling as the program states it — read from its text, never
 // imported — and the lowered one BASE_ENV sets for every other loop here.
 const SHIPPED = Number(
-  /^const MAX_ROUNDS = (\d+);$/m.exec(readFileSync(new URL("./code-review.ts", import.meta.url), "utf8"))?.[1],
+  /^export const MAX_ROUNDS = (\d+);$/m.exec(
+    readFileSync(new URL("../implement-audit/scripts/audit-dedupe.ts", import.meta.url), "utf8"),
+  )?.[1],
 );
-assert.ok(SHIPPED >= 3, "code-review.ts states a MAX_ROUNDS ceiling of at least three: a first review and two repair rounds");
+assert.ok(
+  SHIPPED >= 3,
+  "audit-dedupe.ts states a MAX_ROUNDS ceiling of at least three: a first review and two repair rounds",
+);
 const MAX = SHIPPED;
 /** Round numbers a..b, inclusive. */
 const upTo = (a: number, b: number): number[] => Array.from({ length: b - a + 1 }, (_, i) => a + i);
@@ -187,8 +294,10 @@ function runReview(args: string[], extra: NodeJS.ProcessEnv = {}): Result {
     ...extra,
   });
 }
+// The thread a test's rounds run in, when one sets it (the closing rounds' test).
+let THREAD_ENV: NodeJS.ProcessEnv = {};
 function snapshot(): string {
-  return review(["--snapshot"], { ...BASE_ENV, CODEX_REVIEW_REPO: REPO }).out.replace(/\n+$/, "");
+  return review(["--snapshot"], { ...BASE_ENV, CODEX_REVIEW_REPO: REPO, ...THREAD_ENV }).out.replace(/\n+$/, "");
 }
 const seen = (): string => (existsSync(SEEN) ? readFileSync(SEEN, "utf8").replace(/\n+$/, "") : "");
 
@@ -218,7 +327,7 @@ test("T3 identity enforces the review ceiling and isolates another thread withou
   writeFileSync(SEEN, "");
 });
 
-test("fresh T3 review children share only their declared audit owner's round budget", () => {
+test("executing threads that differ share only their declared audit owner's round budget", () => {
   const base = {
     ...BASE_ENV,
     CODEX_REVIEW_REPO: REPO,
@@ -244,7 +353,7 @@ test("fresh T3 review children share only their declared audit owner's round bud
   writeFileSync(SEEN, "");
 });
 
-test("T3 child composition requires explicit writer and owner before spending a round, and binds issued snapshots", () => {
+test("a T3 review run by a thread other than the writer requires explicit writer and owner before spending a round, and binds issued snapshots", () => {
   const home = join(TMP, "composition-t3");
   mkdirSync(join(home, "userdata"), { recursive: true });
   const db = new DatabaseSync(join(home, "userdata/statev2.sqlite"));
@@ -365,6 +474,28 @@ test("--snapshot", () => {
   lacks("snapshot honors .gitignore", "ignored/junk.txt", TREE_FILES);
 });
 
+// A merge driver running while a review is taken leaves git's own scratch files
+// at the root; they are gone by the close.
+test("git's merge scratch files reach neither the snapshot nor the reviewer", () => {
+  const SCRATCH_FILE = `${REPO}/.merge_file_67RGsD`;
+  const REAL_FILE = `${REPO}/.merge_file_67RGsD.ts`;
+  writeFileSync(REAL_FILE, "a real new file's text\n");
+  try {
+    const without = snapshot();
+    writeFileSync(SCRATCH_FILE, "git's scratch text\n");
+    eq("the snapshot is the tree it prints without one", without, snapshot());
+    const r = runReview(["HEAD", "HEAD"]);
+    rcIs("the full review runs", 0, r.rc);
+    has("the real untracked file is reviewed", "a real new file's text", seen());
+    lacks("the scratch file is not", "git's scratch text", seen());
+  } finally {
+    rmSync(SCRATCH_FILE, { force: true });
+    rmSync(REAL_FILE, { force: true });
+    // The next case reads this file to show no reviewer was called.
+    writeFileSync(SEEN, "");
+  }
+});
+
 test("--since: the converged case, and the delta only", () => {
   let r = runReview(["--since", SNAP_UNTRACKED]);
   rcIs("--since with nothing changed exits 4 (converged)", 4, r.rc);
@@ -381,7 +512,11 @@ test("--since: the converged case, and the delta only", () => {
   lacks("the untouched file does NOT reach the reviewer", "beta two", SEEN_TEXT);
   has("the reviewer is told this is a follow-up round", "FOLLOW-UP ROUND", SEEN_TEXT);
   has("the follow-up asks for bugs the repairs cause or expose", "Report any bug these repairs cause", SEEN_TEXT);
-  has("a break in an untouched caller is reported with its cause", 'with "caused by <the changed file:line>"', SEEN_TEXT);
+  has(
+    "a break in an untouched caller is reported with its cause",
+    'with "caused by <the changed file:line>"',
+    SEEN_TEXT,
+  );
   lacks("and drops the test-strength hunt", "9. Claims against failure", SEEN_TEXT);
   // AGENTS.md § Standards names no validation library; neither may the reviewer.
   lacks("the conventions do not demand Zod", "Zod", SEEN_TEXT);
@@ -412,7 +547,7 @@ test("a git read that FAILS is not 'nothing changed'", () => {
 for a in "$@"; do
   if [ "$a" = "\${FAKE_GIT_FAIL:-}" ]; then echo "fatal: simulated $a failure" >&2; exit 128; fi
 done
-exec "${realgit}" "$@"
+exec ${shq(realgit)} "$@"
 `,
   );
   const PATHX = `${fakegit}:${process.env.PATH ?? ""}`;
@@ -430,8 +565,8 @@ exec "${realgit}" "$@"
   exe(
     `${fakegit}/git`,
     `#!/usr/bin/env bash
-if [ "$*" = "\${FAKE_GIT_FAIL_ARGV:-}" ]; then echo "fatal: simulated failure" >&2; exit 128; fi
-exec "${realgit}" "$@"
+if [ "$*" = "\${FAKE_GIT_FAIL_ARGV:-}" ] || [[ -n "\${FAKE_GIT_FAIL_PART:-}" && " $* " == *" $FAKE_GIT_FAIL_PART "* ]]; then echo "fatal: simulated failure" >&2; exit 128; fi
+exec ${shq(realgit)} "$@"
 `,
   );
   writeFileSync(`${REPO}/pack-probe.ts`, "export const packProbe = 1\n");
@@ -447,14 +582,14 @@ exec "${realgit}" "$@"
   // converged (exit 4) over an edit the snapshot never staged.
   const SNAP_ADD = snapshot();
   appendFileSync(`${REPO}/pack-probe.ts`, "export const afterAddFail = 1\n");
-  r = runReview(["--since", SNAP_ADD], { PATH: PATHX, FAKE_GIT_FAIL_ARGV: "add -A" });
+  r = runReview(["--since", SNAP_ADD], { PATH: PATHX, FAKE_GIT_FAIL_PART: "add -A" });
   rcIs("a failed git add in the --since snapshot is exit 2, not converged", 2, r.rc);
   has("…and says the snapshot failed", "could not snapshot the working tree", r.err);
   const snapFail = review(["--snapshot"], {
     ...BASE_ENV,
     CODEX_REVIEW_REPO: REPO,
     PATH: PATHX,
-    FAKE_GIT_FAIL_ARGV: "add -A",
+    FAKE_GIT_FAIL_PART: "add -A",
   });
   rcIs("a failed git add in --snapshot is exit 2", 2, snapFail.rc);
 });
@@ -500,6 +635,7 @@ function ceilReview(snap: string, sid = "ceiling-test", extra: string[] = []): R
     POLICY_JSON: POLICY,
     CODEX_BIN: STUB,
     GROK_BIN: STUB,
+    ...THREAD_ENV,
   });
 }
 // Each round needs a real edit, or the converged exit fires before the ceiling.
@@ -516,7 +652,7 @@ test("the round ceiling", () => {
   has("the last allowed round says it is the last", `round ${MAX} of at most ${MAX}`, CEIL_ERR);
   rcIs(`round ${MAX + 1} is refused`, 5, ceilRound(MAX + 1));
   has("the refusal names the reason", "re-opens ground", CEIL_ERR);
-  has("the refusal says what to do instead", "what is still open", CEIL_ERR);
+  has("the refusal says what to do instead", "the next step is the one final review", CEIL_ERR);
 
   // A refused round must not have spent the call it was refusing.
   writeFileSync(SEEN, "");
@@ -598,44 +734,134 @@ test("the shipped ceiling is MAX_ROUNDS, and the override cannot raise it", () =
   rmSync(CEIL_STATE, { recursive: true, force: true });
 });
 
+/** Follow the step a held last review prints: register <repo> to the thread the
+ *  close answers for (the one the step names, else the session's own), as
+ *  write-root.sh does, and run the close's checks there. Returns the thread's
+ *  folder: a test removes it at its end, or the repo stays that thread's. */
+function passCloseChecks(held: Result, repo: string, session: NodeJS.ProcessEnv): string {
+  has("the held round names the step", "verify.ts --before-review", held.err);
+  const named = /WORKBENCH_THREAD_ID=(\S+)/.exec(held.err)?.[1];
+  const env = named === undefined ? session : { ...session, WORKBENCH_THREAD_ID: named };
+  const close = (script: string, arg: string) =>
+    spawnSync(process.execPath, ["--experimental-strip-types", join(SCRIPT_DIR, "../close/scripts", script), arg], {
+      encoding: "utf8",
+      env,
+      cwd: repo,
+      timeout: CHILD_LIMIT_MS,
+    });
+  const id = close("thread.ts", "--id");
+  rcIs(`the close has a thread (${id.stderr})`, 0, id.status);
+  const ledger = join(TMP, ".cache/workbench/threads", id.stdout.trim());
+  mkdirSync(ledger, { recursive: true });
+  writeFileSync(join(ledger, "worktrees"), `${repo}\t${repo}\tmain\n`);
+  const v = close("verify.ts", "--before-review");
+  rcIs(`the close's checks pass on this content (${v.stdout}${v.stderr})`, 0, v.status);
+  return ledger;
+}
+
 // ── The user's approval past the ceiling ────────────────────────────────
 test("past the ceiling, a round runs only on the user's dated approval, and each is recorded", () => {
   rmSync(CEIL_STATE, { recursive: true, force: true });
   for (const n of upTo(2, MAX)) ceilRound(n);
-  const withWords = (words: string, n: string): Result => {
-    const snap = snapshot();
-    appendFileSync(`${REPO}/alpha.txt`, `approved ${n} edit\n`);
-    return review(["--since", snap], {
+  const run = (tree: string, words: string, vendor = STUB): Result =>
+    review(["--since", tree], {
       ...BASE_ENV,
       CODE_REVIEW_PAST_CEILING_BY: words,
       CODE_REVIEW_ROUND_STATE_DIR: CEIL_STATE,
       CLAUDE_CODE_SESSION_ID: "ceiling-test",
       CODEX_REVIEW_REPO: REPO,
       POLICY_JSON: POLICY,
-      CODEX_BIN: STUB,
-      GROK_BIN: STUB,
+      CODEX_BIN: vendor,
+      GROK_BIN: vendor,
     });
+  const withWords = (words: string, n: string): Result => {
+    const tree = snapshot();
+    appendFileSync(`${REPO}/alpha.txt`, `approved ${n} edit\n`);
+    return run(tree, words);
   };
   rcIs("words with no date or name are no approval", 5, withWords("sure, go ahead", "vague").rc);
   const land = withWords(`"Land the session now!!!" — Robin, 2026-11-20`, "land");
   rcIs("the user's words asking to land are no approval for another round", 5, land.rc);
-  has("and the refusal points at the close's override", "CLOSE_REVIEW_OVERRIDDEN_BY", land.err);
+  has("the ordinary limit remains in force", "Refusing round", land.err);
   rcIs(
     "nor are words asking to close",
     5,
     withWords(`"That's fine. Close this out!!" — Robin, 2026-11-05`, "close").rc,
   );
-  const ok = withWords(`"1" (one more review of the two fixes, then land) — Robin, 2026-11-05`, "approved");
+  const words = `"OK, one more review of the two fixes." — Robin, 2026-11-05`;
+  const tree = snapshot();
+  appendFileSync(`${REPO}/alpha.txt`, "approved edit\n");
+  const timeout = join(TMP, "approved-review-timeout.sh");
+  exe(timeout, "#!/usr/bin/env bash\ncat >/dev/null\nexit 124\n");
+  const spent = rounds(CEIL_STATE);
+  // Outside T3 a session has a close of its own, whose checks come first.
+  const held = run(tree, words, timeout);
+  rcIs("the approved review waits for the close's checks", 5, held.rc);
+  passCloseChecks(held, REPO, { ...BASE_ENV, CLAUDE_CODE_SESSION_ID: "ceiling-test" });
+  const interrupted = run(tree, words, timeout);
+  rcIs("the approved review timed out", 124, interrupted.rc);
+  has("the failure identifies the timeout", "ended on a timeout", interrupted.err);
+  eq("a timeout leaves the round counter unchanged", spent, rounds(CEIL_STATE));
+  eq("no approval is spent on the timeout", 0, readdirSync(CEIL_STATE).filter((x) => x.endsWith(".authorized")).length);
+  const ok = run(tree, words);
   rcIs("the user's dated approval lets the round past the ceiling run", 0, ok.rc);
   has("the run says it was authorized and by what", "past the round-", ok.err);
   const files = readdirSync(CEIL_STATE).filter((x) => x.endsWith(".authorized"));
-  eq("one approval record beside the counter", 1, files.length);
+  eq("one approval record beside the counter after the retry", 1, files.length);
   has(
     "the record quotes the user's words",
     "one more review of the two fixes",
     readFileSync(join(CEIL_STATE, files[0] as string), "utf8"),
   );
+  const more = `"Yes, fix those and run another review." — Robin, 2026-11-26`;
+  const next = snapshot();
+  appendFileSync(`${REPO}/alpha.txt`, "approved another edit\n");
+  const ledger = passCloseChecks(run(next, more), REPO, { ...BASE_ENV, CLAUDE_CODE_SESSION_ID: "ceiling-test" });
+  rcIs("an explicit request for another repair review is also allowed", 0, run(next, more).rc);
+  rmSync(ledger, { recursive: true, force: true });
   rmSync(CEIL_STATE, { recursive: true, force: true });
+});
+
+// A repeated full review the user approves past the ceiling has no review after
+// it, so it waits for the close's checks on its content too.
+test("a full review approved past the ceiling waits for the close's checks", () => {
+  // A T3 id as write-root.sh keeps it, unsanitized (write-root.test.ts).
+  const tid = "mcp:ffffffff-1111-2222-3333-131813181320";
+  const ledger = join(TMP, ".cache/workbench/threads", tid);
+  mkdirSync(ledger, { recursive: true });
+  writeFileSync(join(ledger, "worktrees"), `${REPO}\t${REPO}\tmain\n`);
+  const env = {
+    ...BASE_ENV,
+    WORKBENCH_THREAD_ID: tid,
+    CODEX_REVIEW_REPO: REPO,
+    POLICY_JSON: POLICY,
+    CODE_REVIEW_LOOP_ID: tid,
+    CODE_REVIEW_ROUND_STATE_DIR: join(TMP, "full-past-ceiling-rounds"),
+    CODEX_BIN: STUB,
+    GROK_BIN: STUB,
+  };
+  appendFileSync(join(REPO, "alpha.txt"), "full review past the ceiling\n");
+  try {
+    for (const _ of upTo(1, MAX)) rcIs("a full review within the allowance runs", 0, review(["HEAD", "HEAD"], env).rc);
+    const words = { CODE_REVIEW_PAST_CEILING_BY: `"Yes, review it once more." — Robin, 2026-12-21` };
+    writeFileSync(SEEN, "");
+    const held = review(["HEAD", "HEAD"], { ...env, ...words });
+    rcIs("the approved full review waits for the close's checks", 5, held.rc);
+    has("and says why", "no review follows a round past the ceiling", held.err);
+    eq("a held review spends no vendor call", "", seen());
+    const v = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", join(SCRIPT_DIR, "../close/scripts/verify.ts"), "--before-review"],
+      { encoding: "utf8", env, cwd: REPO, timeout: CHILD_LIMIT_MS },
+    );
+    rcIs(`the close's checks pass (${v.stdout}${v.stderr})`, 0, v.status);
+    const ran = review(["HEAD", "HEAD"], { ...env, ...words });
+    rcIs("then the approved full review runs", 0, ran.rc);
+    has("and records the approval", "past the round-", ran.err);
+  } finally {
+    g("checkout", "--", "alpha.txt");
+    rmSync(ledger, { recursive: true, force: true });
+  }
 });
 
 // ── One final review past the ceiling ─────────────────────────────────
@@ -668,6 +894,306 @@ test("past the ceiling, --final reviews the outstanding fixes exactly once", () 
   rcIs("a second final review is refused", 5, again.rc);
   has("and says why", "final review already ran", again.err);
   eq("a refused final review spends no vendor call", "", seen());
+});
+
+// ── Closing rounds ──
+// A build that may land only on a review that finds nothing new waits on the
+// user: reviewers find about one a round. A receipt round after the final review rechecks the bugs
+// already found, holds a new one only when the repairs broke it, and stops
+// after three.
+test("after the final review, a receipt round is a closing round that holds only regressions", () => {
+  rmSync(CEIL_STATE, { recursive: true, force: true });
+  // Every round runs in one thread whose ledger holds the scratch repo, so the
+  // last closing round can ask the close's checks about it.
+  const VTID = "ffffffff-1111-2222-3333-131813181318";
+  const ledger = join(TMP, ".cache/workbench/threads", VTID);
+  mkdirSync(ledger, { recursive: true });
+  writeFileSync(join(ledger, "worktrees"), `${REPO}\t${REPO}\tmain\n`);
+  THREAD_ENV = { WORKBENCH_THREAD_ID: VTID };
+  for (const n of upTo(2, MAX)) ceilRound(n);
+  rcIs("the final review runs", 0, finalRound("closing").rc);
+  rcIs("a round with no receipt after the final review is still refused", 5, ceilRound("closing-plain"));
+  const OPEN = "[must-fix] alpha.txt:1: drops the total — witness: 3 rows → 2";
+  const REG = "[must-fix] alpha.txt:2 REGRESSION: 2 rows gave 2 before these repairs and now gives 0";
+  const NEW = "[must-fix] alpha.txt:3: a rare layout is skipped — witness: an empty row → skipped";
+  const AWAY = "[must-fix] beta.txt:4 REGRESSION: worked before and now fails";
+  const DOT = "[must-fix] ./alpha.txt:5: REGRESSION: 1 row gave 1 before these repairs and now gives 0";
+  const QUOTED = "[must-fix] alpha.txt:6: silently drops existing REGRESSION: records — witness: old report → empty";
+  const NIT = "[nit] alpha.txt:7: spell out the heading";
+  // A break in a caller nobody edited, which this round's repair caused.
+  const CALLER =
+    "[must-fix] gamma.txt:4 REGRESSION: 2 rows gave 2 before these repairs and now gives 0, caused by alpha.txt:2";
+  const CALLER_AWAY = "[must-fix] gamma.txt:5 REGRESSION: worked before and now fails, caused by beta.txt:4";
+  const closing = (name: string, findings: string, extra: NodeJS.ProcessEnv = {}, since?: string): Result => {
+    const items = `${TMP}/cl-${name}.json`;
+    writeFileSync(items, JSON.stringify({ items: [{ id: "E1", text: "e" }], openFindings: [OPEN] }));
+    let snap = since;
+    if (snap === undefined) {
+      snap = snapshot();
+      appendFileSync(`${REPO}/alpha.txt`, `closing ${name} edit\n`);
+    }
+    const frame = JSON.stringify({
+      findings,
+      coverage: [{ id: "E1", status: "checked", evidence: ["r"] }],
+      verdicts: [{ id: fid(OPEN), verdict: "fixed", evidence: "3 rows → 3 in the new test" }],
+    });
+    writeFileSync(`${TMP}/cl-${name}.frame`, `BEGIN_REVIEW_V1\n${frame}\nEND_REVIEW_V1\n`);
+    const stub = `${TMP}/cl-${name}.sh`;
+    exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(`${TMP}/cl-${name}.frame`)}\n`);
+    return review(["--since", snap], {
+      ...BASE_ENV,
+      CODE_REVIEW_ROUND_STATE_DIR: CEIL_STATE,
+      CLAUDE_CODE_SESSION_ID: "ceiling-test",
+      CODEX_REVIEW_REPO: REPO,
+      POLICY_JSON: POLICY,
+      CODEX_BIN: stub,
+      GROK_BIN: stub,
+      CODE_REVIEW_RESULT_FILE: `${TMP}/cl-${name}-result.json`,
+      CODE_REVIEW_COVERAGE_FILE: items,
+      ...THREAD_ENV,
+      ...extra,
+    });
+  };
+  // An approval for one more round left in the environment does not turn a
+  // closing round back into an open-ended review.
+  const one = closing("one", [REG, NEW, AWAY, DOT, QUOTED, NIT, CALLER, CALLER_AWAY].join("\n"), {
+    CODE_REVIEW_PAST_CEILING_BY: `"OK, one more review of the two fixes." — Robin, 2026-11-05`,
+  });
+  rcIs("the first closing round runs", 0, one.rc);
+  has("the reviewer is told it only rechecks", "THIS IS A CLOSING ROUND", seen());
+  has("and is shown the bug already found", `${fid(OPEN)}  ${OPEN}`, seen());
+  has("the run names the closing round", "closing round 1 of at most 3", one.err);
+  const res = JSON.parse(readFileSync(`${TMP}/cl-one-result.json`, "utf8"));
+  eq(
+    "a regression in a changed file, or in an untouched caller it says a changed file caused, holds the change, however its path is spelled; a nit stays a nit",
+    JSON.stringify([REG, DOT, NIT, CALLER]),
+    JSON.stringify(res.findings),
+  );
+  eq(
+    "a new bug the repairs did not cause, one outside this round's files or caused by one, or one quoting the marker mid-text is late",
+    JSON.stringify([NEW, AWAY, QUOTED, CALLER_AWAY]),
+    JSON.stringify(res.late),
+  );
+  rcIs("the second closing round runs", 0, closing("two", "NO_FINDINGS").rc);
+  // The last closing round runs only on content the close's checks passed: a
+  // test failure met at the close comes after the last review.
+  const three = snapshot();
+  appendFileSync(`${REPO}/alpha.txt`, "closing three edit\n");
+  writeFileSync(SEEN, "");
+  const held = closing("three", "NO_FINDINGS", {}, three);
+  rcIs("the last closing round waits for the close's checks", 5, held.rc);
+  has("and says why", "the close's checks have not passed on this content", held.err);
+  has("and names the run that clears it", "verify.ts --before-review", held.err);
+  eq("a held round spends no vendor call", "", seen());
+  const verified = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", join(SCRIPT_DIR, "../close/scripts/verify.ts"), "--before-review"],
+    { encoding: "utf8", env: { ...BASE_ENV, ...THREAD_ENV }, cwd: REPO, timeout: CHILD_LIMIT_MS },
+  );
+  rcIs(`the close's checks pass on this content (${verified.stdout}${verified.stderr})`, 0, verified.status);
+  const last = closing("three", "NO_FINDINGS", {}, three);
+  rcIs("then the third closing round runs", 0, last.rc);
+  has("and it is still round 3: the held try spent nothing", "closing round 3 of at most 3", last.err);
+  has("the last closing round says no review is left for a fix", "no review is left for a fix", seen());
+  writeFileSync(SEEN, "");
+  const four = closing("four", "NO_FINDINGS");
+  rcIs("a fourth closing round is refused", 5, four.rc);
+  has("and says the closing rounds are spent", "closing rounds are spent", four.err);
+  eq("a refused closing round spends no vendor call", "", seen());
+  // A round the user approves past the ceiling has no review after it either.
+  const words = { CODE_REVIEW_PAST_CEILING_BY: `"OK, one more review of the test fix." — Robin, 2026-12-21` };
+  const past = snapshot();
+  appendFileSync(`${REPO}/alpha.txt`, "past the ceiling edit\n");
+  const heldPast = closing("past", "NO_FINDINGS", words, past);
+  rcIs("the approved round waits for the close's checks", 5, heldPast.rc);
+  has("and says which round", "no review follows a round past the ceiling", heldPast.err);
+  eq("a held approved round spends no vendor call", "", seen());
+  const again = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", join(SCRIPT_DIR, "../close/scripts/verify.ts"), "--before-review"],
+    { encoding: "utf8", env: { ...BASE_ENV, ...THREAD_ENV }, cwd: REPO, timeout: CHILD_LIMIT_MS },
+  );
+  rcIs(`the close's checks pass on this content (${again.stdout}${again.stderr})`, 0, again.status);
+  const ran = closing("past", "NO_FINDINGS", words, past);
+  rcIs("then the approved round runs", 0, ran.rc);
+  has("and records the approval", "past the round-", ran.err);
+  rmSync(CEIL_STATE, { recursive: true, force: true });
+  rmSync(ledger, { recursive: true, force: true });
+  THREAD_ENV = {};
+});
+
+// ── A merge loop ends like a build loop ──
+// Without closing rounds of its own, a merge review's last should-fix, its fix
+// and test ready, could be closed only by the user's approval past the ceiling.
+test("a merge loop's final review is followed by closing rounds, then prove", () => {
+  const sid = "merge-closing";
+  const dir = `${TMP}/merge-closing-rounds`;
+  rmSync(`${dir}-merge`, { recursive: true, force: true });
+  const stateFile = join(TMP, ".cache/workbench/threads", sid, "review.json");
+  mkdirSync(dirname(stateFile), { recursive: true });
+  // An open integration for this repo, its attempt open, as audit-dedupe.ts begin leaves it.
+  const receipt = {
+    status: "incomplete",
+    mode: "since",
+    bucket: "merge",
+    tree: "0".repeat(40),
+    base: "HEAD",
+    scope: "",
+    startedAt: "2026-11-29T00:00:00Z",
+    block: null,
+    covered: {},
+    requiredItems: [],
+  };
+  const rs = {
+    required: true,
+    base: "HEAD",
+    scope: "",
+    report: null,
+    registeredAt: "2026-11-29T00:00:00Z",
+    spendInit: {},
+    integration: { id: "r218", anchor: "0".repeat(40), merge: "1".repeat(40), complete: false },
+    receipt,
+  };
+  writeFileSync(stateFile, JSON.stringify({ version: 1, owner: sid, repos: { [realpathSync(REPO)]: rs } }));
+  const items = `${TMP}/merge-closing-items.json`;
+  writeFileSync(items, JSON.stringify({ items: [{ id: "E1", text: "e" }], openFindings: [] }));
+  const frame = `${TMP}/merge-closing.frame`;
+  writeFileSync(
+    frame,
+    `BEGIN_REVIEW_V1\n${JSON.stringify({ findings: "NO_FINDINGS", coverage: [{ id: "E1", status: "checked", evidence: ["r"] }] })}\nEND_REVIEW_V1\n`,
+  );
+  const stub = `${TMP}/merge-closing.sh`;
+  exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(frame)}\n`);
+  const merge = (n: string, extra: string[] = [], withReceipt = false, since?: string): Result => {
+    const snap = since ?? snapshot();
+    if (since === undefined) appendFileSync(`${REPO}/alpha.txt`, `merge ${n} edit\n`);
+    return review(["--since", snap, ...extra], {
+      ...BASE_ENV,
+      CODE_REVIEW_BUCKET: "merge",
+      CODE_REVIEW_ROUND_STATE_DIR: dir,
+      CLAUDE_CODE_SESSION_ID: sid,
+      CODEX_REVIEW_REPO: REPO,
+      POLICY_JSON: POLICY,
+      CODEX_BIN: withReceipt ? stub : STUB,
+      GROK_BIN: withReceipt ? stub : STUB,
+      ...(withReceipt
+        ? { CODE_REVIEW_RESULT_FILE: `${TMP}/merge-closing-${n}.json`, CODE_REVIEW_COVERAGE_FILE: items }
+        : {}),
+    });
+  };
+  for (const n of [1, 2, 3]) {
+    const r = merge(`round ${n}`);
+    rcIs(`merge round ${n} runs`, 0, r.rc);
+    has(`merge round ${n} is counted from one`, `round ${n} of at most 3`, r.err);
+  }
+  const fourth = merge("round 4");
+  rcIs("the round past the ceiling is refused", 5, fourth.rc);
+  has("and names the final review", "--final", fourth.err);
+  rcIs("the merge's final review runs", 0, merge("final", ["--final"]).rc);
+  const plain = merge("no receipt");
+  rcIs("a closing round needs the review receipt", 5, plain.rc);
+  has("and the refusal names the closing round, not spent ones", "closing round 1 of at most 3", plain.err);
+  assert.doesNotMatch(plain.err, /closing rounds are spent/, "no closing round has run");
+  for (const n of [1, 2, 3]) {
+    const snap = snapshot();
+    appendFileSync(`${REPO}/alpha.txt`, `merge closing ${n} edit\n`);
+    let r = merge(`closing ${n}`, [], true, snap);
+    if (n === 3) {
+      // Outside T3 a session has a close of its own, whose checks come first.
+      rcIs("the last one waits for the close's checks", 5, r.rc);
+      passCloseChecks(r, REPO, { ...BASE_ENV, CLAUDE_CODE_SESSION_ID: sid });
+      r = merge(`closing ${n}`, [], true, snap);
+    }
+    rcIs(`merge closing round ${n} runs`, 0, r.rc);
+    has(`merge closing round ${n} says so`, `closing round ${n} of at most 3`, r.err);
+  }
+  writeFileSync(SEEN, "");
+  const spent = merge("closing 4", [], true);
+  rcIs("a fourth merge closing round is refused", 5, spent.rc);
+  has("and says the closing rounds are spent", "closing rounds are spent", spent.err);
+  has("and names prove as the next step", "audit-dedupe.ts prove", spent.err);
+  eq("a refused closing round spends no vendor call", "", seen());
+  const again = merge("final again", ["--final"]);
+  rcIs("a second final review is refused", 5, again.rc);
+  has("and it names prove too", "audit-dedupe.ts prove", again.err);
+  rmSync(`${dir}-merge`, { recursive: true, force: true });
+  rmSync(dirname(stateFile), { recursive: true, force: true });
+});
+
+test("a repeated full review after every closing round names prove, the next step", () => {
+  rmSync(CEIL_STATE, { recursive: true, force: true });
+  for (const n of upTo(2, MAX)) ceilRound(n);
+  rcIs("the final review runs", 0, finalRound("full-after").rc);
+  const key = readdirSync(CEIL_STATE).find((n) => !n.includes(".")) as string;
+  writeFileSync(join(CEIL_STATE, `${key}.closing`), "3\n");
+  const r = review(["HEAD", "HEAD"], {
+    ...BASE_ENV,
+    CODE_REVIEW_ROUND_STATE_DIR: CEIL_STATE,
+    CLAUDE_CODE_SESSION_ID: "ceiling-test",
+    CODEX_REVIEW_REPO: REPO,
+    POLICY_JSON: POLICY,
+    CODEX_BIN: STUB,
+    GROK_BIN: STUB,
+  });
+  rcIs("the repeated full review is refused", 5, r.rc);
+  has("and names prove, not another --final", "audit-dedupe.ts prove", r.err);
+  rmSync(CEIL_STATE, { recursive: true, force: true });
+});
+
+test("an approval is read by its words: every one plain approval or the review's own, and the review named", () => {
+  for (const words of [
+    "Please run the remaining pieces later today.",
+    "Finish the review, then publish",
+    "Yes, fix those and run another review.",
+    "OK, one more review of the two fixes.",
+    "Read the other 6 pieces",
+  ])
+    assert.ok(pastCeilingApproval(`"${words}" — Sam Rivera, 2026-12-28`), words);
+  for (const words of [
+    "Another review would be a waste.",
+    "0 more reviews.",
+    "00 rounds",
+    "Review the budget before more rounds",
+    "OK",
+    "One final review, please.",
+  ])
+    assert.ok(!pastCeilingApproval(`"${words}" — Sam Rivera, 2026-12-28`), words);
+});
+
+test("landing words keep the normal final review available without buying another round", () => {
+  rmSync(CEIL_STATE, { recursive: true, force: true });
+  for (const n of upTo(2, MAX)) ceilRound(n);
+  const tree = snapshot();
+  appendFileSync(`${REPO}/alpha.txt`, "outstanding final fixes\n");
+  const run = (words: string, extra: string[]): Result =>
+    review(["--since", tree, ...extra], {
+      ...BASE_ENV,
+      CODE_REVIEW_PAST_CEILING_BY: words,
+      CODE_REVIEW_ROUND_STATE_DIR: CEIL_STATE,
+      CLAUDE_CODE_SESSION_ID: "ceiling-test",
+      CODEX_REVIEW_REPO: REPO,
+      POLICY_JSON: POLICY,
+      CODEX_BIN: STUB,
+      GROK_BIN: STUB,
+    });
+  const land = `"LAND AND DEPLOY!" — Taylor, 2026-11-23`;
+  const final = `"We need to land this, so make it the final review and set of fixes and land it." — Taylor, 2026-11-24`;
+  writeFileSync(SEEN, "");
+  rcIs("direct landing cannot buy an extra round", 5, run(land, []).rc);
+  eq("direct landing spends no extra vendor call", "", seen());
+  const ordinary = run(final, []);
+  rcIs("a final-review request leaves the ordinary ceiling in place", 5, ordinary.rc);
+  assert.doesNotMatch(ordinary.err, /CLOSE_REVIEW_OVERRIDDEN_BY/);
+  for (const request of ["One final review of the fixes, please.", "One last review, please."]) {
+    rcIs(request, 5, run(`"${request}" — Taylor, 2026-11-26`, []).rc);
+  }
+  eq("requests for the final pass spend no extra vendor call", "", seen());
+  rcIs("the final review still runs under the ordinary allowance", 0, run(land, ["--final"]).rc);
+  has("the request gets the focused final prompt", "FINAL REVIEW", seen());
+  writeFileSync(SEEN, "");
+  rcIs("the same words cannot run a second final review", 5, run(final, ["--final"]).rc);
+  eq("the repeated request spends no vendor call", "", seen());
+  rmSync(CEIL_STATE, { recursive: true, force: true });
 });
 
 // ── One fix loop per repo ─────────────────────────────────────────────
@@ -870,7 +1396,7 @@ writeFileSync(
 function framed(reply: string, extra: NodeJS.ProcessEnv = {}, args = ["HEAD~1", "HEAD"]): Result & { result: string } {
   const stub = `${TMP}/framed-${createHash("sha256").update(reply).digest("hex").slice(0, 8)}.sh`;
   writeFileSync(`${stub}.reply`, reply);
-  exe(stub, `#!/usr/bin/env bash\ncat > "${SEEN}"\ncat "${stub}.reply"\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(`${stub}.reply`)}\n`);
   rmSync(RESULT, { force: true });
   const r = runReview(args, {
     CODEX_BIN: stub,
@@ -905,6 +1431,35 @@ test("receipt mode: findings come only from the findings field", () => {
   rcIs("findings exit 0", 0, r.rc);
   eq("stdout carries exactly the two lines", "[must-fix] a.ts:1: broken — fix — crash\n[nit] tidy\n", r.out);
   eq("the result carries them too", 2, JSON.parse(r.result).findings.length);
+});
+
+test("receipt mode: a primary that empties the temp folder mid-review leaves the backup's verdict recorded", () => {
+  // validate.ts keeps the result file in a folder of its own under the temp
+  // folder; a wipe of that folder during Codex's run took it with the prompt and
+  // the answer, so Grok's verdict was read and then lost writing the result.
+  const dir = `${TMP}/receipt-wipe`;
+  mkdirSync(`${dir}/validate-review-x`, { recursive: true });
+  const result = `${dir}/validate-review-x/result.json`;
+  const wipe = `${TMP}/receipt-wipe-codex.sh`;
+  exe(
+    wipe,
+    `#!/usr/bin/env bash\ncase "$TMPDIR" in ${shq(dir)}) rm -rf "$TMPDIR"/* || exit 98 ;; *) exit 99 ;; esac\necho NO_FINDINGS\n`,
+  );
+  const grok = `${TMP}/receipt-wipe-grok.sh`;
+  writeFileSync(`${grok}.reply`, `${JSON.stringify({ text: frame({ findings: "NO_FINDINGS", coverage: cov }) })}\n`);
+  exe(grok, `#!/usr/bin/env bash\ncat ${shq(`${grok}.reply`)}\n`);
+  const r = runReview(["HEAD~1", "HEAD"], {
+    TMPDIR: dir,
+    CODEX_BIN: wipe,
+    GROK_BIN: grok,
+    CODE_REVIEW_RESULT_FILE: result,
+    CODE_REVIEW_COVERAGE_FILE: ITEMS,
+  });
+  assert.equal(r.rc, 0, r.err);
+  assert.match(r.err, /codex's working files were removed mid-run/);
+  assert.match(r.err, /answered: grok/);
+  assert.ok(existsSync(result), `the result was recorded: ${r.err}`);
+  assert.match(JSON.parse(readFileSync(result, "utf8")).vendor, /^grok\//);
 });
 
 test("receipt mode: Grok's concatenated narration cannot hide a valid final frame", () => {
@@ -1270,7 +1825,7 @@ test("caller-contract.eval.ts --pack-only resolves the scripts from .agents/skil
   const r = spawnSync(
     process.execPath,
     ["--experimental-strip-types", join(SCRIPT_DIR, "evals/caller-contract.eval.ts"), "--pack-only"],
-    { encoding: "utf8", timeout: 120_000 },
+    { encoding: "utf8", timeout: CHILD_LIMIT_MS },
   );
   rcIs("caller-contract.eval.ts --pack-only resolves the scripts from .agents/skills/review/evals/", 0, r.status);
 });
@@ -1343,7 +1898,7 @@ test("receipt mode: a follow-up round is shown the findings still open", () => {
     verdicts: [{ id: fid(OPEN1), verdict: "fixed", evidence: "alpha.txt:1 now right" }],
   });
   writeFileSync(`${TMP}/open.frame`, `BEGIN_REVIEW_V1\n${frame}\nEND_REVIEW_V1\n`);
-  exe(stub, `#!/usr/bin/env bash\ncat > "${SEEN}"\ncat "${TMP}/open.frame"\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(`${TMP}/open.frame`)}\n`);
   const r = runReview(["--since", snap], {
     CODEX_BIN: stub,
     GROK_BIN: stub,
@@ -1384,7 +1939,7 @@ test("receipt mode: findings still open are exempt from the output cap", () => {
   });
   writeFileSync(`${TMP}/cap.frame`, `BEGIN_REVIEW_V1\n${frame}\nEND_REVIEW_V1\n`);
   const stub = `${TMP}/cap-stub.sh`;
-  exe(stub, `#!/usr/bin/env bash\ncat > "${SEEN}"\ncat "${TMP}/cap.frame"\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(`${TMP}/cap.frame`)}\n`);
   const r = runReview(["--since", snap], {
     CODEX_BIN: stub,
     GROK_BIN: stub,
@@ -1406,7 +1961,14 @@ function followUp(
   name: string,
   open: string[],
   findings: string,
-  o: { verdicts?: unknown; changeFiles?: string[]; extra?: NodeJS.ProcessEnv; edit?: boolean } = {},
+  o: {
+    verdicts?: unknown;
+    changeFiles?: string[];
+    otherRepos?: unknown;
+    openElsewhere?: string[];
+    extra?: NodeJS.ProcessEnv;
+    edit?: boolean;
+  } = {},
   // verdicts: "omit" sends a frame with no verdicts key at all.
 ): Result {
   const items = `${TMP}/fu-${name}.json`;
@@ -1416,20 +1978,23 @@ function followUp(
       items: [{ id: "E1", text: "e" }],
       openFindings: open,
       ...(o.changeFiles ? { changeFiles: o.changeFiles } : {}),
+      ...(o.otherRepos ? { otherRepos: o.otherRepos } : {}),
+      ...(o.openElsewhere ? { openElsewhere: o.openElsewhere } : {}),
     }),
   );
   const snap = snapshot();
   if (o.edit !== false) appendFileSync(`${REPO}/alpha.txt`, `follow-up ${name} edit\n`);
   const stub = `${TMP}/fu-${name}.sh`;
   const verdicts =
-    o.verdicts ?? (open.length > 0 ? open.map((f) => ({ id: fid(f), verdict: "open", evidence: "still fails" })) : undefined);
+    o.verdicts ??
+    (open.length > 0 ? open.map((f) => ({ id: fid(f), verdict: "open", evidence: "still fails" })) : undefined);
   const frame = JSON.stringify({
     findings,
     coverage: [{ id: "E1", status: "checked", evidence: ["r"] }],
     ...(verdicts === undefined || verdicts === "omit" ? {} : { verdicts }),
   });
   writeFileSync(`${TMP}/fu-${name}.frame`, `BEGIN_REVIEW_V1\n${frame}\nEND_REVIEW_V1\n`);
-  exe(stub, `#!/usr/bin/env bash\ncat > "${SEEN}"\ncat "${TMP}/fu-${name}.frame"\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(`${TMP}/fu-${name}.frame`)}\n`);
   return runReview(["--since", snap], {
     CODEX_BIN: stub,
     GROK_BIN: stub,
@@ -1442,7 +2007,7 @@ const fuResult = (name: string) => JSON.parse(readFileSync(`${TMP}/fu-${name}-re
 
 // ── How a review's findings are sorted ──
 // A must-fix or should-fix is a bug and holds the change; an [idea] never does
-// and goes to the improvements row, unless it may touch sending, money or
+// and is recorded in the report, unless it may touch sending, money or
 // deleting; a finding outside the build's change is another session's code
 // unless it says how this change causes it.
 test("ideas never hold the change, a held-topic idea does, and a finding outside the change needs its cause", () => {
@@ -1458,7 +2023,11 @@ test("ideas never hold the change, a held-topic idea does, and a finding outside
   const r = followUp("sort", [], lines, { changeFiles: ["alpha.txt", "beta.txt"] });
   rcIs("the round completes", 0, r.rc);
   lacks("an idea is not a finding", "show the count beside the total", r.out);
-  has("an idea about sending is held as a should-fix", "[should-fix] alpha.txt: resend the summary email when it bounces (held:", r.out);
+  has(
+    "an idea about sending is held as a should-fix",
+    "[should-fix] alpha.txt: resend the summary email when it bounces (held:",
+    r.out,
+  );
   lacks("a finding outside the change with no cause is not this change's", "src/untouched.ts:10", r.out);
   has("a break this change causes in an untouched caller holds it", "src/caller.ts:5: double-sends", r.out);
   lacks("a cause outside the change does not count", "src/other.ts:5", r.out);
@@ -1466,10 +2035,18 @@ test("ideas never hold the change, a held-topic idea does, and a finding outside
   has("a nit passes as written", "[nit] src/untouched.ts:3", r.out);
   has("the note is named on stderr", "outside this build's change, noted: [must-fix] src/untouched.ts:10", r.err);
   const res = fuResult("sort");
-  eq("the result records the idea", JSON.stringify(["[idea] alpha.txt: show the count beside the total"]), JSON.stringify(res.ideas));
+  eq(
+    "the result records the idea",
+    JSON.stringify(["[idea] alpha.txt: show the count beside the total"]),
+    JSON.stringify(res.ideas),
+  );
   eq("and the two notes", 2, res.noted.length);
   eq("a round shown nothing records an empty shown list", "[]", JSON.stringify(res.shown));
-  const blind = followUp("sort-unknown", [], "[must-fix] src/untouched.ts:10: an old corner — witness: a blank → a crash");
+  const blind = followUp(
+    "sort-unknown",
+    [],
+    "[must-fix] src/untouched.ts:10: an old corner — witness: a blank → a crash",
+  );
   has("with the build's change unknown, nothing is set aside", "src/untouched.ts:10", blind.out);
   const all = followUp("sort-clean", [], "[idea] alpha.txt: a clearer label", { changeFiles: ["alpha.txt"] });
   rcIs("ideas alone are a clean review", 0, all.rc);
@@ -1477,9 +2054,104 @@ test("ideas never hold the change, a held-topic idea does, and a finding outside
   has("and say so", "ideas and notes only", all.err);
 });
 
-// ── A follow-up judges every open finding by its id (Codex, 2026-11-22) ──
+// ── A finding is read as the changed file it names ──
+// A finding that cites a changed file by the end of its path must not be noted
+// as another session's while the round approves.
+test("a shortened path to a changed file holds the change and is printed in full", () => {
+  const deep = "projects/x/specs/002-y/evidence/line-lengths.ts";
+  const lines = [
+    "[must-fix] evidence/line-lengths.ts:134: the job page is left out — witness: a → b",
+    "[must-fix] src/index.ts:9: wrong total — witness: 3 rows → 4",
+    "[must-fix] src/other.ts:5: an old corner — witness: x → y",
+  ].join("\n");
+  const r = followUp("short", [], lines, {
+    changeFiles: ["alpha.txt", deep, "apps/a/src/index.ts", "apps/b/src/index.ts"],
+  });
+  rcIs("the round completes", 0, r.rc);
+  const full = `[must-fix] ${deep}:134: the job page is left out — witness: a → b`;
+  const both =
+    "[must-fix] src/index.ts:9: wrong total — witness: 3 rows → 4 — the path fits several changed files: caused by apps/a/src/index.ts:9, caused by apps/b/src/index.ts:9";
+  eq("one match is printed with the full path, several name each file", `${full}\n${both}\n`, r.out);
+  const res = fuResult("short");
+  eq("the result holds the same lines", JSON.stringify([full, both]), JSON.stringify(res.findings));
+  eq(
+    "only the untouched file with no cause is noted",
+    JSON.stringify(["[must-fix] src/other.ts:5: an old corner — witness: x → y"]),
+    JSON.stringify(res.noted),
+  );
+});
+
+const OTHER_WT = "/w/trees/mcp-demo.example.tech-1a/7";
+const otherRepos = {
+  names: ["workbench"],
+  repos: [
+    { root: OTHER_WT, names: ["mcp-demo.example.tech-1a", "7", "mcp-demo.example.tech"], files: ["src/tools.ts"] },
+  ],
+  unread: [] as string[],
+};
+test("a finding in the build's other worktree holds this review, printed <worktree>::<path>", () => {
+  const said = "sends twice — witness: a retry → two sends";
+  const r = followUp("other", [], `[must-fix] mcp-demo.example.tech/src/tools.ts:146: ${said}`, {
+    changeFiles: ["alpha.txt"],
+    otherRepos,
+  });
+  rcIs("the round completes", 0, r.rc);
+  eq("on stdout", `[must-fix] ${OTHER_WT}::src/tools.ts:146: ${said}\n`, r.out);
+  const res = fuResult("other");
+  eq(
+    "in the result",
+    JSON.stringify([`[must-fix] ${OTHER_WT}::src/tools.ts:146: ${said}`]),
+    JSON.stringify(res.findings),
+  );
+  eq("and nothing is noted", "[]", JSON.stringify(res.noted));
+  // Part of the build unread: a finding that fits nothing is kept, with why.
+  const kept = followUp("unread", [], `[must-fix] src/tools.ts:146: ${said}`, {
+    changeFiles: ["alpha.txt"],
+    otherRepos: { ...otherRepos, repos: [], unread: ["the change in /w/x could not be read (no repo)"] },
+  });
+  has("it says what could not be read", "— kept open: the change in /w/x could not be read (no repo)", kept.out);
+  const bad = followUp("other-bad", [], "NO_FINDINGS", { changeFiles: ["alpha.txt"], otherRepos: { repos: [{}] } });
+  rcIs("a malformed list is a caller error, never read as one repo", 2, bad.rc);
+  const moved = followUp("other-bad-open", [], "NO_FINDINGS", { openElsewhere: [1] as unknown as string[] });
+  rcIs("so is a list of them that is not strings", 2, moved.rc);
+});
+
+test("an open finding in the other worktree is judged on the builder's evidence, though nothing changed here", () => {
+  const OPEN1 = `[must-fix] ${OTHER_WT}::src/tools.ts:146: sends twice — witness: a retry → two sends`;
+  const HERE = "[must-fix] alpha.txt:8: wrong — witness: x → y";
+  const o = { changeFiles: ["alpha.txt"], otherRepos, openElsewhere: [OPEN1], edit: false };
+  const stuck = followUp("other-stuck", [OPEN1, HERE], "NO_FINDINGS", o);
+  rcIs("with no evidence and nothing changed the round ends without a call", 4, stuck.rc);
+  has(
+    "naming the finding and its worktree",
+    `in another worktree of this build (${OTHER_WT}): ${fid(OPEN1)}`,
+    stuck.err,
+  );
+  has("and what to supply", "--rebuttal <file>", stuck.err);
+  lacks("a finding in this repo is not one", fid(HERE), stuck.err);
+  const reb = `${TMP}/other-rebuttal.txt`;
+  writeFileSync(reb, `${fid(OPEN1)}: the key is spent once now; tests/tools.test.ts retries\n`);
+  const judged = followUp("other-judged", [OPEN1], "NO_FINDINGS", {
+    ...o,
+    verdicts: [{ id: fid(OPEN1), verdict: "fixed", evidence: "read the worktree" }],
+    extra: { CODE_REVIEW_REBUTTAL_FILE: reb },
+  });
+  rcIs("the evidence round runs", 0, judged.rc);
+  const where = "A path written <folder>::<path> is that path in another worktree of this build";
+  has("the reviewer is told where the path is", where, seen());
+  has(
+    "and that the text is evidence of the fix",
+    "the builder's evidence of the fix, or that it is not a bug: the key is spent once now",
+    seen(),
+  );
+  eq("the verdict is recorded", "fixed", fuResult("other-judged").verdicts[0].verdict);
+  followUp("other-none", [HERE], "NO_FINDINGS", { changeFiles: ["alpha.txt"], otherRepos });
+  lacks("with no such finding listed the prompt says nothing of it", where, seen());
+});
+
+// ── A follow-up judges every open finding by its id ──
 test("a follow-up must give each open finding exactly one verdict by its id", () => {
-  const OPEN1 = "[must-fix] alpha.txt:7: reads the bathroom digit as bedrooms — witness: 2 bd 1 ba → 1";
+  const OPEN1 = "[must-fix] alpha.txt:7: reads the minutes as hours — witness: 2 h 1 min → 1";
   const none = followUp("vd-none", [OPEN1], "NO_FINDINGS", { verdicts: [] });
   assert.notEqual(none.rc, 0, "a frame with no verdict for a shown finding is not a review");
   has("and says which is missing", `verdicts omit ${fid(OPEN1)}`, none.err);
@@ -1490,24 +2162,64 @@ test("a follow-up must give each open finding exactly one verdict by its id", ()
   const missingKey = followUp("vd-key", [OPEN1], "NO_FINDINGS", { verdicts: "omit" });
   assert.notEqual(missingKey.rc, 0, "a frame without the verdicts key is not a review");
   const ok = followUp("vd-ok", [OPEN1], "NO_FINDINGS", {
-    verdicts: [{ id: fid(OPEN1), verdict: "disproved", evidence: "the roll prints Beds and Baths columns; 2 bd stays 2" }],
+    verdicts: [
+      { id: fid(OPEN1), verdict: "disproved", evidence: "the input names both units; 2 h stays 2" },
+    ],
   });
   rcIs("one verdict each is a review", 0, ok.rc);
   eq("and is recorded", "disproved", fuResult("vd-ok").verdicts[0].verdict);
+});
+
+// ── Another session's work merged in is not this build's ──
+// A trunk merge counts as an integration only when it moves a covered file; one
+// that moves none must not carry other sessions' work into the next round's diff.
+test("a follow-up round leaves out files outside the build's change", () => {
+  const items = `${TMP}/merged-items.json`;
+  writeFileSync(
+    items,
+    JSON.stringify({ items: [{ id: "E1", text: "e" }], openFindings: [], changeFiles: ["alpha.txt"] }),
+  );
+  const snap = snapshot();
+  appendFileSync(`${REPO}/alpha.txt`, "the build's own repair\n");
+  appendFileSync(`${REPO}/beta.txt`, "another session's merged work\n");
+  const stub = `${TMP}/merged-stub.sh`;
+  const frame = JSON.stringify({
+    findings: "NO_FINDINGS",
+    coverage: [{ id: "E1", status: "checked", evidence: ["r"] }],
+  });
+  writeFileSync(`${TMP}/merged.frame`, `BEGIN_REVIEW_V1\n${frame}\nEND_REVIEW_V1\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\ncat ${shq(`${TMP}/merged.frame`)}\n`);
+  const r = runReview(["--since", snap], {
+    CODEX_BIN: stub,
+    GROK_BIN: stub,
+    CODE_REVIEW_RESULT_FILE: `${TMP}/merged-result.json`,
+    CODE_REVIEW_COVERAGE_FILE: items,
+  });
+  rcIs("the round runs", 0, r.rc);
+  has("the build's repair reaches the reviewer", "the build's own repair", seen());
+  lacks("the merged-in work does not", "another session's merged work", seen());
+  has("and the build is told", "1 changed file(s) outside this build's change left out", r.err);
 });
 
 // ── The builder's evidence gets a review without a code change ─────────────
 test("a rebuttal runs a round with no source change, and reaches the reviewer beside its finding", () => {
   const OPEN1 = "[must-fix] alpha.txt:8: a Unix-millisecond date sorts wrong — witness: 1785056400000 → 1970";
   const reb = `${TMP}/rebuttal.txt`;
-  writeFileSync(reb, `${fid(OPEN1)}: the spec's supported inputs are ISO dates; any other string gets the fallback "date unknown"\n`);
+  writeFileSync(
+    reb,
+    `${fid(OPEN1)}: the spec's supported inputs are ISO dates; any other string gets the fallback "date unknown"\n`,
+  );
   const r = followUp("rebut", [OPEN1], "NO_FINDINGS", {
     edit: false,
     verdicts: [{ id: fid(OPEN1), verdict: "disproved", evidence: "fallback applies" }],
     extra: { CODE_REVIEW_REBUTTAL_FILE: reb },
   });
   rcIs("the round runs although nothing changed", 0, r.rc);
-  has("the evidence sits under its finding", "the builder's evidence that it is not a bug: the spec's supported inputs are ISO dates", seen());
+  has(
+    "the evidence sits under its finding",
+    "the builder's evidence that it is not a bug: the spec's supported inputs are ISO dates",
+    seen(),
+  );
   writeFileSync(reb, "not an id line\n");
   const bad = followUp("rebut-bad", [OPEN1], "NO_FINDINGS", { edit: false, extra: { CODE_REVIEW_REBUTTAL_FILE: reb } });
   rcIs("a rebuttal line without an id is a caller error", 2, bad.rc);
@@ -1524,7 +2236,7 @@ test("a QA-bucket follow-up's finding holds the change like any other", () => {
     coverage: [{ id: "E1", status: "checked", evidence: ["r"] }],
   });
   writeFileSync(`${TMP}/qa-bucket.frame`, `BEGIN_REVIEW_V1\n${frame}\nEND_REVIEW_V1\n`);
-  exe(stub, `#!/usr/bin/env bash\ncat >/dev/null\ncat "${TMP}/qa-bucket.frame"\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat >/dev/null\ncat ${shq(`${TMP}/qa-bucket.frame`)}\n`);
   const r = runReview(["--since", snap], {
     CODEX_BIN: stub,
     GROK_BIN: stub,
@@ -1670,6 +2382,79 @@ test("issued snapshots survive temporary-directory cleanup and a reviewer retry"
   assert.equal(r.rc, 0, r.err);
 });
 
+test("the final review accepts the clean tree selected by a standalone restart", () => {
+  const id = "landed-standalone-final";
+  const env = { CODE_REVIEW_LOOP_ID: id, CODE_REVIEW_ROUND_STATE_DIR: join(TMP, `${id}-rounds`) };
+  assert.equal(sliceReview([SBASE, "HEAD"], env).rc, 0);
+  const counter = readdirSync(env.CODE_REVIEW_ROUND_STATE_DIR).find((file) => !file.includes("."));
+  assert.ok(counter);
+  writeFileSync(join(env.CODE_REVIEW_ROUND_STATE_DIR, counter), `${MAX - 1}\n`);
+
+  const baseTree = sg("rev-parse", `${SBASE}^{tree}`);
+  const dir = join(TMP, ".cache/workbench/threads", id);
+  mkdirSync(dir, { recursive: true });
+  const state = join(dir, "review.json");
+  const receipt = {
+    status: "incomplete",
+    mode: "range",
+    bucket: "build",
+    tree: sliceReview(["--snapshot"], env).out.trim(),
+    since: baseTree,
+    base: SBASE,
+    scope: "",
+    startedAt: new Date().toISOString(),
+    block: null,
+    covered: {},
+    requiredItems: [],
+    authors: "claude",
+    restartedAfterLanding: false,
+  };
+  const save = () =>
+    writeFileSync(
+      state,
+      JSON.stringify({
+        version: 1,
+        owner: id,
+        repos: {
+          [SREPO]: {
+            required: true,
+            base: SBASE,
+            scope: "",
+            report: null,
+            registeredAt: receipt.startedAt,
+            spendInit: {},
+            receipt,
+          },
+        },
+      }),
+    );
+  save();
+  assert.equal(sliceReview(["--since", baseTree, "--final"], env).rc, 2, "an ordinary receipt issues no extra tree");
+
+  receipt.restartedAfterLanding = true;
+  save();
+  const smallBudget = { ...env, CODEX_REVIEW_MAX_DIFF_BYTES: "300" };
+  const large = sliceReview(["--since", baseTree], smallBudget);
+  assert.equal(large.rc, 1, large.err);
+  assert.match(large.err, new RegExp(`${SBASE} HEAD --slice`));
+  assert.match(large.err, /ordinary review rounds are spent.*authorization/);
+  assert.equal(seen(), "", "oversized work reaches no reviewer");
+
+  assert.equal(sliceReview(["--since", baseTree], env).rc, 5, "the normal round still honors the exhausted budget");
+  const final = sliceReview(["--since", baseTree, "--final"], env);
+  assert.equal(final.rc, 0, final.err);
+  assert.match(seen(), /FINAL REVIEW/);
+  assert.equal(sliceReview(["--since", baseTree, "--final"], env).rc, 5, "the final pass is only available once");
+  const piece = [SBASE, "HEAD", "--slice", pieceFile("standalone-e", ["e.ts"])];
+  assert.equal(sliceReview(piece, smallBudget).rc, 5, "the piece still needs a review round");
+  const approved = { ...smallBudget, CODE_REVIEW_PAST_CEILING_BY: '"Review this piece" — Robin, 2026-11-25' };
+  const ledger = passCloseChecks(sliceReview(piece, approved), SREPO, { ...BASE_ENV, ...env });
+  const authorized = sliceReview(piece, approved);
+  assert.equal(authorized.rc, 0, authorized.err);
+  assert.match(seen(), /diff --git a\/e\.ts b\/e\.ts/);
+  rmSync(ledger, { recursive: true, force: true });
+});
+
 test("a symlinked repo recovers its completed receipt snapshot after the old ledger disappears", () => {
   const id = "alias-recovery",
     ledger = `${TMP}/alias-recovery-ledger`;
@@ -1735,7 +2520,7 @@ test("a changed companion or declaration gets a coverage-only review even with n
   const stub = `${TMP}/coverage-only.sh`;
   exe(
     stub,
-    `#!/usr/bin/env bash\ncat > "${SEEN}"\nprintf '%s\\n' 'BEGIN_REVIEW_V1' '{"findings":"NO_FINDINGS","coverage":[{"id":"D1","status":"checked","evidence":["companion/shared.ts"]}]}' 'END_REVIEW_V1'\n`,
+    `#!/usr/bin/env bash\ncat > ${shq(SEEN)}\nprintf '%s\\n' 'BEGIN_REVIEW_V1' '{"findings":"NO_FINDINGS","coverage":[{"id":"D1","status":"checked","evidence":["companion/shared.ts"]}]}' 'END_REVIEW_V1'\n`,
   );
   const r = sliceReview(["--since", previous], {
     ...env,
@@ -1876,7 +2661,7 @@ test("the reviewer override sends the review to Claude, read-only, and records i
   const CLAUDE = `${TMP}/claude-stub.sh`;
   exe(
     CLAUDE,
-    `#!/usr/bin/env bash\necho "$@" > "${CLAUDE_ARGS}"\npwd >> "${CLAUDE_ARGS}"\ncat > "${CLAUDE_SEEN}"\necho '{"type":"result","is_error":false,"result":"NO_FINDINGS"}'\n`,
+    `#!/usr/bin/env bash\necho "$@" > ${shq(CLAUDE_ARGS)}\npwd >> ${shq(CLAUDE_ARGS)}\ncat > ${shq(CLAUDE_SEEN)}\necho '{"type":"result","is_error":false,"result":"NO_FINDINGS"}'\n`,
   );
   const fail = `${TMP}/vendor-must-not-run.sh`;
   exe(fail, `#!/usr/bin/env bash\necho "a chain vendor ran" >&2\nexit 1\n`);
@@ -1964,7 +2749,7 @@ test("a follow-up round leaves out changed records no open finding names", () =>
     frame,
     `BEGIN_REVIEW_V1\n${JSON.stringify({ findings: "NO_FINDINGS", coverage: [] })}\nEND_REVIEW_V1\n`,
   );
-  exe(stub, `#!/usr/bin/env bash\ncat >"${prompt}"\ncat "${frame}"\n`);
+  exe(stub, `#!/usr/bin/env bash\ncat >${shq(prompt)}\ncat ${shq(frame)}\n`);
   const round = (name: string, open: string[]): Result => {
     const items = `${TMP}/records-${name}.json`;
     writeFileSync(items, JSON.stringify({ items: [], openFindings: open }));
@@ -2017,6 +2802,33 @@ test("the pieces of a first review count as one review, up to four", () => {
   const fifth = sliceReview([SBASE, "HEAD", "--slice", pieceFile("once-5", [files[4] as string])], env);
   rcIs("a fifth piece is refused", 5, fifth.rc);
   has("and says why", "fits in four pieces", fifth.err);
+  // The user's dated words let one more run, and are recorded beside the counter.
+  const more = (words: string) =>
+    sliceReview([SBASE, "HEAD", "--slice", pieceFile("once-5", [files[4] as string])], {
+      ...env,
+      CODE_REVIEW_PAST_CEILING_BY: words,
+    });
+  for (const words of [
+    '"Finish the review"',
+    '"Just land it" — Sam Rivera, 2026-12-28',
+    '"Do not run another review." — Sam Rivera, 2026-12-28',
+    '"No more rounds, stop here." — Sam Rivera, 2026-12-28',
+    '"I don’t want another review" — Sam Rivera, 2026-12-28',
+    '"What does this cost each time?" — Sam Rivera, 2026-12-28',
+    '"Another review is forbidden." — Sam Rivera, 2026-12-28',
+    '"How many reviews are left?" — Sam Rivera, 2026-12-28',
+    '"Review rounds cost too much" — Sam Rivera, 2026-12-28',
+    '"Please avoid another review." — Sam Rivera, 2026-12-28',
+    '"OK, reviews are too slow for this" — Sam Rivera, 2026-12-28',
+    '"Another review, even a partial one, is out of the question." — Sam Rivera, 2026-12-28',
+    '"Yes, go ahead" — Sam Rivera, 2026-12-28',
+  ])
+    rcIs(`not on ${words}`, 5, more(words).rc);
+  const approved = more('"Finish the review, then publish" — Sam Rivera, 2026-12-28');
+  rcIs("the user's approval lets a fifth piece run", 0, approved.rc);
+  has("as part of the one review", "piece 5 of the first review", approved.err);
+  const kept = readdirSync(dir).find((f) => f.endsWith(".authorized")) ?? "";
+  has("with their words kept", 'piece 5: "Finish the review, then publish"', readFileSync(join(dir, kept), "utf8"));
   const snap = sliceReview(["--snapshot"], env).out.trim();
   appendFileSync(`${SREPO}/a.ts`, "\n// first repair\n");
   const fix = sliceReview(["--since", snap], env);

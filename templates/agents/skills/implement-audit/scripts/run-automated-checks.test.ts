@@ -4,7 +4,7 @@
 //
 // Hermetic: shims shellcheck via a per-test PATH so we don't touch the real
 // binary; the lint step (layer-1.ts) is a stub named by AUTOMATED_CHECKS_LAYER1;
-// the standards and secrets checks are stubs planted at the fixture's
+// the standards, secrets and integration-manifest checks are stubs planted at the fixture's
 // .agents/checks/; find-peers.ts is read from the repo's .agents/skills/review/
 // (case16 plants one), so a fixture without it WARNs. Every stub records its
 // argv, its stdin and the CLAUDE_PROJECT_DIR it saw, so a case can assert what
@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "run-automated-checks.ts");
 
@@ -114,7 +115,7 @@ function exec(env: Record<string, string>, args: string[], cwd?: string): Res {
     env: { NODE_NO_WARNINGS: "1", ...env },
     cwd,
     stdio: ["ignore", "pipe", "pipe"],
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { out: `${r.stdout}${r.stderr}`, rc: r.status };
@@ -302,6 +303,19 @@ test("case8b c-quoted-name-reaches-the-checks", () => {
   assert.equal(r.rc, 0, r.out);
   assert.ok(r.out.includes("PASS: lint (1 files)"), r.out);
   assert.equal(recorded(lintStub(repo), "stdin"), "café.ts\0", "lint was not handed the file as named");
+});
+
+// Git removes its merge scratch file as soon as the driver ends, so a check
+// handed a listed one fails on a file that is gone.
+test("case8c git's-merge-scratch-file-is-not-checked", () => {
+  const { repo, fakebin } = fixture();
+  const base = head(repo);
+  writeFileSync(join(repo, ".merge_file_67RGsD"), "ours\n");
+  writeFileSync(join(repo, "new.ts"), "x\n");
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(recorded(lintStub(repo), "stdin"), "new.ts\0", "lint was handed git's scratch file");
+  assert.equal(recorded(join(repo, ".agents/checks/check-standards-refs.ts"), "args"), "new.ts");
 });
 
 // ── Case 9: --repo-dir not a git repo → fail loud ──
@@ -566,4 +580,108 @@ test("case20 failed-listing-is-an-error", () => {
   const r = runScript(repo, fakebin, ["--session-base", base]);
   assert.equal(r.rc, 1, `a failed listing passed: ${r.rc} ${r.out}`);
   assert.ok(r.out.includes("could not list the change"), `not said: ${r.out}`);
+});
+
+// ── Case 21: the integration manifests the change owes, before review ──
+//
+// The landing check refuses a client file its README does not list only after
+// the review approved, so the same question is asked before it. A planted
+// checker records what it was handed and answers as told.
+function plantManifestChecker(repo: string, code: number): string {
+  const checker = join(repo, ".agents/checks/check-integration-manifest.ts");
+  mkstub(checker, code, code === 0 ? "" : "integrations/alpha/README.md: (e) unlisted");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "plant the manifest checker");
+  return checker;
+}
+function addClient(repo: string): void {
+  mkdirSync(join(repo, "integrations/alpha"), { recursive: true });
+  writeFileSync(join(repo, "integrations/alpha/new.ts"), "x\n");
+}
+
+test("case21 integration-manifest-handed-the-integration-paths", () => {
+  const { repo, fakebin } = fixture();
+  const checker = plantManifestChecker(repo, 0);
+  const base = head(repo);
+  addClient(repo);
+  addChanges(repo, "ts");
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 0, r.out);
+  assert.ok(r.out.includes("PASS: integration-manifest (clean)"), r.out);
+  assert.equal(recorded(checker, "args"), "--changed\nintegrations/alpha/new.ts");
+});
+
+test("case21b integration-manifest-violation-fails-before-review", () => {
+  const { repo, fakebin } = fixture();
+  plantManifestChecker(repo, 1);
+  const base = head(repo);
+  addClient(repo);
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("FAIL: integration-manifest"), r.out);
+  assert.ok(r.out.includes("integrations/alpha/README.md: (e) unlisted"), `the violation is not shown: ${r.out}`);
+});
+
+test("case21c integration-manifest-not-run-without-an-integration-change", () => {
+  const { repo, fakebin } = fixture();
+  const checker = plantManifestChecker(repo, 1);
+  const base = head(repo);
+  addChanges(repo, "ts");
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 0, r.out);
+  assert.ok(r.out.includes("PASS: integration-manifest (nothing-to-check)"), r.out);
+  assert.ok(!existsSync(`${checker}.args`), "the checker ran over a change with no integration path");
+});
+
+test("case21d integration-manifest-checker-missing-warns", () => {
+  const { repo, fakebin } = fixture();
+  const base = head(repo);
+  addClient(repo);
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 0, r.out);
+  assert.ok(r.out.includes("WARN: check-integration-manifest.ts missing"), r.out);
+});
+
+test("--help prints the whole header, through the exit codes", () => {
+  const r = exec({ PATH: "/usr/bin:/bin" }, ["--help"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /\/\/ {3}1 {2}any FAIL\s*$/, `help stops short of its last line: ${r.out}`);
+});
+
+// A client moved out of its folder's top level must still reach the checker
+// under its OLD path: git's rename detection lists only the new one, and the
+// README still naming the old file is what landing refuses.
+test("case21e integration-manifest-sees-a-moved-client's-old-path", () => {
+  const { repo, fakebin } = fixture();
+  mkdirSync(join(repo, "integrations/alpha"), { recursive: true });
+  writeFileSync(
+    join(repo, "integrations/alpha/client.ts"),
+    "export const client = 'a long enough body to read as a rename';\n",
+  );
+  const checker = plantManifestChecker(repo, 0);
+  const base = head(repo);
+  mkdirSync(join(repo, "integrations/alpha/fixtures"));
+  git(repo, "mv", "integrations/alpha/client.ts", "integrations/alpha/fixtures/client.ts");
+  assert.match(git(repo, "diff", "--cached", "--name-status", base), /^R/m, "fixture is not a rename");
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 0, r.out);
+  const argv = recorded(checker, "args").split("\n");
+  assert.ok(argv.includes("integrations/alpha/client.ts"), `the old path never reached the checker: ${argv.join(" ")}`);
+});
+
+// The rename-free read is one of the change listings: when git fails it,
+// nothing is checked and no check reports PASS first.
+test("case21f a failed rename-free listing is an error before any check", () => {
+  const { repo, fakebin } = fixture();
+  const base = head(repo);
+  addChanges(repo, "ts");
+  writeFileSync(
+    join(fakebin, "git"),
+    `#!/usr/bin/env bash\ncase " $* " in *" --no-renames "*) exit 128 ;; esac\nPATH=/usr/bin:/bin exec git "$@"\n`,
+  );
+  chmodSync(join(fakebin, "git"), 0o755);
+  const r = runScript(repo, fakebin, ["--session-base", base]);
+  assert.equal(r.rc, 1, r.out);
+  assert.ok(r.out.includes("could not list the change"), `not said: ${r.out}`);
+  assert.ok(!r.out.includes("PASS:"), `checks reported before the failed listing: ${r.out}`);
 });

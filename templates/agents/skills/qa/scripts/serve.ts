@@ -10,6 +10,7 @@
 // that would kill unrelated servers from other repos/sessions on a shared host.
 //
 // peers:
+//   .agents/skills/qa/scripts/deps.ts
 //   .agents/skills/qa/scripts/detect-app.ts
 //   .agents/skills/qa/scripts/lib.ts
 //   .agents/skills/qa/scripts/tests/serve-guards.test.ts
@@ -36,7 +37,8 @@
 //            empty when the source has no static routes — the SKILL then HALTs
 //            unless an explicit `page` arg was passed>
 //   QA_AUTH_JWT_FILE=<local Access token for a gated Worker, --before/--after only>
-// Exit: 0 ok; 2 usage; 3 detect unknown; 4 build failed; 5 server never up;
+// Exit: 0 ok; 2 usage; 3 detect unknown; 4 build failed, or its packages could
+//       not be made to match the worktree's lockfile (deps.ts); 5 server never up;
 //       6 no derivable live URL; 8 local database setup (migrations, qa:seed)
 //       or local sign-in failed.
 // `status` exits 1 for a stopped local server; --dist is before-only and never
@@ -59,9 +61,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
+import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { DepsError, ensureWorktreeDeps, nearestNodeModules } from "./deps.ts";
 import {
   qaAccessIssuer,
   qaD1Migrations,
@@ -73,13 +77,19 @@ import {
   qaRepoSlug,
   qaWranglerDeclaresMain,
   qaWranglerVar,
+  qaCfServes,
+  qaCfStateDir,
+  qaCfWranglerJson,
 } from "./lib.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 const DEFAULT_PORT = 8813;
 const SHOTS_ROOT = "/tmp/qa-shots";
-const WORKTREE_ROOT = "/tmp/qa-worktrees";
+// In the home folder, beside the packages deps.ts links (~/.cache/workbench/deps),
+// never /tmp: Astro 7 reads a package path that shares no top-level folder with
+// the site as one inside the site, and the build fails.
+const WORKTREE_ROOT = join(homedir(), ".cache", "workbench", "qa-worktrees");
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -90,24 +100,6 @@ const isDir = (p: string): boolean => {
     return false;
   }
 };
-
-/**
- * The node_modules a build in `from` resolves from: the nearest at or above it
- * that holds a package, stopping short of $HOME and the root. An --after
- * worktree under /tmp has none beside it or above it, so its build finds no
- * dependencies at all (`vite: not found` on an app whose packages live beside
- * its checkout). One holding only dot-folders is a tool's cache, not
- * dependencies: a vitest run in a worktree leaves node_modules/.vite there, and
- * a build that linked it would find no vite, so the search goes on above it.
- */
-function nearestNodeModules(from: string): string | undefined {
-  const home = process.env.HOME ?? "";
-  for (let d = resolve(from); d !== dirname(d) && d !== home; d = dirname(d)) {
-    const nm = join(d, "node_modules");
-    if (isDir(nm) && readdirSync(nm).some((e) => !e.startsWith("."))) return nm;
-  }
-  return undefined;
-}
 
 /** A string bash reads back as itself: `printf %q`, as the runfile was always written. */
 function shellQuote(s: string): string {
@@ -674,14 +666,6 @@ async function doUp(args: string[]): Promise<void> {
     const prefix = spawnSync("git", ["-C", REPO, "rev-parse", "--show-prefix"], { encoding: "utf8" });
     src = join(worktree, (prefix.stdout ?? "").trim()).replace(/\/+$/, "");
     label = "HEAD worktree";
-    // node_modules is never committed, so the worktree builds against the
-    // dependencies the checkout itself would; `worktree remove` unlinks the
-    // link without following it.
-    const deps = nearestNodeModules(REPO);
-    if (deps !== undefined && isDir(src) && !isDir(join(src, "node_modules"))) {
-      symlinkSync(deps, join(src, "node_modules"));
-      qaErr(`serve up: HEAD worktree builds with ${deps}`);
-    }
   }
   // Remove the --after worktree on any early exit below (fail-safe cleanup).
   const cleanupWorktree = () => {
@@ -865,10 +849,15 @@ async function doUp(args: string[]): Promise<void> {
       // port. `--inspector-port 0` has the system assign a free port at the bind
       // itself, which nothing can take in between (checked with wrangler 4.152.0,
       // both shapes).
-      if (qaWranglerDeclaresMain(buildDir)) {
-        serveCmd = `npx wrangler dev --port ${port} --persist-to ${persist} --inspector-port 0`;
+      // A third shape since @astrojs/cloudflare 15: cloudflare.config.ts and
+      // no Wrangler config. `astro preview` runs the build in workerd through Cloudflare's Vite
+      // plugin, with its bindings; `wrangler pages dev dist` finds no config and fails.
+      if (qaCfServes(buildDir)) {
+        serveCmd = `npx astro preview --port ${port} --host --ignore-lock`;
+      } else if (qaWranglerDeclaresMain(buildDir)) {
+        serveCmd = `npx wrangler dev --port ${port} --persist-to ${shellQuote(persist)} --inspector-port 0`;
       } else {
-        serveCmd = `npx wrangler pages dev dist --port ${port} --persist-to ${persist} --compatibility-date 2025-09-01 --inspector-port 0`;
+        serveCmd = `npx wrangler pages dev dist --port ${port} --persist-to ${shellQuote(persist)} --compatibility-date 2025-09-01 --inspector-port 0`;
       }
       break;
     case "astro":
@@ -903,6 +892,37 @@ async function doUp(args: string[]): Promise<void> {
       exit(3);
   }
 
+  // ── packages: the ones the served worktree's own lockfile names ──
+  // deps.ts links the worktree to the cache folder for its package-lock.json's
+  // hash, installing it once per lockfile version. A build on whatever
+  // node_modules was nearest can hold the wrong versions without a sound: an
+  // adapter one major behind writes no worker.config.json, so the app's
+  // databases are never found.
+  let depsLinked = false;
+  if (buildCmd !== "" || TYPE === "node-server") {
+    try {
+      const deps = ensureWorktreeDeps(src);
+      qaErr(deps.line);
+      depsLinked = !deps.status.startsWith("skipped");
+    } catch (e) {
+      if (!(e instanceof DepsError)) throw e;
+      qaErr(`deps: ${e.message}`);
+      cleanupWorktree();
+      exit(4);
+    }
+  }
+  // Where deps.ts does not apply (a static site, a main checkout, no lockfile,
+  // workspaces), node_modules is never committed, so the HEAD worktree builds
+  // against the dependencies the checkout itself would; `worktree remove`
+  // unlinks the link without following it.
+  if (MODE === "after" && !depsLinked) {
+    const deps = nearestNodeModules(REPO);
+    if (deps !== undefined && !isDir(join(src, "node_modules"))) {
+      symlinkSync(deps, join(src, "node_modules"));
+      qaErr(`serve up: HEAD worktree builds with ${deps}`);
+    }
+  }
+
   if (buildCmd !== "") {
     process.stderr.write(`qa: building (${TYPE})…\n`);
     const buildLog = `${runDir}/build.log`;
@@ -934,7 +954,9 @@ async function doUp(args: string[]): Promise<void> {
   // server reaches production through it.
   if (TYPE === "astro-cf" || TYPE === "vite") {
     // The Cloudflare Vite plugin keeps its state in .wrangler/state; wrangler is told --persist-to.
-    const statePath = TYPE === "vite" ? `${buildDir}/.wrangler/state` : persist;
+    // A cloudflare.config.ts site's `astro preview` keeps it in .cloudflare/state.
+    const statePath =
+      TYPE === "vite" ? `${buildDir}/.wrangler/state` : qaCfServes(buildDir) ? qaCfStateDir(buildDir) : persist;
     const toLocal = (what: string, cmd: string, args: string[], env: NodeJS.ProcessEnv = {}) => {
       // Its output goes to stderr: stdout is the runfile block the SKILL evaluates.
       const r = spawnSync(cmd, args, { cwd: buildDir, env: { ...process.env, ...env }, stdio: ["ignore", 2, 2] });
@@ -953,6 +975,9 @@ async function doUp(args: string[]): Promise<void> {
       }
     })();
     let migrated = 0;
+    // Wrangler reads only its own configuration, so a cloudflare.config.ts site
+    // gets one written from the build that just ran.
+    let config: string[] | undefined;
     for (const db of qaD1Migrations(buildDir)) {
       if (db.remote) {
         qaErr(`qa: ${db.binding} is remote — left alone; a local server reaches production through it`);
@@ -964,12 +989,14 @@ async function doUp(args: string[]): Promise<void> {
         );
       } else {
         process.stderr.write(`qa: applying ${db.binding}'s migrations to its local database…\n`);
+        config ??= qaCfServes(buildDir) ? ["--config", qaCfWranglerJson(buildDir, runDir)] : [];
         toLocal(`applying ${db.binding}'s migrations`, "npx", [
           "wrangler",
           "d1",
           "migrations",
           "apply",
           db.binding,
+          ...config,
           "--local",
           "--persist-to",
           statePath,
@@ -1127,7 +1154,9 @@ async function doUp(args: string[]): Promise<void> {
     exit(5);
   }
   if (usedFallback) {
-    if (TYPE === "astro-cf") label = `${label} (astro dev fallback — no CF bindings)`;
+    // Cloudflare's Vite plugin gives `astro dev` the bindings too on a cloudflare.config.ts site.
+    if (TYPE === "astro-cf" && qaCfServes(buildDir)) label = `${label} (astro dev fallback)`;
+    else if (TYPE === "astro-cf") label = `${label} (astro dev fallback — no CF bindings)`;
     else if (TYPE === "next") label = `${label} (next dev fallback — dev server, not a production build)`;
     else label = `${label} (fallback server)`;
   }

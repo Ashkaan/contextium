@@ -37,6 +37,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TARGETS = join(HERE, "..", "qa-targets.ts");
@@ -55,7 +56,7 @@ function run(args: string[], opts: { env?: Record<string, string>; input?: strin
     encoding: "utf8",
     env: { ...process.env, ...opts.env },
     input: opts.input,
-    timeout: opts.timeout ?? 120_000,
+    timeout: opts.timeout ?? CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: r.stdout.replace(/\n+$/, ""), err: r.stderr };
 }
@@ -211,6 +212,233 @@ git(R1, "commit", "-qm", "init");
   test("root instruction docs alone are not a target", () => assert.equal(docs.out, ""));
   const page = run(["--repo", RD, "README.md", "src/pages/about.md"]);
   test("a markdown page under src/ is still a target", () => assert.equal(page.out, RD));
+}
+
+// ── An app's decision records render nothing ──────────────────────────
+{
+  // A Markdown record in the `decisions/` folder beside an app's package.json is
+  // read by agents and people, like its AGENTS.md, so a change that only adds a
+  // line to one needs no /qa pass. A record a page imports, a page under src/ that happens
+  // to sit in a folder called decisions, and anything there that is not
+  // Markdown all still count.
+  const RN = newRepo("decision-records");
+  makeAstro(RN);
+  put(join(RN, "decisions/0007-pushes.md"), "# seven\n");
+  put(join(RN, "decisions/0008-shown.md"), "# eight\n");
+  put(join(RN, "decisions/data.json"), "{}\n");
+  put(join(RN, "src/pages/decisions/index.md"), "# Decisions\n");
+  put(join(RN, "src/pages/why.astro"), 'import { Content } from "../../decisions/0008-shown.md";\n<Content />\n');
+  git(RN, "add", "-A");
+  git(RN, "commit", "-qm", "init");
+  const record = run(["--repo", RN, "decisions/0007-pushes.md"]);
+  test("a decision record alone exits 0", () => assert.equal(record.rc, 0, record.err));
+  test("a decision record alone is not a target", () => assert.equal(record.out, ""));
+  for (const [what, file] of [
+    ["a decision record a page imports", "decisions/0008-shown.md"],
+    ["a file in decisions/ that is not Markdown", "decisions/data.json"],
+    ["a page under src/pages/decisions/", "src/pages/decisions/index.md"],
+  ] as const) {
+    const r = run(["--repo", RN, file]);
+    test(`${what} is still a target`, () => assert.equal(r.out, RN));
+  }
+  // A page can load the whole folder without importing any one record: a glob
+  // import, a content collection over the folder, or a directory read.
+  put(join(RN, "src/lib/pushes.test.ts"), 'import { readdirSync } from "node:fs";\nreaddirSync("decisions");\n');
+  put(join(RN, "src/lib/note.ts"), "// globbed nowhere: see decisions/0007-pushes.md\n");
+  git(RN, "add", "-A");
+  const named = run(["--repo", RN, "decisions/0007-pushes.md"]);
+  test("a comment naming a record, or a test reading the folder, does not make it a target", () =>
+    assert.equal(named.out, ""));
+  for (const [what, file, body] of [
+    [
+      "a collection over another folder",
+      "src/content.config.ts",
+      'glob({ pattern: "**/*.md", base: "./src/blog" });\n',
+    ],
+    ["a glob of the page's own folder", "src/pages/near.astro", "import.meta.glob('./**/*.md');\n"],
+    ["an Accept header", "src/lib/get.ts", 'fetch(url, { headers: { accept: "*/*" } });\n'],
+    ["a loader commented out", "src/pages/off.astro", "// import.meta.glob('../../decisions/*.md')\n"],
+    ["a wildcard for another record", "src/pages/other.astro", "import.meta.glob('../../*/0008-*.md');\n"],
+  ] as const) {
+    put(join(RN, file), body);
+    const r = run(["--repo", RN, "decisions/0007-pushes.md"]);
+    test(`${what} does not make a decision record a target`, () => assert.equal(r.out, ""));
+    rmSync(join(RN, file));
+  }
+  for (const [what, file, body] of [
+    ["a glob import", "src/pages/all.astro", "import.meta.glob(\n  '../../decisions/*.md',\n  { eager: true },\n);\n"],
+    ["a content collection", "src/content.config.ts", 'glob({ pattern: "**/*.md", base: "./decisions" });\n'],
+    ["a directory read", "src/lib/records.ts", 'readdirSync(join(root, "decisions"));\n'],
+    ["a directory named in a constant", "src/lib/named.ts", 'const DIR = "./decisions";\nreaddirSync(DIR);\n'],
+    [
+      "a directory in a typed constant",
+      "src/lib/typed.ts",
+      "const DIR: string = 'decisions';\nreaddirSync(join(process.cwd(), DIR));\n",
+    ],
+    // The three below load no 0007. Code that names the folder keeps the app for
+    // every record in it: an extra pass, where a missed one ships unreviewed.
+    ["a link to a page of that name", "src/pages/go.astro", "globalThis.location.assign('/decisions/');\n"],
+    [
+      "a read of another record in the folder",
+      "src/lib/b.ts",
+      "readFileSync(join(process.cwd(), 'decisions', '0008-shown.md'));\n",
+    ],
+    [
+      "a collection over part of the folder",
+      "src/content.config.ts",
+      "glob({ pattern: '0008-*.md', base: './decisions' });\n",
+    ],
+    ["a wildcard directory", "src/pages/wild.astro", "import.meta.glob('../../*/0007-pushes.md', { eager: true });\n"],
+    ["a glob from the app's root", "src/pages/root.astro", "import.meta.glob('/decisions/*.md', { eager: true });\n"],
+    ["a wildcard folder from the app's root", "src/pages/any.astro", "import.meta.glob('/*/0007-*.md');\n"],
+    ["a folder joined with +", "src/lib/plus.ts", "readdirSync(process.cwd() + '/decisions');\n"],
+    [
+      "a path with a spaced expression in it",
+      "src/lib/spaced.ts",
+      "readFileSync(new URL(`../../decisions/${slug ?? '0007-pushes'}.md`, import.meta.url));\n",
+    ],
+    [
+      "a wildcard beside another folder's collection",
+      "src/lib/two.ts",
+      "glob({ pattern: '**/*.md', base: './src/blog' });\nglobSync('*/*.md', { cwd: process.cwd() });\n",
+    ],
+    ["a wildcard read from the app's root", "src/lib/dot.ts", "globSync('./*/*.md');\n"],
+    [
+      "a read inside a template's expression",
+      "src/pages/inside.astro",
+      'const html = `<article>${readFileSync("decisions/0007-pushes.md", "utf8")}</article>`;\n',
+    ],
+    ["an import whose path is built", "src/lib/dyn.ts", "await import(`../../decisions/${name}.md`);\n"],
+    [
+      "an aliased import joined with +",
+      "src/pages/alias.astro",
+      "const { Content } = await import('@site/decisions/' + slug + '.md');\n",
+    ],
+    ["a relative import joined with +", "src/lib/joined.ts", "await import('../../decisions/' + slug + '.md');\n"],
+    ["an import joined with concat", "src/lib/cat.ts", "await import('../../decisions/'.concat(slug, '.md'));\n"],
+    ["an aliased import", "src/pages/fixed.astro", "import { Content } from '@site/decisions/0007-pushes.md';\n"],
+    [
+      "an import with its path on a line of its own",
+      "src/lib/broken.ts",
+      "await import(\n  '../../decisions/0007-pushes.md'\n);\n",
+    ],
+    [
+      "a path built from a name",
+      "src/lib/one.ts",
+      "readFileSync(new URL(`../../decisions/${name}.md`, import.meta.url));\n",
+    ],
+  ] as const) {
+    put(join(RN, file), body);
+    const r = run(["--repo", RN, "decisions/0007-pushes.md"]);
+    test(`a decision record in a folder reached by ${what} is still a target`, () => assert.equal(r.out, RN));
+    rmSync(join(RN, file));
+  }
+}
+
+// ── A test file renders nothing ────────────────────────────────────────
+{
+  // A `*.test.*` or `*.spec.*` file is run by a test runner and never bundled
+  // into a page, so a change to one alone puts no pixels in front of anyone.
+  // Without the rule each app is named for a full /qa pass over unchanged pages.
+  const RT = newRepo("tests-only");
+  makeAstro(RT);
+  put(join(RT, "src/lib/date.test.ts"), "// a test\n");
+  put(join(RT, "scripts/__tests__/audit.test.ts"), "// a test\n");
+  put(join(RT, "e2e/home.spec.tsx"), "// a test\n");
+  put(join(RT, "src/pages/about.astro"), "<h1>About</h1>\n");
+  git(RT, "add", "-A");
+  git(RT, "commit", "-qm", "init");
+  const tests = run(["--repo", RT, "src/lib/date.test.ts", "scripts/__tests__/audit.test.ts", "e2e/home.spec.tsx"]);
+  test("test files alone exit 0", () => assert.equal(tests.rc, 0, tests.err));
+  test("test files alone are not a target", () => assert.equal(tests.out, ""));
+  const page = run(["--repo", RT, "src/lib/date.test.ts", "src/pages/about.astro"]);
+  test("a page changed beside a test is still a target", () => assert.equal(page.out, RT));
+  // A page renamed to a test file is the page gone: git's rename detection
+  // would report only the test file, so the listing turns it off.
+  git(RT, "mv", "src/pages/about.astro", "src/lib/about.test.ts");
+  const renamedHead = run(["--repo", RT]);
+  test("a page staged as renamed to a test file is still a target", () => assert.equal(renamedHead.out, RT));
+  git(RT, "commit", "-qm", "rename");
+  const renamedBase = run(["--repo", RT, "--base", "HEAD~1"]);
+  test("…and so is the same rename committed, read with --base", () => assert.equal(renamedBase.out, RT));
+}
+
+// ── A test-named module a page imports ships with it ───────────────────
+{
+  const RI = newRepo("test-named-modules");
+  const APP = join(RI, "apps/site");
+  makeAstro(APP);
+  put(join(APP, "decisions/0001-shown.md"), "# one\n");
+  put(join(APP, "src/pages/index.astro"), 'import { label } from "../lib/label.test.ts";\n<h1>{label}</h1>\n');
+  put(join(APP, "src/lib/label.test.ts"), 'export { label } from "./words.spec.ts";\n');
+  put(join(APP, "src/lib/words.spec.ts"), 'export const label = readFileSync("decisions/0001-shown.md");\n');
+  // Only test files import these two, each other included.
+  put(join(APP, "src/lib/helper.test.ts"), 'import "./user.test.ts";\n');
+  put(join(APP, "src/lib/user.test.ts"), 'import "./helper.test.ts";\n');
+  makeCli(join(RI, "packages/shared"));
+  put(join(RI, "packages/shared/src/tested.ts"), "export const a = 1;\n");
+  put(join(APP, "src/lib/tested.test.ts"), 'import "../../../../packages/shared/src/tested.ts";\n');
+  git(RI, "add", "-A");
+  git(RI, "commit", "-qm", "init");
+  for (const [what, file, want] of [
+    ["a test-named module a page imports", "apps/site/src/lib/label.test.ts", APP],
+    ["one a page reaches through another", "apps/site/src/lib/words.spec.ts", APP],
+    ["a decision record such a module reads", "apps/site/decisions/0001-shown.md", APP],
+    ["a test only tests import", "apps/site/src/lib/helper.test.ts", ""],
+    ["a shared module only a test imports", "packages/shared/src/tested.ts", ""],
+  ] as const) {
+    const r = run(["--repo", RI, file]);
+    test(`${what} ${want ? "is a target" : "is not a target"}`, () =>
+      assert.deepEqual([r.rc, r.out], [0, want], r.err));
+  }
+}
+
+// ── A test-named file the framework serves is a page ───────────────────
+{
+  // Astro serves every .ts and .js under src/pages, and Next every script under
+  // pages/, whatever the name; only a name starting with _ keeps Astro off it.
+  // Other bundlers route nothing by folder, so a test beside a page stays a test.
+  const RS = newRepo("test-named-pages");
+  makeAstro(RS);
+  put(join(RS, "decisions/0001-shown.md"), "# one\n");
+  put(join(RS, "src/pages/demo.test.ts"), 'export const GET = () => new Response("<h1>Demo</h1>");\n');
+  put(join(RS, "src/pages/_draft.test.ts"), "// a test\n");
+  put(join(RS, "src/pages/_parts/card.test.ts"), "// a test\n");
+  put(join(RS, "src/pages/card.test.tsx"), "// a test: Astro serves no .tsx\n");
+  for (const [app, dep] of [
+    ["next", "next"],
+    ["vite", "vite"],
+  ] as const) {
+    put(join(RS, `apps/${app}/package.json`), `{"name":"${app}","private":true,"dependencies":{"${dep}":"^7.0.0"}}\n`);
+    put(join(RS, `apps/${app}/index.html`), "<h1>hi</h1>\n");
+    put(join(RS, `apps/${app}/pages/demo.test.tsx`), "export default () => <h1>Demo</h1>;\n");
+    put(join(RS, `apps/${app}/src/pages/home.spec.tsx`), "export default () => <h1>Home</h1>;\n");
+    put(join(RS, `apps/${app}/src/lib/date.test.ts`), "// a test\n");
+  }
+  git(RS, "add", "-A");
+  git(RS, "commit", "-qm", "init");
+  for (const [file, want] of [
+    ["src/pages/demo.test.ts", RS],
+    ["apps/next/pages/demo.test.tsx", join(RS, "apps/next")],
+    ["apps/next/src/pages/home.spec.tsx", join(RS, "apps/next")],
+    ["src/pages/_draft.test.ts", ""],
+    ["src/pages/_parts/card.test.ts", ""],
+    ["src/pages/card.test.tsx", ""],
+    ["apps/next/src/lib/date.test.ts", ""],
+    ["apps/vite/src/pages/home.spec.tsx", ""],
+    ["apps/vite/pages/demo.test.tsx", ""],
+  ] as const) {
+    const r = run(["--repo", RS, file]);
+    test(`${file} alone ${want ? "is a target: the framework serves it" : "is not a target"}`, () =>
+      assert.deepEqual([r.rc, r.out], [0, want], r.err));
+  }
+  // The record is shown by a page whose name is a test's.
+  put(
+    join(RS, "src/pages/demo.test.ts"),
+    'export const GET = () => new Response(readFileSync("decisions/0001-shown.md"));\n',
+  );
+  const record = run(["--repo", RS, "decisions/0001-shown.md"]);
+  test("a decision record a test-named page reads is a target", () => assert.equal(record.out, RS, record.err));
 }
 
 // ── An app doc a page imports is rendered content ─────────────────────
@@ -506,7 +734,7 @@ test("a change to a shared button.js.ts still makes its importing web app a targ
 {
   put(join(RH, "packages/ui/index.ts"), 'export { Button } from "./button"\nimport "./cycle"\n');
   put(join(RH, "packages/ui/cycle.ts"), 'import "./index"\nexport const cycle = 1\n');
-  const r = run(["--repo", RH, "packages/ui/button.ts"], { timeout: 60_000 });
+  const r = run(["--repo", RH, "packages/ui/button.ts"], { timeout: CHILD_LIMIT_MS });
   test("a circular import graph terminates", () => assert.equal(r.rc, 0, r.err));
   test("and still reaches the app", () => assert.ok(r.out.includes(`${RH}/apps/web/portal`), r.out));
 }

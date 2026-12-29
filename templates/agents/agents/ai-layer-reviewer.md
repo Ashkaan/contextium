@@ -1,6 +1,6 @@
 ---
 name: ai-layer-reviewer
-description: Attacks the DESIGN of a freshly-authored skill, hook or agent — wrong step graph, missing gate, prose describing a deterministic step, a description that will never fire — and returns triaged findings, dispatched by /author's design-review gate after fill and before verify.
+description: Attacks the design of a new skill, hook or agent and returns triaged findings; dispatched by /author's design review.
 model: inherit
 tools: [Read, Grep, Glob, Bash]
 peers:

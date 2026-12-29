@@ -87,14 +87,25 @@ async function request(page, url) {
   cdp.paused({ requestId, request: { url, headers: {} } });
   await new Promise((r) => setImmediate(r));
 }
+// FAKE_CUT maps a route to how many of its loads a network change damages, and what it cuts:
+// "file" fails one request while goto resolves, "address" fails the page's own.
+const cutMap = JSON.parse(process.env.FAKE_CUT || "{}");
+const loads = {};
 class Page {
-  constructor(ctx) { this.ctx = ctx; }
+  constructor(ctx) { this.ctx = ctx; this.failed = () => {}; }
+  on(event, f) { if (event === "requestfailed") this.failed = f; }
   context() { return this.ctx; }
   async goto(url) {
     const route = new URL(url).pathname;
     appendFileSync(process.env.FAKE_LOG, \`goto \${url}\\n\`);
     await request(this, url);
     await request(this, "https://cdn.example/f.woff2");
+    loads[route] = (loads[route] || 0) + 1;
+    const [times, what] = cutMap[route] || [0];
+    if (loads[route] <= times) {
+      this.failed({ failure: () => ({ errorText: "net::ERR_NETWORK_CHANGED" }) });
+      if (what === "address") throw new Error("page.goto: net::ERR_NETWORK_CHANGED at " + url);
+    }
     if (process.env.FAKE_THROW && route === process.env.FAKE_THROW) throw new Error("boom on " + route);
     const status = statusMap[route] ?? 200;
     return { status: () => status };
@@ -285,6 +296,15 @@ test("no --pages → / at 1440", () => {
   assert.equal(read(FAKE_LOG).match(/^goto /gm)?.length, 1);
   assert.ok(r.out.includes("a11y / @1440:"), r.out);
 });
+// A tab- or newline-only list is empty too: it
+// used to split to zero pages and audit nothing.
+test("--pages of a tab and a newline → / at 1440", () => {
+  clear(FAKE_LOG);
+  const r = run(["--url", "http://localhost:8813", "--pages", "\t\n"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(read(FAKE_LOG).match(/^goto /gm)?.length, 1, read(FAKE_LOG));
+  assert.ok(r.out.includes("a11y / @1440:"), r.out);
+});
 
 // ── HTTP >= 400 is "not graded"; an error is reported; all-bad → 3 ──
 test("403 page not graded, run still 0 because / was", () => {
@@ -303,6 +323,42 @@ test("navigation error reported, nothing graded → 3", () => {
   assert.equal(r.rc, 3);
   assert.ok(r.out.includes("a11y / @1440: error — boom on /"), r.out);
 });
+
+// ── a network change on this machine cuts a load: the page is loaded again ──
+const cut = (pages: string, map: Record<string, [number, "file" | "address"]>) => {
+  clear(FAKE_LOG);
+  const r = run(["--url", "http://localhost:8813", "--pages", pages], {
+    FAKE_CUT: JSON.stringify(map),
+    FAKE_VIOLATIONS: '["label"]',
+    NETWORK_CUT_TEST_WAITS_MS: "0,0,0",
+  });
+  return { ...r, loads: read(FAKE_LOG).match(/^goto /gm)?.length };
+};
+const NOT_GRADED = (route: string) =>
+  `a11y ${route} @1440: error — this machine's network changed during all 4 tries and cut 1 file on the last; not graded\n`;
+test("a file cut on the first load: loaded twice, graded once", () => {
+  const r = cut("/", { "/": [1, "file"] });
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.loads, 2);
+  assert.equal(r.out.match(/^a11y \/ @1440: 1 violation\(s\) \[label\]$/gm)?.length, 1, r.out);
+  assert.doesNotMatch(r.out, /not graded/);
+});
+for (const what of ["file", "address"] as const) {
+  test(`${what === "file" ? "a file" : "the page's own address"} cut on every load: not graded, and the next page is`, () => {
+    const r = cut("/bad /", { "/bad": [9, what] });
+    assert.equal(r.rc, 0, r.out);
+    assert.equal(r.loads, 5);
+    assert.ok(r.out.includes(NOT_GRADED("/bad")), r.out);
+    assert.doesNotMatch(r.out, /^a11y \/bad @1440: \d+ violation/m);
+    assert.match(r.out, /^a11y \/ @1440: 1 violation\(s\)/m);
+  });
+  test(`and when it is the only page (${what}) → 3`, () => {
+    const r = cut("/bad", { "/bad": [9, what] });
+    assert.equal(r.rc, 3, r.out);
+    assert.ok(r.out.includes(NOT_GRADED("/bad")), r.out);
+    assert.match(r.out, /a11y: no page could be graded/);
+  });
+}
 
 // ── auth: CF-Access pair from op, act-as beside it, never on argv ──
 test("auth run → 0", () => {

@@ -1,4 +1,4 @@
-// check-scripts.test.ts — boundary rows for check-scripts.ts: all four parts,
+// check-scripts.test.ts — boundary rows for check-scripts.ts: all five parts,
 // the script definition, the six pairing shapes, the library carve-out with its
 // specifier resolution, the bash tier part (c) derives, the no-args / --since
 // scans land.ts actually calls, --all, explicit paths, caller errors and
@@ -903,7 +903,7 @@ test("part (c): JavaScript, Python, the listing, the shebang", async (t) => {
   await t.test("(c8) a repo with no scripts", () => assert.equal(r.out, "OK — 0 script(s) checked"));
   await t.test("…exits 0", () => assert.equal(r.rc, 0));
 
-  // (c10) land.ts runs the check before `git add -A`: an untracked file counts.
+  // (c10) A hand run before the commit: an untracked file counts.
   f(repo, ".gitignore", "ignored/");
   commitAll(repo, "ignore");
   f(repo, ".agents/x/new.js", "module.exports = 1;");
@@ -1419,4 +1419,620 @@ test("part (d): a git file listing without -z", async (t) => {
   await t.test("(d22) no-args: a listing reverted to no -z is named", () =>
     assert.deepEqual(part(r.err, "d"), [".agents/skills/d/scripts/array-z.ts: (d) git file listing without -z at line 2"]),
   );
+});
+
+// ── Part (e): a test's own fixed time limit ──────────────────────────────
+// A test that gives a program it started its own number of milliseconds fails
+// when a busy machine makes that program slow.
+// Tests use .agents/packages/test-limits' CHILD_LIMIT_MS; a literal stays
+// only with a `// not a hang limit: <why>` on its line or the line above.
+
+/** A repo that holds the shared limit, as an install does. */
+function wbrepo(): string {
+  const repo = newrepo();
+  f(repo, ".agents/packages/test-limits/test-limits.ts", "export const CHILD_LIMIT_MS = 300_000;");
+  commitAll(repo, "the shared limit");
+  return repo;
+}
+
+/** One test file holding <body>, uncommitted, then the no-argument run. */
+function partE(body: string, rel = ".agents/x/a.test.ts"): Run {
+  const repo = wbrepo();
+  f(repo, rel, body);
+  return run(repo);
+}
+
+test("part (e): a test's own fixed time limit", async (t) => {
+  let r = partE('spawnSync("node", ["a.ts"], { timeout: 30_000 });');
+  await t.test("(e-a) a literal spawn timeout in a changed test fails", () => assert.equal(r.rc, 1));
+  await t.test("(e-a) …naming the file, the line and the shared limit's package", () =>
+    assert.deepEqual(part(r.err, "e"), [
+      ".agents/x/a.test.ts:1: (e) fixed time limit 30_000 — use CHILD_LIMIT_MS from .agents/packages/test-limits/test-limits.ts, or mark the line `// not a hang limit: <why>`",
+    ]),
+  );
+
+  r = partE(
+    'import { CHILD_LIMIT_MS } from "../packages/test-limits/test-limits.ts";\nspawnSync("node", ["a.ts"], { timeout: CHILD_LIMIT_MS });',
+  );
+  await t.test("(e-b) timeout: CHILD_LIMIT_MS passes", () => assert.equal(r.rc, 0, r.err));
+  r = partE('spawnSync("node", ["a.ts"], { timeout: 2 * CHILD_LIMIT_MS });');
+  await t.test("(e-b) a multiple of CHILD_LIMIT_MS passes", () => assert.equal(r.rc, 0, r.err));
+
+  r = partE('run(["--timeout"], { timeout: 5 }); // not a hang limit: the script\'s own timeout under test');
+  await t.test("(e-c) a why-comment on the same line passes", () => assert.equal(r.rc, 0, r.err));
+  r = partE('// not a hang limit: the script\'s own timeout under test\nrun(["--timeout"], { timeout: 5 });');
+  await t.test("(e-c) a why-comment on the line above passes", () => assert.equal(r.rc, 0, r.err));
+  r = partE('// not a hang limit:\nrun(["--timeout"], { timeout: 5 });');
+  await t.test("(e-c) a why-comment with no why does not", () => assert.equal(r.rc, 1));
+
+  r = partE("const deadline = Date.now() + 60_000;");
+  await t.test("(e-d) Date.now() + 60_000 fails", () =>
+    assert.deepEqual(
+      part(r.err, "e").map((l) => l.split(" — ")[0]),
+      [".agents/x/a.test.ts:1: (e) fixed time limit 60_000"],
+    ),
+  );
+
+  r = partE('test("slow", { timeout: 60_000 }, () => {});');
+  await t.test("(e-e) a node:test { timeout: 60_000 } fails", () => assert.equal(part(r.err, "e").length, 1, r.err));
+
+  r = partE('const p = new Promise((_, reject) => {\n  setTimeout(() => reject(new Error("hung")), 30_000);\n});');
+  await t.test("(e-f) a setTimeout guard that rejects fails at its line", () =>
+    assert.deepEqual(
+      part(r.err, "e").map((l) => l.split(" — ")[0]),
+      [".agents/x/a.test.ts:2: (e) fixed time limit 30_000"],
+    ),
+  );
+  r = partE('const timer = setTimeout(() => {\n  child.kill("SIGKILL");\n}, 30_000);');
+  await t.test("(e-f) a setTimeout guard that kills fails", () => assert.equal(part(r.err, "e").length, 1, r.err));
+  r = partE("setTimeout(() => caller.abort(), 5);");
+  await t.test("(e-f) an abort the test fires at the code under test is not a guard", () =>
+    assert.equal(r.rc, 0, r.err),
+  );
+  r = partE("await new Promise((r) => setTimeout(r, 100));");
+  await t.test("(e-f) a plain sleep is not a guard", () => assert.equal(r.rc, 0, r.err));
+
+  r = partE('const LIMIT = 60_000;\nspawnSync("node", ["a.ts"], { timeout: LIMIT });');
+  await t.test("(e-g) a limit held in a variable fails at its declaration", () =>
+    assert.deepEqual(
+      part(r.err, "e").map((l) => l.split(" — ")[0]),
+      [".agents/x/a.test.ts:1: (e) fixed time limit 60_000"],
+    ),
+  );
+  r = partE("const WAIT_MS = 10_000;\nconst until = Date.now() + WAIT_MS;");
+  await t.test("(e-g) …and when named in a Date.now() deadline", () => assert.equal(part(r.err, "e").length, 1, r.err));
+  r = partE("const N = 10_000;\nconst list = Array.from({ length: N });");
+  await t.test("(e-g) a numeric constant that is no limit passes", () => assert.equal(r.rc, 0, r.err));
+
+  {
+    const repo = newrepo();
+    f(repo, ".agents/x/a.test.ts", 'spawnSync("node", ["a.ts"], { timeout: 30_000 });');
+    r = run(repo);
+    await t.test("(e-h) a repo without the shared limit is outside part (e)", () => assert.equal(r.rc, 0, r.err));
+    r = partE('spawnSync("node", ["a.ts"], { timeout: 30_000 });', "apps/x/a.test.ts");
+    await t.test("(e-h) …and so is a test outside .agents/", () => assert.equal(r.rc, 0, r.err));
+  }
+
+  r = partE('// spawnSync("node", [], { timeout: 30_000 })\nconst s = "timeout: 30_000 and Date.now() + 5000";');
+  await t.test("(e-i) a literal in a comment or a string passes", () => assert.equal(r.rc, 0, r.err));
+
+  {
+    const repo = wbrepo();
+    f(repo, ".agents/x/old.test.ts", 'spawnSync("node", ["a.ts"], { timeout: 30_000 });');
+    commitAll(repo, "an old fixed limit");
+    r = run(repo);
+    await t.test("(e-j) the no-argument run skips an unchanged test", () => assert.equal(r.rc, 0, r.err));
+    r = run(repo, "--all");
+    await t.test("(e-j) --all covers every tracked test file", () =>
+      assert.equal(part(r.err, "e")[0]?.split(" — ")[0], ".agents/x/old.test.ts:1: (e) fixed time limit 30_000"),
+    );
+    r = run(repo, ".agents/x/old.test.ts");
+    await t.test("(e-j) an explicit path is checked", () => assert.equal(part(r.err, "e").length, 1, r.err));
+    r = run(repo, ".agents/x");
+    await t.test("(e-j) a directory argument checks the tests under it", () =>
+      assert.equal(part(r.err, "e").length, 1, r.err),
+    );
+  }
+
+  r = partE("for (let i = 0; i < 50 && !ok; i++) await wait(100);");
+  await t.test("(e-k) a one-line count-bounded poll fails", () =>
+    assert.equal(part(r.err, "e")[0]?.split(" — ")[0], ".agents/x/a.test.ts:1: (e) fixed time limit 50"),
+  );
+  r = partE("for (let i = 0; i < 3; i++) await h.run();");
+  await t.test("(e-k) a loop that repeats an action, awaiting no delay, is no poll", () =>
+    assert.equal(r.rc, 0, r.err),
+  );
+  r = partE("for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 10));");
+  await t.test("(e-k) a one-line poll on setTimeout fails", () => assert.equal(part(r.err, "e").length, 1, r.err));
+  r = partE("for (let i = 0; i < rows.length; i++) await save(rows[i]);");
+  await t.test("(e-k) a loop bounded by a length is no limit", () => assert.equal(r.rc, 0, r.err));
+
+  r = partE('spawnSync("node", [], { timeout: opts.timeout ?? 120_000 });');
+  await t.test("(e-m) a number given as a fallback limit fails", () =>
+    assert.equal(part(r.err, "e")[0]?.split(" — ")[0], ".agents/x/a.test.ts:1: (e) fixed time limit 120_000"),
+  );
+  r = partE(
+    'function run(args: string[], timeout: number = 60_000) {\n  return spawnSync("node", args, { timeout });\n}',
+  );
+  await t.test("(e-n) a timeout parameter's numeric default fails", () =>
+    assert.equal(part(r.err, "e").length, 1, r.err),
+  );
+  r = partE("if (opts.timeout === 5) skip();\na.filters.timeout = 5; // not a hang limit: the alert filter under test");
+  await t.test("(e-n) a comparison or an excused property write passes", () => assert.equal(r.rc, 0, r.err));
+  r = partE('spawnSync("node", ["a.ts"], { timeout: 30_000 });', ".agents/skills/x/scripts/tests/cases.ts");
+  await t.test("(e-l) a .ts under a tests/ segment is a test file", () =>
+    assert.equal(part(r.err, "e").length, 1, r.err),
+  );
+  r = partE('spawnSync("node", ["a.ts"], { timeout: 30_000 });', ".agents/x/src/run.ts");
+  await t.test("(e-l) a non-test file is outside part (e)", () => assert.equal(part(r.err, "e").length, 0, r.err));
+  {
+    const repo = wbrepo();
+    git(repo, "checkout", "-q", "-b", "work");
+    f(repo, ".agents/x/a.test.ts", "const deadline = Date.now() + 60_000;");
+    commitAll(repo, "commit a fixed limit");
+    r = run(repo);
+    await t.test("(e-l) committed, the no-argument run no longer sees it", () => assert.equal(r.rc, 0, r.err));
+    r = run(repo, "--since", "main");
+    await t.test("(e-l) --since <base>, as land.ts runs it, refuses the committed change", () =>
+      assert.equal(part(r.err, "e")[0]?.split(" — ")[0], ".agents/x/a.test.ts:1: (e) fixed time limit 60_000"),
+    );
+  }
+
+  const heads = (x: Run): string[] => part(x.err, "e").map((l) => l.split(" — ")[0] ?? "");
+  r = partE('spawnSync("node", ["a.ts"], {\n  timeout:\n    30_000,\n});');
+  await t.test("(e-o) a limit on the line after timeout: fails at its line", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:3: (e) fixed time limit 30_000"]),
+  );
+  r = partE('spawnSync("node", ["a.ts"], { timeout: 3e4 });');
+  await t.test("(e-o) a limit in exponent form fails", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 3e4"]),
+  );
+
+  r = partE('const p = new Promise((_, no) => setTimeout(() => no(new Error("hung")), 30_000));');
+  await t.test("(e-p) a guard whose reject has another name fails", () =>
+    assert.equal(part(r.err, "e").length, 1, r.err),
+  );
+  r = partE('const p = new Promise((ok, no) => {\n  setTimeout(() => no("hung"), 30_000);\n});');
+  await t.test("(e-p) …even when it rejects with no Error", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:2: (e) fixed time limit 30_000"]),
+  );
+  r = partE('setTimeout(() => console.log("reject(", "kill("), 30_000);');
+  await t.test("(e-p) reject( or kill( inside a string is no guard", () => assert.equal(r.rc, 0, r.err));
+
+  r = partE('const note = "// not a hang limit: fixture";\nspawnSync("node", [], { timeout: 30000 });');
+  await t.test("(e-q) a why-comment inside a string on the line above excuses nothing", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:2: (e) fixed time limit 30000"]),
+  );
+  r = partE('spawnSync("node", ["// not a hang limit: x"], { timeout: 30000 });');
+  await t.test("(e-q) …nor one inside a string on the same line", () =>
+    assert.equal(part(r.err, "e").length, 1, r.err),
+  );
+
+  r = partE(
+    'const LIMIT = 30_000;\nspawnSync("node", [], { timeout: LIMIT });\nfunction inner() {\n  // not a hang limit: the code under test\'s own setting\n  const LIMIT = 5;\n  return LIMIT;\n}',
+  );
+  await t.test("(e-r) a later declaration of the same name does not hide the one the limit uses", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 30_000"]),
+  );
+
+  r = partE(
+    'async function waitFor(cond: () => boolean, ms = 10_000): Promise<void> {\n  const end = Date.now() + ms;\n  while (!cond()) {\n    if (Date.now() > end) throw new Error("late");\n    await new Promise((r) => setTimeout(r, 50));\n  }\n}',
+  );
+  await t.test("(e-s) a wait helper's numeric default limit fails at the default", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 10_000"]),
+  );
+  r = partE(
+    'const until = async (ok: () => boolean, ms = 10_000) => {\n  const end = Date.now() + ms;\n  while (!ok()) {\n    if (Date.now() > end) throw new Error("late");\n    await new Promise((r) => setTimeout(r, 50));\n  }\n};',
+  );
+  await t.test("(e-s) …in an arrow helper too", () => assert.equal(part(r.err, "e").length, 1, r.err));
+  r = partE(
+    'async function until(what: string, ok: () => boolean, ms: number): Promise<void> {\n  const end = Date.now() + ms;\n  while (!ok()) {\n    if (Date.now() > end) throw new Error(what);\n    await new Promise((r) => setTimeout(r, 50));\n  }\n}\nawait until("a", () => true, CHILD_LIMIT_MS);\nawait until("b", () => true, 10_000);',
+  );
+  await t.test("(e-t) a number passed as a wait helper's limit fails at the call", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:9: (e) fixed time limit 10_000"]),
+  );
+  r = partE(
+    'function run(args: string[], ms: number) {\n  return spawnSync("node", args, { timeout: ms });\n}\nrun(["a"], 20_000);',
+  );
+  await t.test("(e-t) …and a number passed to a helper that hands it to a spawn", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:4: (e) fixed time limit 20_000"]),
+  );
+  r = partE(
+    "const later = (ms: number) => Date.now() + ms;\nrun(later(90_000));\nconst at = (ms = 60_000) => new Date(Date.now() + ms);",
+  );
+  await t.test("(e-t) a date helper that adds its parameter to Date.now(), waiting for nothing, is no limit", () =>
+    assert.equal(r.rc, 0, r.err),
+  );
+  r = partE(
+    'function within<T>(p: Promise<T>, ms: number) {\n  return Promise.race([p, new Promise<"timed out">((r) => setTimeout(() => r("timed out"), ms))]);\n}\nawait within(exited, 5_000);',
+  );
+  await t.test("(e-p) a timer raced against the work is a guard, whatever it resolves", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:4: (e) fixed time limit 5_000"]),
+  );
+  r = partE('setTimeout(() => stop.abort(new Error("deadline")), 20);');
+  await t.test("(e-p) an abort the test fires with an Error is no guard", () => assert.equal(r.rc, 0, r.err));
+  r = partE("function rows(n = 10_000) {\n  return Array.from({ length: n });\n}\nrows(5_000);");
+  await t.test("(e-t) a numeric parameter that is no limit passes", () => assert.equal(r.rc, 0, r.err));
+
+  {
+    const repo = wbrepo();
+    f(
+      repo,
+      "packages/test-pids/pids.ts",
+      "export async function waitGone(pid: number, ms: number): Promise<boolean> {\n  const end = Date.now() + ms;\n  while (Date.now() < end) {\n    if (!alive(pid)) return true;\n    await new Promise((r) => setTimeout(r, 50));\n  }\n  return !alive(pid);\n}\nexport const at = (ms: number) => Date.now() + ms;",
+    );
+    f(
+      repo,
+      ".agents/x/a.test.ts",
+      'import { at, waitGone as gone } from "../../packages/test-pids/pids.ts";\nawait gone(1, 2_000);\nawait gone(1, 0);\nawait gone(1, CHILD_LIMIT_MS);\nrun(at(90_000));',
+    );
+    r = run(repo);
+    await t.test("(e-v) a number passed as an imported wait helper's limit fails at the call", () =>
+      assert.deepEqual(heads(r), [".agents/x/a.test.ts:2: (e) fixed time limit 2_000"]),
+    );
+  }
+  {
+    const repo = wbrepo();
+    f(
+      repo,
+      ".agents/x/src/poll.ts",
+      "export async function poll(ms: number) {\n  const end = Date.now() + ms;\n  while (Date.now() < end) await new Promise((r) => setTimeout(r, 50));\n}",
+    );
+    f(repo, ".agents/x/a.test.ts", 'import { poll } from "../x/src/poll.ts";\nawait poll(2_000);');
+    r = run(repo);
+    await t.test("(e-v) a number passed to the code under test is its own setting, not the test's limit", () =>
+      assert.equal(r.rc, 0, r.err),
+    );
+  }
+  r = partE(
+    "async function gone(pid: number, ms: number) {\n  const end = Date.now() + ms;\n  while (Date.now() < end) await sleep(50);\n}\nawait gone(1, 0);",
+  );
+  await t.test("(e-v) a zero limit, which looks once, is no hang limit", () => assert.equal(r.rc, 0, r.err));
+  r = partE(
+    'function runProgram(body: string, killAfterMs = 20_000): Promise<{ code: number; stdout: string }> {\n  return new Promise((done) => {\n    const c = spawn("node", [body]);\n    const t = setTimeout(() => c.kill("SIGKILL"), killAfterMs);\n    c.on("exit", (code) => {\n      clearTimeout(t);\n      done({ code: code ?? 1, stdout: "" });\n    });\n  });\n}',
+  );
+  await t.test("(e-w) a helper whose return type holds an object still has its default read", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 20_000"]),
+  );
+  r = partE("const late = new Promise((resolve) => setTimeout(resolve, 30000));\nawait Promise.race([work, late]);");
+  await t.test("(e-x) a timer promise raced by its name is a guard", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 30000"]),
+  );
+  r = partE("const late = new Promise(resolve => setTimeout(resolve, 30000)); await Promise.race([work, late]);");
+  await t.test("(e-x) …its executor's parameter written without parentheses", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 30000"]),
+  );
+  r = partE("const nap = new Promise((resolve) => setTimeout(resolve, 100));\nawait nap;");
+  await t.test("(e-x) a timer promise only awaited is a sleep, not a guard", () => assert.equal(r.rc, 0, r.err));
+  r = partE(
+    'spawnSync("node", [], { timeout: 0x7530 });\nfor (let i = 0; i < 3e2; i++) await sleep(100);\nspawnSync("node", [], { timeout: 0e0 });',
+  );
+  await t.test("(e-y) a hex limit and an exponent bound fail; a zero in exponent form passes", () =>
+    assert.deepEqual(heads(r), [
+      ".agents/x/a.test.ts:1: (e) fixed time limit 0x7530",
+      ".agents/x/a.test.ts:2: (e) fixed time limit 3e2",
+    ]),
+  );
+  r = partE(
+    'const h = {\n  async until(check: () => boolean, ms = CHILD_LIMIT_MS) {\n    const end = Date.now() + ms;\n    while (!check()) {\n      if (Date.now() > end) throw new Error("late");\n      await sleep(50);\n    }\n  },\n  poll: async (check: () => boolean, ms: number) => {\n    const end = Date.now() + ms;\n    while (!check() && Date.now() < end) await sleep(50);\n  },\n};\nawait h.until(() => true, 20000);\nawait h.poll(() => true, 5000);',
+  );
+  await t.test("(e-z) a number passed to a method or property helper's limit fails at the call", () =>
+    assert.deepEqual(heads(r), [
+      ".agents/x/a.test.ts:14: (e) fixed time limit 20000",
+      ".agents/x/a.test.ts:15: (e) fixed time limit 5000",
+    ]),
+  );
+  r = partE('for (let i = 0; i < 3e0_2; i++) await sleep(100);\nspawnSync("node", [], { timeout: 1.5e1_0 });');
+  await t.test("(e-y) a separator inside a fraction or exponent is still a number", () =>
+    assert.deepEqual(heads(r), [
+      ".agents/x/a.test.ts:1: (e) fixed time limit 3e0_2",
+      ".agents/x/a.test.ts:2: (e) fixed time limit 1.5e1_0",
+    ]),
+  );
+  r = partE(
+    "function run(ms = 20_000): Map<string, number> {\n  setTimeout(() => fail(), ms);\n  return new Map();\n}",
+  );
+  await t.test("(e-w) a comma inside a generic return type does not end the function", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 20_000"]),
+  );
+  r = partE(
+    'test("a", async () => {\n  const late = new Promise((r) => setTimeout(r, 100));\n  await late;\n});\ntest("b", async () => {\n  const late = work();\n  await Promise.race([late, other]);\n});',
+  );
+  await t.test("(e-x) a same-named promise raced in another test does not make a sleep a guard", () =>
+    assert.equal(r.rc, 0, r.err),
+  );
+  r = partE(
+    "const h = {\n  async until(check: () => boolean, ms: number) {\n    const end = Date.now() + ms;\n    while (!check() && Date.now() < end) await sleep(50);\n  },\n};\nconst other = { until: (check: () => boolean, count: number) => count };\nother.until(() => true, 2);\nawait h.until(() => true, 9000);",
+  );
+  await t.test("(e-z) a member call on another object of the same method name is not the helper", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:9: (e) fixed time limit 9000"]),
+  );
+  r = partE(
+    'const ms = .5e5;\nspawnSync("node", [], { timeout: ms });\nconst n = 0b111;\nspawnSync("node", [], { timeout: n });',
+  );
+  await t.test("(e-y) a declared limit in any number form fails at its declaration", () =>
+    assert.deepEqual(heads(r), [
+      ".agents/x/a.test.ts:1: (e) fixed time limit .5e5",
+      ".agents/x/a.test.ts:3: (e) fixed time limit 0b111",
+    ]),
+  );
+  r = partE(
+    'test("outer", async (t) => {\n  const late = new Promise((r) => setTimeout(r, 100));\n  await late;\n  await t.test("inner", async () => {\n    const late = work();\n    await Promise.race([late, other]);\n  });\n});',
+  );
+  await t.test("(e-x) a same-named promise raced in a nested test does not make the outer sleep a guard", () =>
+    assert.equal(r.rc, 0, r.err),
+  );
+  r = partE(
+    "function race() {\n  return Promise.race([work, late]);\n}\nconst late = new Promise((r) => setTimeout(r, 30000));\nawait race();",
+  );
+  await t.test("(e-x) a promise raced by a function written above its declaration is raced", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:4: (e) fixed time limit 30000"]),
+  );
+  r = partE(
+    "const h = {\n  run(ms: number) {\n    setTimeout(() => fail(), ms);\n  },\n};\nconst o = {\n  run(n: number) {\n    return n;\n  },\n  go() {\n    return this.run(2);\n  },\n};\nh.run(CHILD_LIMIT_MS);",
+  );
+  await t.test("(e-z) this.<name>( in another object is not the helper", () => assert.equal(r.rc, 0, r.err));
+  r = partE(
+    "const a = {\n  run(ms: number) {\n    setTimeout(() => fail(), ms);\n  },\n};\nconst b = {\n  run(ms: number) {\n    setTimeout(() => fail(), ms);\n  },\n};\na.run(1000);\nb.run(2000);",
+  );
+  await t.test("(e-z) two objects' same-named helpers each have their callers read", () =>
+    assert.deepEqual(heads(r), [
+      ".agents/x/a.test.ts:11: (e) fixed time limit 1000",
+      ".agents/x/a.test.ts:12: (e) fixed time limit 2000",
+    ]),
+  );
+  r = partE("class Runner {\n  static run(ms: number) {\n    setTimeout(() => fail(), ms);\n  }\n}\nRunner.run(5000);");
+  await t.test("(e-z) a class's static helper called on the class fails at the call", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:6: (e) fixed time limit 5000"]),
+  );
+  r = partE('spawnSync("node", [], { timeout: 0x1e+3 });');
+  await t.test("(e-y) a hex number followed by + is that number, not one token", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 0x1e"]),
+  );
+  r = partE('for (let i = 0; i < 3e+2; i++) await sleep(100);\nspawnSync("node", [], { timeout: 0e+3 });');
+  await t.test("(e-y) an exponent with a sign is one number", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 3e+2"]),
+  );
+  r = partE(
+    "for (let i = 0; i < 300; i++) {\n  if (ready()) break;\n  await new Promise((r) => setTimeout(r, 100));\n}",
+  );
+  await t.test("(e-u) a count-bounded poll over several lines fails at its bound", () =>
+    assert.deepEqual(heads(r), [".agents/x/a.test.ts:1: (e) fixed time limit 300"]),
+  );
+  r = partE("for (let i = 0; i < 3; i++) {\n  await h.run(i);\n}");
+  await t.test("(e-u) a several-line loop that awaits no delay is no poll", () => assert.equal(r.rc, 0, r.err));
+
+  // <line>: (e) … of each violation, whatever file the case is in.
+  const at = (x: Run): string[] => heads(x).map((h) => h.slice(h.indexOf(":") + 1));
+  r = partE(
+    "function a(){const ms = 12;return ms;}\nfunction b(){const ms = CHILD_LIMIT_MS; spawnSync(cmd,[],{timeout:ms});}",
+  );
+  await t.test("(e-aa) a same-named number in another function is not the limit", () => assert.equal(r.rc, 0, r.err));
+  r = partE(
+    "const ms = 12;\nfunction run(ms: number) {\n  spawnSync(cmd, [], { timeout: ms });\n}\nrun(CHILD_LIMIT_MS);",
+  );
+  await t.test("(e-aa) …nor is an outer number a parameter shadows", () => assert.equal(r.rc, 0, r.err));
+  r = partE("const ms = 12;\nfunction run() {\n  const { ms } = opts;\n  spawnSync(cmd, [], { timeout: ms });\n}");
+  await t.test("(e-aa) …or one a destructured name shadows", () => assert.equal(r.rc, 0, r.err));
+  r = partE("const ms = 30_000;\nfunction run() {\n  if (slow) {\n    spawnSync(cmd, [], { timeout: ms });\n  }\n}");
+  await t.test("(e-aa) an outer number read from a nested block is still the limit", () =>
+    assert.deepEqual(at(r), ["1: (e) fixed time limit 30_000"]),
+  );
+  r = partE("const ms = 30_000;\nfor (let ms = 5; ms < 9; ms++) step(ms);\nspawnSync(cmd, [], { timeout: ms });");
+  await t.test("(e-aa) a loop's own counter does not reach past the loop", () =>
+    assert.deepEqual(at(r), ["1: (e) fixed time limit 30_000"]),
+  );
+  for (const pattern of ["{ delay = ms }", "{ a: { b: delay = ms } }", "[delay = ms]", "{ ms: delay }"]) {
+    r = partE(
+      `const ms = 30000;\nfunction run() {\n  const ${pattern} = opts;\n  spawnSync(cmd, [], { timeout: ms });\n}`,
+    );
+    await t.test(`(e-aa) …while ${pattern} declares no ms, so the outer number is the limit`, () =>
+      assert.deepEqual(at(r), ["1: (e) fixed time limit 30000"]),
+    );
+  }
+  for (const pattern of ["{ ms = 5 }", "{ a: { ms } }", "[first, ms]", "{ delay: ms = other }", "{ a, ...ms }"]) {
+    r = partE(
+      `const ms = 30000;\nfunction run() {\n  const ${pattern} = opts;\n  spawnSync(cmd, [], { timeout: ms });\n}`,
+    );
+    await t.test(`(e-aa) …and ${pattern} does declare it`, () => assert.equal(r.rc, 0, r.err));
+  }
+  r = partE("spawnSync(cmd, [], {timeout: (opts.timeout) ?? 30000});");
+  await t.test("(e-ab) a fallback after a parenthesized expression fails", () =>
+    assert.deepEqual(at(r), ["1: (e) fixed time limit 30000"]),
+  );
+  r = partE("spawnSync(cmd, [], { timeout: limitOf(opts, env[KEY]) ?? 30000 });");
+  await t.test("(e-ab) …and one after a call with arguments of its own", () =>
+    assert.deepEqual(at(r), ["1: (e) fixed time limit 30000"]),
+  );
+  r = partE("spawnSync(cmd, [], {\n  timeout: opts.timeout\n    ?? 30000,\n});");
+  await t.test("(e-ab) …and one carried onto the next line", () =>
+    assert.deepEqual(at(r), ["3: (e) fixed time limit 30000"]),
+  );
+  r = partE("spawnSync(cmd, [], { timeout: Math.min(ms, 30000) });");
+  await t.test("(e-ab) …and one given to Math.min", () => assert.deepEqual(at(r), ["1: (e) fixed time limit 30000"]));
+  r = partE('const timeout = start("job", "", {}, 124);\nspawnSync(cmd, [], { timeout: budget(ms, 3) });');
+  await t.test("(e-ab) a call's later arguments are not its limit", () => assert.equal(r.rc, 0, r.err));
+  for (const grouped of ["(budget(ms, 3))", "((budget(ms, 3)))", "Math.max(budget(ms, 3), LIMIT)"]) {
+    r = partE(`spawnSync(cmd, [], { timeout: ${grouped} });`);
+    await t.test(`(e-ab) …nor inside grouping: ${grouped}`, () => assert.equal(r.rc, 0, r.err));
+  }
+  for (const grouped of ["(budget(ms, 3) ?? 30000)", "Math.max(budget(ms, 3), 30000)", "((30000))"]) {
+    r = partE(`spawnSync(cmd, [], { timeout: ${grouped} });`);
+    await t.test(`(e-ab) …while a number of the group's own is: ${grouped}`, () =>
+      assert.deepEqual(at(r), ["1: (e) fixed time limit 30000"]),
+    );
+  }
+  r = partE("run({ timeout: () => AbortSignal.timeout(20) });");
+  await t.test("(e-ab) a function handed to the code under test is not a limit", () => assert.equal(r.rc, 0, r.err));
+  r = partE("const end = Date.now() + (LIMIT)\nconst n = 5\nconst late = Date.now() + (opts.ms ?? CHILD_LIMIT_MS)");
+  await t.test("(e-ab) an expression ends with its line when the next one starts a statement", () =>
+    assert.equal(r.rc, 0, r.err),
+  );
+
+  /** Each [what, test file, violations as "<line>: <number>"], one subtest a case. */
+  const cases = async (rows: [string, string, string[]][]): Promise<void> => {
+    for (const [what, body, want] of rows) {
+      const x = partE(body);
+      await t.test(what, () =>
+        assert.deepEqual(
+          at(x).map((l) => l.replace("(e) fixed time limit ", "")),
+          want,
+          body,
+        ),
+      );
+    }
+  };
+  const HELPER = "function run(ms) { spawnSync(cmd, [], { timeout: ms }); }";
+  await cases([
+    [
+      "(e-ac) a same-named function in a sibling scope is not the helper",
+      "test('a',()=>{function run(ms){spawnSync(cmd,[],{timeout:ms})} run(CHILD_LIMIT_MS)}); test('b',()=>{function run(n){return n} run(2)});",
+      [],
+    ],
+    [
+      "(e-ac) …nor is an arrow, a parameter or a destructured name that shadows it",
+      `${HELPER}\ntest('b', () => { const run = (n) => n; run(2); });\ntest('c', (run) => { run(3); });\ntest('d', run => run(4));\ntest('e', () => { const { run } = lib; run(5); });\ntest('f', ({ run }) => { run(6); });`,
+      [],
+    ],
+    [
+      "(e-ac) …while a call from a nested scope that declares no other is",
+      `${HELPER}\ntest('b', () => {\n  if (slow) { run(2000); }\n});`,
+      ["3: 2000"],
+    ],
+    [
+      "(e-ac) …and one handed an arrow whose parameter has no parentheses",
+      "function until(ok, ms) { setTimeout(() => fail(ok), ms); }\nuntil(x => x, 5000);",
+      ["2: 5000"],
+    ],
+    [
+      "(e-ac) …and one whose arrow body holds a semicolon in a type",
+      "const run = (ms) =>\n  new Promise<{ code: number; out: string }>((ok) => spawn(cmd, { timeout: ms }, ok));\nrun(5000);",
+      ["3: 5000"],
+    ],
+    [
+      "(e-ac) two scopes' same-named helpers each have their own callers read",
+      `test('a', () => { ${HELPER} run(1000); });\ntest('b', () => { ${HELPER} run(2000); });`,
+      ["1: 1000", "2: 2000"],
+    ],
+    [
+      "(e-ac) a method called on a same-named object of another scope is not the helper",
+      "test('a', () => {\n  const h = {\n    run(ms) { spawnSync(cmd, [], { timeout: ms }); },\n  };\n  h.run(CHILD_LIMIT_MS);\n});\ntest('b', () => {\n  const h = lib();\n  h.run(2);\n});",
+      [],
+    ],
+    [
+      "(e-ac) a callback's parameter shadows an outer number",
+      "const ms = 12;\neach((ms) => spawnSync(cmd, [], { timeout: ms }));\neach(({ ms }) => { spawnSync(cmd, [], { timeout: ms }); });",
+      [],
+    ],
+    [
+      "(e-ac) …but the parameter of a function type does not",
+      "function run(cb: (ms: number) => void, ms = 30000) {\n  spawnSync(cmd, [], { timeout: ms });\n}",
+      ["1: 30000"],
+    ],
+  ]);
+  await cases([
+    [
+      "(e-ad) a fixed cap beside CHILD_LIMIT_MS fails",
+      "spawnSync(cmd, [], {timeout: Math.min(30000, CHILD_LIMIT_MS)})",
+      ["1: 30000"],
+    ],
+    [
+      "(e-ad) …as does each fixed side of a choice",
+      "spawnSync(cmd, [], { timeout: slow ? CHILD_LIMIT_MS : 5000 });\nspawnSync(cmd, [], { timeout: n > 3 ? 6000 : 7000 });",
+      ["1: 5000", "2: 6000", "2: 7000"],
+    ],
+    [
+      "(e-ad) …and one in a declaration or a parameter's default",
+      "const ms = Math.min(30000, CHILD_LIMIT_MS);\nspawnSync(cmd, [], { timeout: ms });\nfunction run(limit = Math.min(4000, CHILD_LIMIT_MS)) {\n  spawnSync(cmd, [], { timeout: limit });\n}",
+      ["1: 30000", "3: 4000"],
+    ],
+    [
+      "(e-ad) …and a named one",
+      "const cap = 30000;\nspawnSync(cmd, [], { timeout: Math.min(cap, CHILD_LIMIT_MS) });",
+      ["1: 30000"],
+    ],
+    ...[
+      "3 * CHILD_LIMIT_MS",
+      "CHILD_LIMIT_MS * n + 5_000",
+      "2 * (opts.ms ?? CHILD_LIMIT_MS)",
+      "Math.min(ms, 2 * CHILD_LIMIT_MS)",
+      "Math.max(30_000, CHILD_LIMIT_MS)",
+      "argv.length > 2 ? CHILD_LIMIT_MS : 2 * CHILD_LIMIT_MS",
+    ].map((ok): [string, string, string[]] => [
+      `(e-ad) ${ok} passes`,
+      `spawnSync(cmd, [], { timeout: ${ok} });\nfunction run(ms = ${ok}) {\n  spawnSync(cmd, [], { timeout: ms });\n}`,
+      [],
+    ]),
+    [
+      "(e-ad) a deadline compared in a condition is still read",
+      "const late = Date.now() + 60000 > end ? 1 : 2;",
+      ["1: 60000"],
+    ],
+  ]);
+  await cases(
+    ["ms", "(ms)", "((ms))", "(ms as number)", "opts.ms ?? (ms)"].map((form) => [
+      `(e-ae) a number named as ${form} fails at its declaration`,
+      `const ms = 30000;\nspawnSync(cmd, [], {timeout: ${form}});`,
+      ["1: 30000"],
+    ]),
+  );
+  await cases([
+    ["(e-ae) …and so does a grouped number", "const ms = (30000);\nspawnSync(cmd, [], { timeout: ms });", ["1: 30000"]],
+  ]);
+  await cases([
+    [
+      "(e-af) a promise's reject passed straight to setTimeout is a guard",
+      "new Promise((ok, no) => setTimeout(no, 30000))",
+      ["1: 30000"],
+    ],
+    [
+      "(e-af) …in a function executor, and with an argument bound",
+      "new Promise(function (ok, no) { setTimeout(no, 30000); });\nnew Promise((ok, no) => setTimeout(no.bind(null, late), 20000));",
+      ["1: 30000", "2: 20000"],
+    ],
+    [
+      "(e-af) …and one taken from elsewhere by the name reject",
+      "const d = Promise.withResolvers();\nsetTimeout(d.reject, 30000);",
+      ["2: 30000"],
+    ],
+    [
+      "(e-af) a promise's resolve passed straight is a sleep",
+      "await new Promise((no, bad) => setTimeout(no, 100));\nawait new Promise((ok, no) => { each((no) => setTimeout(no, 100)); });",
+      [],
+    ],
+  ]);
+  await cases([
+    [
+      "(e-ah) a var is read from its whole function, whatever block it sits in",
+      "function a(){if(ok){var ms=30000;}spawnSync(cmd,[],{timeout:ms})}\nfunction b(){spawnSync(cmd,[],{timeout:ms})}",
+      ["1: 30000"],
+    ],
+    [
+      "(e-ah) a caught name shadows the outer number, in its own block alone",
+      "const ms=10;try{}catch(ms){spawnSync(cmd,[],{timeout:ms})}",
+      [],
+    ],
+    [
+      "(e-ah) …and past that block the outer number is the limit",
+      "const ms=10;try{}catch(ms){}\nspawnSync(cmd,[],{timeout:ms})",
+      ["1: 10"],
+    ],
+    [
+      "(e-ah) …while a call of a method named catch binds nothing",
+      "const ms=10;p.catch(ms);\nspawnSync(cmd,[],{timeout:ms})",
+      ["1: 10"],
+    ],
+  ]);
+  await cases([
+    [
+      "(e-ag) a why-comment after one statement does not excuse the next line",
+      "run({timeout: 5}); // not a hang limit: fixture\nspawnSync(cmd, [], {timeout: 5000});",
+      ["2: 5000"],
+    ],
+    [
+      "(e-ag) …while one alone on its line, indented, does",
+      "  // not a hang limit: fixture\n  spawnSync(cmd, [], {timeout: 5000});",
+      [],
+    ],
+  ]);
 });

@@ -241,7 +241,7 @@ test("codex: the newest matching rollout; the session's own id picks its rollout
     ]),
   );
   // Newer than rollout-a by a clear margin, without sleeping.
-  const later = new Date(Date.now() + 5_000);
+  const later = new Date(Date.now() + 5_000); // not a hang limit: a file time in the fixture
   utimesSync(c, later, later);
   assert.equal(
     run().out,

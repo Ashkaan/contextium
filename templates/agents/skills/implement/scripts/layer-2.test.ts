@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "layer-2.ts");
 const TMP = mkdtempSync(join(tmpdir(), "layer-2-test-"));
@@ -58,7 +59,7 @@ function run(
     input: stdin === "" ? "" : stdin.split("\n").map((f) => `${f}\0`).join(""),
     cwd: opts.cwd,
     env,
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: r.stdout, all: `${r.stdout}${r.stderr}` };
 }
@@ -266,8 +267,22 @@ test("case13 newline-named-file-is-one-path", () => {
     encoding: "utf8",
     input: "packages/n\nl/a.test.ts\0",
     env: { ...process.env, CLAUDE_PROJECT_DIR: repo, NODE_TEST_CONTEXT: "" },
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
   assert.ok(r.stdout.includes("PASS: layer-2 packages/n\nl (1 tests)"), `${r.stdout}${r.stderr}`);
+});
+
+test("case14 an-app-folder-with-no-package-runs-its-tests-in-place", () => {
+  const repo = join(TMP, "app-no-package");
+  mkdirSync(join(repo, "apps/nightly-job/src"), { recursive: true });
+  writeFileSync(join(repo, "apps/nightly-job/src/run.ts"), "export {};\n");
+  writeFileSync(join(repo, "apps/nightly-job/run.test.ts"), BAD_TEST);
+  const failed = run("apps/nightly-job/src/run.ts", { repo });
+  assert.equal(failed.rc, 1, failed.all);
+  assert.ok(failed.out.includes("FAIL: layer-2 apps/nightly-job"), failed.all);
+  writeFileSync(join(repo, "apps/nightly-job/run.test.ts"), OK_TEST);
+  const passed = run("apps/nightly-job/src/run.ts", { repo });
+  assert.equal(passed.rc, 0, passed.all);
+  assert.ok(passed.out.includes("PASS: layer-2 apps/nightly-job (1 tests)"), passed.all);
 });

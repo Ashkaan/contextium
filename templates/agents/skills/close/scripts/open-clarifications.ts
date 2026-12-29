@@ -36,7 +36,7 @@ const err = (msg: string): void => {
 };
 
 /** The marker lines of one file, `<name>:<line>: <text>`, comments cut out first. */
-function markers(name: string, text: string): string[] {
+export function markers(name: string, text: string): string[] {
   const lines = text === "" ? [] : text.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
   const hits: string[] = [];

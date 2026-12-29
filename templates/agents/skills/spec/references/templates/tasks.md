@@ -28,8 +28,8 @@ list.
 above. Every new function gets a test task, and so do its error and boundary
 cases; each test is observed RED before the code that makes it green, including
 when the code came first, because a test that has never failed is not evidence.
-Non-code work carries its end-to-end checks as tasks with the exact command and
-expected output. When the work calls a model, add an eval task too: a fixture
+Every spec carries its end-to-end checks in the `e2e-walk` block (below), code
+or not. When the work calls a model, add an eval task too: a fixture
 and a pass bar, re-run whenever the prompt changes. A check that would wait for
 a scheduled run is written as "trigger it now" unless it needs something only
 time produces — the rule is `.agents/skills/implement/SKILL.md` § Run it now,
@@ -48,6 +48,21 @@ into another, or infer permission from technical access. A task names a
 person's sign-in only when the access lookup proves no agent identity can
 perform that step, and then it says so.
 
+**E2E walk**: every spec declares the walk `/implement` runs before review in
+one `e2e-walk` block, one step per line:
+`<id> | command | <shell command that exits non-zero when the outcome is wrong>`
+or `<id> | evidence | <what the capture must show>` (a screenshot or other file,
+judged by eye). Each step runs through `e2e-record.ts`, which keeps its result
+keyed on the source tree, and `validate.ts --phase report` refuses the build
+while a declared step has no current passing record. The form and the record
+are owned by `.agents/skills/implement/scripts/e2e-record.ts`. A step that needs
+the change deployed is a live check instead. The fence's info string is the block's name; a `text` fence is read by nothing.
+
+```e2e-walk
+board-loads | command | P=$(curl -fsS http://127.0.0.1:8787/board) && grep -q 'Open deals' <<<"$P"
+board-phone | evidence | the board at 390 px shows four tiles, none cut off
+```
+
 **Live checks**: a spec that changes something deployed declares the checks
 only the deployed thing can answer in one `live-checks` block, one per line —
 `<id> | <target> | command | <shell command>` (the close runs it) or
@@ -59,10 +74,12 @@ recorded with a file). `<target>` is `workbench` (the repo holding the spec) or
 outside first (a ticket, real traffic, a market move) is a dated watch row, not
 a live check (`.agents/skills/implement/SKILL.md` § Run it now). The close holds until
 each passes on what is live; the form's owner is
-`.agents/skills/close/scripts/live-checks.ts`. Write the resolved command in the
-produced spec's `live-checks` fence; there is no generic command to copy before
-checking the target's identity. An eyes-only entry looks like this (this
-example carries no `live-checks` info string and creates no owed check):
+`.agents/skills/close/scripts/live-checks.ts`. A check that creates a test item
+where people work names removing it as part of the check (same section). Write
+the resolved command in the produced spec's `live-checks` fence; there is no
+generic command to copy before checking the target's identity. An eyes-only
+entry looks like this (this example carries no `live-checks` info string and
+creates no owed check):
 
 ```text
 hero | repo:example-org/marketing-site | evidence | the home page hero shows the new headline

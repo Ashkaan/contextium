@@ -23,6 +23,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -32,8 +33,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "scaffold.ts");
+const AUTHOR = join(dirname(SCRIPT), "..");
 // A scaffolded skill lands under `<workbench>/.agents/skills/`. Skill cases run
 // against a throwaway SKILLS_ROOT — without it they would scaffold into the live
 // tree. REPO_ROOT governs the hook/agent cases, which write into a repo.
@@ -66,7 +69,7 @@ function run(...args: string[]): { out: string; rc: number | null } {
     // NODE_NO_WARNINGS: Node 22's type-stripping warning would land in the
     // output this compares, from the scaffold and from the resolver it spawns.
     env: { ...process.env, SKILLS_ROOT, CONTEXT_WRITE_ROOT: REPO_ROOT, NODE_NO_WARNINGS: "1" },
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { out: `${r.stdout}${r.stderr}`.replace(/\n+$/, ""), rc: r.status };
 }
@@ -146,8 +149,9 @@ test("hook-write both placements", () => {
 });
 
 // ── Case 6b: a scaffolded check takes the close gates' argument ──
-// land.ts calls every gate as `<check> --since origin/<trunk>`. A check that
-// read those two words as file paths would scan nothing and exit 0 behind a gate.
+// land.ts calls a gate as `<check> --since <merge base>` unless it names other
+// arguments. A check that read those two words as file paths would scan nothing
+// and exit 0 behind a gate.
 test("scaffolded check honours --since", () => {
   const name = "zz-scaffold-test-since";
   const r = run("hook", name, "checks");
@@ -252,4 +256,15 @@ test("the hook template's registration command runs the workbench's hook from an
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// A decision record belongs to one workbench: an install has none of them, so a
+// citation in a shipped file names a rule nobody can read.
+test("/author's files cite no numbered decision record", () => {
+  const files = readdirSync(AUTHOR, { recursive: true, encoding: "utf8" }).filter(
+    (f) => /\.(?:md|ts)$/.test(f) && !f.endsWith(".test.ts"),
+  );
+  assert.ok(files.includes("SKILL.md"), "no file was read");
+  const cited = files.filter((f) => /(?<![\w/-])decisions\/\d{4}\b/.test(readFileSync(join(AUTHOR, f), "utf8")));
+  assert.deepEqual(cited, []);
 });

@@ -25,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SUT = path.join(HERE, "blast-radius-symbols.ts");
@@ -72,7 +73,7 @@ function run(input: string, env: Record<string, string> = {}): Run {
     encoding: "utf8",
     input,
     env: { ...process.env, BLAST_RADIUS_PARSER_ROOTS: PARSER_ROOT, ...env },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: r.stdout, err: r.stderr };
 }
@@ -293,6 +294,12 @@ test("the default parser roots include npm's global root", () => {
   const npmGlobal = path.join(tmp, "npm-global", "lib", "node_modules");
   mkdirSync(npmGlobal, { recursive: true });
   for (const p of PARSER_PKGS) symlinkSync(path.join(PARSER_ROOT, p), path.join(npmGlobal, p));
+  // The parser the resolver tries first, where the found root has it.
+  const ts6 = path.join(PARSER_ROOT, "@typescript/typescript6");
+  if (existsSync(ts6)) {
+    mkdirSync(path.join(npmGlobal, "@typescript"));
+    symlinkSync(ts6, path.join(npmGlobal, "@typescript/typescript6"));
+  }
   const bin = path.join(tmp, "fake-npm-bin");
   mkdirSync(bin, { recursive: true });
   const npm = path.join(bin, "npm");
@@ -309,7 +316,7 @@ test("the default parser roots include npm's global root", () => {
     encoding: "utf8",
     input: tsReq("all"),
     env,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   const got = { rc: r.status, out: r.stdout, err: r.stderr };
   assert.equal(got.rc, 0, got.err);

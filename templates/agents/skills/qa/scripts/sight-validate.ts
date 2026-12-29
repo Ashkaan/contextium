@@ -1,6 +1,6 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // sight-validate.ts — the review chain's shape test for a visual review: a
-// vendor's answer counts only when it transcribed every sight code.
+// vendor's answer counts only when it identified every shot by its sight code.
 //
 // Why: the review chain banks the first vendor that exits 0. A vendor that
 // cannot open the images still exits 0 — with "cannot see", or with findings
@@ -18,7 +18,7 @@
 //
 // Usage: POLICY_CHAIN_VALIDATOR=<this file> QA_SIGHT_CODES=<codes file> policy-review.ts …
 //        (the chain then runs `sight-validate.ts <slot output>`)
-// Exit:  0 every code transcribed; 2 usage; otherwise sight-check.ts verify's
+// Exit:  0 every shot identified by its code; 2 usage; otherwise sight-check.ts verify's
 //        (5 no codes, 6 codes missing — a blind answer). The one line on
 //        stderr is the reason the chain quotes.
 
@@ -50,7 +50,7 @@ async function main(): Promise<void> {
   );
   const rc = r.error ? 2 : (r.status ?? 1);
   if (rc !== 0) {
-    const why = /\d+\/\d+ sight codes came back[^\n]*/.exec(r.stderr ?? "")?.[0] ?? `sight-check.ts verify exit ${rc}`;
+    const why = /\d+\/\d+ images verified[^\n]*/.exec(r.stderr ?? "")?.[0] ?? `sight-check.ts verify exit ${rc}`;
     process.stderr.write(`sight-validate: not a visual review — ${why.trim()}\n`);
   }
   exit(rc);

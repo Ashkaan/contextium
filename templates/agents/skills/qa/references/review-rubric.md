@@ -29,7 +29,7 @@ unsupported taste suggestions with their reasons.
 
 | Check | Threshold |
 |---|---|
-| Body size | Content-bearing text ≥14px at any width. This is a legibility floor, not a type-scale opinion — the detector's own floors sit lower (12px/11px), so this row is the binding one. Presentations ≥18px at presentation widths, which are 1280 wide and up (a 720p projector, and the 1280 design size decks are drawn at): a deck is read from across a room. Below 1280 a deck is on a laptop or a tablet and takes the 14px floor. At a phone shape (§ Presentation decks) a deck takes the 14px floor too, because a phone or an upright tablet is read in the hand. |
+| Body size | Content-bearing text ≥14px at any width. This is a legibility floor, not a type-scale opinion — the detector's own floors sit lower (12px/11px), so this row is the binding one. Presentations ≥18px at presentation sizes, which are 1280 wide and 720 tall and up (a 720p projector, and the 1280×720 design size decks are drawn at): a deck is read from across a room. Below 1280 wide, or below 720 tall (a short laptop browser window such as 1280×560), a deck is on a laptop or a tablet and takes the 14px floor. At a phone shape (§ Presentation decks) a deck takes the 14px floor too, because a phone or an upright tablet is read in the hand. |
 | Body text contrast | 4.5:1 minimum (WCAG AA). A contrast failure on content-bearing text is **P1**, not polish. |
 | Large text (≥24px, or ≥18.66px bold: WCAG's 18pt and 14pt bold, 1pt = 1.333px) | 3:1 minimum. Smaller text, bold or not, takes 4.5:1. |
 | UI component / focus indicator | 3:1 against adjacent colors. |
@@ -37,6 +37,23 @@ unsupported taste suggestions with their reasons.
 ## Font evidence
 
 The brief's font evidence names each shot that may be drawn in a fallback font, by route, width and capture phase. On those shots only, a finding about type or wrapping — the typeface, weight, letter width, where a line breaks, how many lines a block takes, text overflowing or truncating its box, unequal heights that come from line counts — is reported with the note beside it ("may be the fallback: Switzer failed to load") and is not graded above **P2** on that evidence alone. Name the check that would settle it: the same route and width captured with its fonts loaded. Every other finding on that shot, and every finding on a shot the font evidence does not list, takes the usual thresholds.
+
+## Height evidence
+
+The brief's height evidence names each still whose parts may not reach the page's foot, by route and width: the page's height changed while it was shot, or a part came back shorter than the rows it was cut for. On those stills only, content that looks missing, cut off or ended early near the foot of the last part — a heading with nothing under it, a list that stops, a row sliced at the image's edge — is reported as "may be a capture fault" with the `height:` line beside it. It is dismissed only after the same content is seen in a live browser at that width, scrolled to the page's foot; otherwise it stands as a page finding at its usual severity. Every other finding on that still takes the usual thresholds.
+
+## List evidence
+
+The brief's list evidence names each still, by route and width, whose list was still going when it was shot. The line says which of two things happened, or both:
+
+- **"cut"**: the list keeps loading, so the still stops 9,000px below the height the page opened at. The list ending at the last part's bottom edge, a row sliced there, and anything the page would show below it (a footer) being absent are expected, and are not findings.
+- **"still loading"**: the capture stopped waiting while rows may still have been arriving. Content that looks missing, blank or ended early near the foot of the last part is reported as "may be a capture fault" with the `list:` line beside it, and dismissed only after the same content is seen in a live browser at that width, scrolled to the page's foot; otherwise it stands as a page finding at its usual severity.
+
+A line that says both takes both rules: only the stop at the bottom edge is expected. A `height:` line on the same still keeps its own rule (§ Height evidence). Every other finding on that still takes the usual thresholds.
+
+## Network evidence
+
+The brief's network evidence names each capture, by route and width, whose files were dropped on every try because this machine's network changed while it loaded. The still and its motion frames may show a sound page without its scripts, styles, fonts, images or data. On that still and those frames only, anything missing, unstyled, blank or showing an error, the whole page included, is reported as "may be a capture fault" with the `network:` line beside it. It is dismissed only after the page is seen whole in a live browser at that width; otherwise it stands as a page finding at its usual severity. Every other finding on that capture, and every finding on a capture the network evidence does not list, takes the usual thresholds: with "none" there, a page showing an error is the page's own fault.
 
 ## Layout and interaction
 
@@ -66,7 +83,7 @@ Tone, voice, and personality are the product's own and are governed by its own v
 
 Whether a surface moves at all is the design's call, not this rubric's. What is checked is whether declared motion actually works and whether the accessibility fallback is honored.
 
-Evidence is `motion/manifest.json` (what the page DECLARED, via `document.getAnimations()`) plus the frame burst `<route>-<width>-t{0,120,260,520}.png` (what actually MOVED).
+Evidence is `motion/manifest.json` (what the page DECLARED, via `document.getAnimations()`) plus the frame burst `<qaShotSlug(route)>-<width>-t{0000,0120,0260,0520}.png` (what actually MOVED).
 
 | Check | Threshold |
 |---|---|

@@ -541,7 +541,7 @@ test(
     r.hasOut("…and is named", "kept .agents/skills/retired-edited");
     const manifest = join(T, ".agents/skills/.contextium-manifest");
     r.check(fileHas(manifest, ".agents/skills/close/SKILL.md\t"), "the manifest records what this release shipped");
-    r.check(!fileHas(manifest, "retired"), "…and no longer what it does not");
+    r.check(!fileHas(manifest, ".agents/skills/retired"), "…and no longer what it does not");
     r.check(
       fileHasLine(join(T, ".agents/hooks/.contextium-manifest"), `.agents/hooks/claude-hooks.json\t${cksum(join(T, ".agents/hooks/claude-hooks.json"))}`),
       "…the hook manifest as rendered",

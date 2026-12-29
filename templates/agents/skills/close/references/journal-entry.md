@@ -112,8 +112,8 @@ summary and nothing else.
 | Section | Holds |
 |---|---|
 | `**Action:**` | the verb, on the same line — one of the closed set under § Field reference |
-| `**Changes:**` | what changed: files, systems, records. A one-off session's small choice goes here, beside the change it explains |
-| `**Findings:**` | what was found, each bullet naming the reading it came from — § Findings |
+| `**Changes:**` | what changed: files, systems, records. A one-off session's small choice goes here, beside the change it explains; and one `correction →` line per kept correction (§ Corrections) |
+| `**Findings:**` | what was found, each bullet naming the reading it came from, and one `skill-run:` line per skill this session changed — § Findings |
 | `**Decisions:**` | links to where a choice lives, and `rejected:` lines — § Decisions. Nothing else |
 | `**Corrections:**` | the user's verbatim words, one quoted bullet per row — § Corrections |
 | `**Lessons:**` | what surprised, and what to do differently |
@@ -207,16 +207,40 @@ because the journal is the memory of what the user turned down.
 
 ### Findings
 
-Optional. Each bullet states what was found and names the reading it came from
-— a command that was run, a `file:line`, a URL. A README, a summary, a memory,
-an earlier write-up or a subagent's report is a claim, not a reading, until it
-was read this session. Nothing checks the content; the convention is what makes
-a Findings bullet worth more than a sentence in Changes.
+Optional, except for the skill-run lines below. Each bullet states what was
+found and names the reading it came from — a command that was run, a
+`file:line`, a URL. A README, a summary, a memory, an earlier write-up or a
+subagent's report is a claim, not a reading, until it was read this session.
+Nothing checks that content; the convention is what makes a Findings bullet
+worth more than a sentence in Changes.
+
+**A changed skill was run (checked, F14).** A session that changed a skill
+ran it once on a real input before its close (root `AGENTS.md` § Skills says
+why), and says so here in one bullet per
+changed skill, in one of two shapes:
+
+- `- skill-run: <skill> — \`<command or /skill invocation>\` → <what came back>`:
+  the command in backticks, then an arrow and what it returned. A skill whose
+  job is an outward act (a send, a post, a payment) is run through its preview
+  or dry run, or up to the step before the act.
+- `- skill-run: <skill> not-run — <why>`: only for a change to prose alone
+  (`SKILL.md`, `references/`, `assets/`); a change to a script (a `.ts` or
+  `.sh` outside `tests/`, `references/`, `assets/` and `state/`) is run.
+
+`<skill>` is the folder name under `.agents/skills/`. A change to tests or `state/`
+alone needs no line. `land.ts` runs the check with the landing's base, so it
+reads which skills changed from git: a changed skill with no line, a
+`not-run` for a script change, a line naming no skill, and a line outside
+**Findings** each refuse the close. Entries from before the
+check existed (`date` and `time` before 2026-12-07 21:09) are left alone.
+
 
 ```markdown
 **Findings:**
 - `land.ts:366` skips the journal gate when the checker file is absent — `sed -n 360,372p close/scripts/land.ts`
 - a month of front matter carries `root_cause_status` values outside the set — `grep -ho '^root_cause_status: .*' journal/2026-01-*/*.md | sort | uniq -c`
+- skill-run: qa — `node --experimental-strip-types .agents/skills/qa/scripts/detect-app.ts ~/code/site` → astro-cf
+- skill-run: close not-run — the change reworded a step's prose only
 ```
 
 ### Field reference
@@ -267,8 +291,9 @@ a Findings bullet worth more than a sentence in Changes.
 
 **What reads the body.** Anything that reports on the journal reads the front
 matter, and of the body the `**Corrections:**` bullets (`- "quote"` — count,
-dates and quotes) and the lines starting `rejected:`. Nothing reads Next, and
-nothing ever did.
+dates and quotes), the `correction →` lines under `**Changes:**`, which leave out
+each correction a check answers (§ Corrections), and rejection entries. Nothing
+reads Next, and nothing ever did.
 
 ### Runtime identity capture (UI-surface sessions)
 
@@ -359,7 +384,10 @@ ahead", a fresh request, an answer to a question that was asked.
 
 Then copy each kept row into `**Corrections:**` **verbatim, in the user's words,
 inside quotes**, one bullet per row and nothing else on the line — anything
-reporting on the journal counts every bullet:
+reporting on the journal counts every bullet. The one exception is an option
+pick the user typed (`"1b"`), which alone says nothing: drop it when it only
+answered a question, or keep it with the option's label,
+`- "1b" — <the option's label>`. The journal check (F13) refuses a bare pick:
 
 ```markdown
 **Corrections:**
@@ -372,6 +400,25 @@ append a defence, an explanation of what the agent meant, or a note that it was
 already fixed — the fix belongs in `**Changes:**`. A paraphrase turns the only
 independent signal in the entry back into the agent's account of itself, which
 is the entire defect this section exists to remove.
+
+**Then answer each one** under `**Changes:**`, one line per kept correction, in
+the same order:
+
+```markdown
+- correction → check .agents/skills/demo/scripts/draft.test.ts:41
+- correction → one-off: a judgment about tone no script can decide
+```
+
+`check <path>:<line>` names a test, hook or lint this landing added or fixed
+that fails without the fix, by its path from the repo root — never a `.md`, since
+an instruction is not a check. A check that existed unchanged is the one that
+missed it. `one-off: <reason>` says why no check in this repo can answer it; a
+check that lives in another repo is named here, by repo and path. `->` reads as
+`→`. The journal check (F13) refuses an entry whose answers do not match its
+corrections one for one, and at the landing (`land.ts` passes `--since`) a
+`check` whose file this landing did not change. Anything reporting on the
+journal still sees every correction a check does not answer, each `one-off`
+among them, so a repeat surfaces.
 
 Zero kept rows is a real and common outcome: omit the section rather than
 reaching for something to fill it. This step never halts the close — a thread

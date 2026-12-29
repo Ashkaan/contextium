@@ -19,7 +19,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -238,12 +238,16 @@ test("down missing runfile → exit 2", () => assert.equal(run(["down", "--runfi
 test("unknown subcommand → exit 2", () => assert.equal(run(["sideways"]).rc, 2));
 
 // Loaded into the bind probe's node through NODE_OPTIONS: every listen fails
-// with the code in FAKE_BIND_ERROR, as a sandbox that denies binding does.
+// with the code in FAKE_BIND_ERROR, as a sandbox that denies binding does, and
+// writes that code to FAKE_BIND_MARK, so a probe that died before loading it
+// (any nonzero exit also reads as not free) cannot pass for a denied bind.
 const DENY = join(TMP, "deny-bind.cjs");
+const MARK = join(TMP, "deny-bind.mark");
 writeFileSync(
   DENY,
   `const net = require("node:net");
 net.Server.prototype.listen = function () {
+  require("node:fs").appendFileSync(process.env.FAKE_BIND_MARK, process.env.FAKE_BIND_ERROR + "\\n");
   const e = Object.assign(new Error("bind denied"), { code: process.env.FAKE_BIND_ERROR });
   process.nextTick(() => this.emit("error", e));
   return this;
@@ -255,8 +259,10 @@ function portFreeUnder(bin: string, port: number, code = ""): boolean {
   const saved = { PATH: process.env.PATH, NODE_OPTIONS: process.env.NODE_OPTIONS };
   process.env.PATH = bin;
   if (code !== "") {
-    process.env.NODE_OPTIONS = `--require ${DENY}`;
+    // Quoted: NODE_OPTIONS splits on spaces, --require takes a path, not a URL.
+    process.env.NODE_OPTIONS = `--require "${DENY}"`;
     process.env.FAKE_BIND_ERROR = code;
+    process.env.FAKE_BIND_MARK = MARK;
   }
   try {
     return qaPortFree(port);
@@ -265,6 +271,7 @@ function portFreeUnder(bin: string, port: number, code = ""): boolean {
     if (saved.NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = saved.NODE_OPTIONS;
     delete process.env.FAKE_BIND_ERROR;
+    delete process.env.FAKE_BIND_MARK;
   }
 }
 
@@ -273,7 +280,13 @@ function portFreeUnder(bin: string, port: number, code = ""): boolean {
 test("neither ss nor lsof: a bind denied (EPERM) or impossible on every family reads not free", () => {
   lsof(false);
   for (const code of ["EPERM", "EINVAL", "EAFNOSUPPORT"]) {
+    rmSync(MARK, { force: true });
     assert.equal(portFreeUnder(NOSS, 4244, code), false, `a bind failing with ${code} read as free`);
+    assert.match(
+      existsSync(MARK) ? readFileSync(MARK, "utf8") : "",
+      new RegExp(`^${code}$`, "m"),
+      `${code}: the bind was never denied`,
+    );
   }
 });
 

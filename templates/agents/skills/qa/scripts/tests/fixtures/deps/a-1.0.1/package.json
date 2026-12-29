@@ -1,0 +1,11 @@
+{
+  "name": "deps-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "dep-a": "1.0.1"
+  },
+  "optionalDependencies": {
+    "dep-plat": "2.0.0"
+  }
+}

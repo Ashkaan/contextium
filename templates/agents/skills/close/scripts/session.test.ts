@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "./tests/sqlite-child.ts";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "session.ts");
 const TMP = mkdtempSync(join(tmpdir(), "session-test-"));
@@ -38,7 +39,7 @@ function run(t3: string, env: Record<string, string>, ...args: string[]): Run {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
     env: e,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { out: r.stdout ?? "", err: r.stderr ?? "", rc: r.status ?? -1 };
 }
@@ -109,6 +110,19 @@ main.add(TID, 7, "compaction", "completed", { beforeTokenCount: 361620, afterTok
 main.add(TID, 8, "mystery_kind", "completed", { title: "something new from T3" });
 main.add(TID, 10, "user_message", "completed", { text: "Agent restart notice", createdBy: "agent" });
 main.add(OTHER, 1, "user_message", "completed", { text: "another thread's words", createdBy: "user" });
+
+test("an item stamped on a day the calendar lacks gets no day header, never a March 2 one", () => {
+  const odd = t3Home("impossible-day");
+  odd.add(TID, 1, "user_message", "completed", {
+    text: "when was this?",
+    createdBy: "user",
+    startedAt: "2026-02-30T18:00:00.000Z",
+  });
+  const r = run(odd.home, { WORKBENCH_THREAD_ID: TID });
+  assert.equal(r.rc, 0, r.err);
+  assert.ok(r.out.includes("when was this?"), r.out);
+  assert.ok(!r.out.includes("═══ 2026-03-02 ═══"), r.out);
+});
 
 test("prints the session in ordinal order, messages in full", () => {
   const r = run(main.home, { WORKBENCH_THREAD_ID: TID });
@@ -252,7 +266,7 @@ test("an unsupported page size is refused, never looped on", () => {
     const r = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", code], {
       encoding: "utf8",
       env: { ...process.env, HOME: join(TMP, "home") },
-      timeout: 10_000,
+      timeout: CHILD_LIMIT_MS,
     });
     assert.equal(r.signal, null, `paginate(${JSON.stringify(list)}, ${size}) returned, not looped`);
     assert.notEqual(r.status, 0, `paginate(${JSON.stringify(list)}, ${size}) is refused`);
@@ -262,7 +276,7 @@ test("an unsupported page size is refused, never looped on", () => {
   const ok = `import { paginate } from ${JSON.stringify(SCRIPT)}; process.stdout.write(paginate(["abcdef"], 16).join("|"));`;
   const r = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", ok], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.replaceAll("[… continued]\n", "").replaceAll("|", ""), "abcdef");

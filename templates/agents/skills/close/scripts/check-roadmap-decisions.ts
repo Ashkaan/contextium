@@ -181,7 +181,6 @@ function main(): number {
   const touched = [...diff.out.split("\0"), ...others.out.split("\0")];
   const changed = new Set(touched.filter((p) => /^projects\/.+\/ROADMAP\.md$/.test(p)));
   const reports = new Set(touched.filter((p) => /^projects\/.+\/specs\/[^/]+\/report\.md$/.test(p)));
-  // One line in the firing log the daily optimizer counts.
 
   const today = new Intl.DateTimeFormat("en-CA").format(new Date());
   let open = 0;

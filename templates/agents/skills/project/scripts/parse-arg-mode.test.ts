@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "parse-arg-mode.ts");
 
@@ -20,7 +21,7 @@ function run(args: string[]) {
   // on stderr, and one case asserts stderr is empty.
   const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", SUT, ...args], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { out: r.stdout, err: r.stderr, rc: r.status };

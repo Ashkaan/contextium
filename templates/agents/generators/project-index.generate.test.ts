@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = spawnSync("git", ["-C", HERE, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout.trim();
@@ -50,6 +51,7 @@ interface Project {
   dir?: string;
   /** Frontmatter as key/value pairs; `null` writes a README with no frontmatter. */
   fm: Record<string, string> | null;
+  rows?: string[];
 }
 
 /** A project README: full frontmatter by default, any key overridable, a
@@ -79,6 +81,16 @@ function fixture(projects: Project[]): { root: string; env: NodeJS.ProcessEnv; s
   const gen = join(root, GENERATOR_REL);
   mkdirSync(gen, { recursive: true });
   for (const f of SIBLINGS) copyFileSync(join(HERE, f), join(gen, f));
+  mkdirSync(join(root, ".agents/packages/cli-exit"), { recursive: true });
+  copyFileSync(join(HERE, "../packages/cli-exit/cli-exit.ts"), join(root, ".agents/packages/cli-exit/cli-exit.ts"));
+  for (const file of [
+    "skills/close/scripts/roadmap.ts",
+    "skills/close/scripts/trunk.ts",
+    "packages/calendar-day/calendar-day.ts",
+  ]) {
+    mkdirSync(join(root, ".agents", dirname(file)), { recursive: true });
+    copyFileSync(join(HERE, "..", file), join(root, ".agents", file));
+  }
 
   mkdirSync(join(root, "projects"));
   projects.forEach((p, i) => {
@@ -87,6 +99,18 @@ function fixture(projects: Project[]): { root: string; env: NodeJS.ProcessEnv; s
     const body = p.fm === null ? "# no frontmatter here\n" : readme(p.fm);
     mkdirSync(join(root, "projects", domain, dir), { recursive: true });
     writeFileSync(join(root, "projects", domain, dir, "README.md"), body);
+    if (p.rows) {
+      writeFileSync(
+        join(root, "projects", domain, dir, "ROADMAP.md"),
+        [
+          "# Roadmap: Test",
+          "| ID | Sub-feature | Depends on | Status | Sub-spec | Scope boundary |",
+          "|---|---|---|---|---|---|",
+          ...p.rows,
+          "",
+        ].join("\n"),
+      );
+    }
   });
 
   const home = join(root, "home");
@@ -99,7 +123,7 @@ function run(fx: { env: NodeJS.ProcessEnv; script: string }, ...args: string[]):
   const r = spawnSync(process.execPath, ["--experimental-strip-types", fx.script, ...args], {
     encoding: "utf8",
     env: fx.env,
-    timeout: 60000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { code: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
@@ -232,7 +256,7 @@ test("B5: a duplicate project name keeps both rows, told apart by their folders"
 // ── sorting: high before medium before low ──────────────────────────────────
 test("sorts active by priority (high → medium)", () => {
   const r = compact([{ fm: { project: "m", priority: "medium" } }, { fm: { project: "h", priority: "high" } }]);
-  assert.match(r.stdout, /\|🔴\| `h` \| demo description \|\n\|🟡\| `m` \| demo description \|/);
+  assert.match(r.stdout, /\|🔴\| `h` \| demo description \| — \| — \|\n\|🟡\| `m` \| demo description \|/);
 });
 
 // ── discovery drops ────────────────────────────────────────────────────────
@@ -266,7 +290,50 @@ test("--compact prints (none) for empty sections and a Completed line", () => {
 
 test("--compact renders Active as a markdown table with a backticked slug", () => {
   const r = compact([{ fm: { project: "alpha", priority: "high" } }]);
-  assert.match(r.stdout, /\| \| Project \| One-line \|\n\|---\|---\|---\|\n\|🔴\| `alpha` \|/);
+  assert.match(
+    r.stdout,
+    /\| \| Project \| One-line \| Open rows \| Next check \|\n\|---\|---\|---\|---:\|---\|\n\|🔴\| `alpha` \|/,
+  );
+});
+
+test("--compact counts unfinished work and shows verification dates separately", () => {
+  const result = compact([
+    {
+      fm: { project: "active-check" },
+      rows: [
+        "| R1 | confirm rollout | — | blocked: 2026-12-09 live use | — | Verification only |",
+        "| R2 | ready work | — | planned | — | — |",
+        "| R3 | finished | — | done | — | — |",
+        "| R4 | dropped | — | closed: obsolete | — | — |",
+        "| R5 | merged | — | absorbed by R3 | — | — |",
+        "| R6 | earlier check | — | blocked: 2026-12-02 live use | — | Verification only |",
+      ],
+    },
+    {
+      fm: { project: "waiting-on-result", status: "blocked", "blocked-on": "R1: 2026-12-03 live use" },
+      rows: [
+        "| R1 | confirm rollout | — | blocked: 2026-12-03 live use | — | Verification only |",
+        "| R2 | follow-up work | R1 | planned | — | — |",
+      ],
+    },
+    {
+      fm: { project: "monitoring", status: "monitor" },
+      rows: ["| R1 | confirm rollout | — | blocked: 2026-12-05 live use | — | Verification only: confirm live use |"],
+    },
+    { fm: { project: "no-open-rows" }, rows: [] },
+    { fm: { project: "invalid-roadmap" }, rows: ["| R1 | unknown | — | typo | — | — |"] },
+  ]);
+  const [active, blocked, monitoring] = result.stdout.split(/\*\*(?:Blocked|Monitoring) — \d+\*\*/);
+  assert.match(active, /`active-check` \| demo description \| 1 \| 2026-12-02 \|/);
+  assert.match(active, /`no-open-rows` \| demo description \| 0 \| — \|/);
+  assert.match(active, /`invalid-roadmap` \| demo description \| — \| — \|/);
+  assert.match(
+    blocked,
+    /`waiting-on-result` \| demo description \| 1 \| 2026-12-03 \|/,
+    "work behind a check counts as open on a Blocked project",
+  );
+  assert.match(result.stdout, /\*\*Monitoring — 1\*\*/);
+  assert.match(monitoring, /`monitoring` \| demo description \| 0 \| 2026-12-05 \|/);
 });
 
 // render-index.ts hands the view a scratch tree (origin/main's READMEs plus the
@@ -444,6 +511,32 @@ test("--compact names an active project whose row does not render, and exits non
 test("--compact with nothing dropped exits 0 and carries no such line", () => {
   const r = compact([{ fm: {} }]);
   assert.doesNotMatch(r.stdout, /could not be read/);
+});
+
+// Work left behind a date reads Blocked, so Monitoring is only finished work,
+// and no view or --json row splits it into a Waiting group.
+test("the full index and the --json rows carry no Waiting split", () => {
+  const fx = fixture([
+    {
+      fm: { project: "monitoring", status: "monitor" },
+      rows: ["| R1 | confirm rollout | — | blocked: 2026-12-05 live use | — | Verification only: confirm live use |"],
+    },
+  ]);
+  try {
+    const full = run(fx);
+    assert.equal(full.code, 0, full.stderr);
+    assert.doesNotMatch(full.stdout, /### Waiting/);
+    assert.match(full.stdout, /### Monitoring — only verification left[^]*\[monitoring\]/);
+    const json = run(fx, "--json");
+    assert.equal(json.code, 0, json.stderr);
+    const data = JSON.parse(json.stdout) as { monitor: Array<Record<string, unknown>> };
+    assert.deepEqual(
+      data.monitor.map((p) => [p.project, "waiting" in p]),
+      [["monitoring", false]],
+    );
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
 });
 
 // ── --json ──────────────────────────────────────────────────────────────────

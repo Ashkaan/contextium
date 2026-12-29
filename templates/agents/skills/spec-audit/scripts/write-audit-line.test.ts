@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "write-audit-line.ts");
 const TMP = mkdtempSync(join(tmpdir(), "write-audit-line-test-"));
@@ -39,7 +40,7 @@ function run(...args: string[]) {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT, ...args], {
     encoding: "utf8",
     env: { ...process.env, NODE_NO_WARNINGS: "1" },
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { rc: r.status, err: r.stderr.replace(/\n+$/, "") };

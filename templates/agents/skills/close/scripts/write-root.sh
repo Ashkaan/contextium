@@ -249,6 +249,22 @@ if [ -n "${T3_WT}" ] && [ -d "${T3_WT}" ]; then
   fi
 fi
 
+# ── A satellite this thread already holds ──────────────────────────────────
+#
+# A tool that hands a long /implement row to a fresh thread moves the
+# predecessor's ledger rows to it (implement/scripts/handoff-note.ts). An
+# adopted satellite keeps the predecessor's path and branch, so the
+# thread's own ledger is asked first: a new worktree here would split the row's
+# edits in that repo across two branches.
+if [ -f "${LEDGER}" ]; then
+  while IFS=$'\t' read -r HELD HELD_SHARED _; do
+    [ "${HELD_SHARED}" = "${SHARED}" ] && [ -d "${HELD}" ] || continue
+    [ "$(canonical_shared "${HELD}" || true)" = "${SHARED}" ] || continue
+    printf '%s\n' "${HELD}"
+    exit 0
+  done <"${LEDGER}"
+fi
+
 # A worktree the thread already has — one it adopted, or a satellite an
 # earlier call made — is the answer before any new one is considered.
 if HAVE="$(ledger_live "${SHARED}")"; then

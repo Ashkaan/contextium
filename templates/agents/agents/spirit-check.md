@@ -1,10 +1,6 @@
 ---
 name: spirit-check
-description: >-
-  Flags drift between a SPEC's interpretation and the user's verbatim ask —
-  shape, scope and vocabulary inflation, dropped premises — reading ONLY the
-  user's literal words and the SPEC's behavior contract, dispatched after SPEC
-  writing alongside the adversarial reviewer that hunts holes instead.
+description: Flags drift between a spec's interpretation and the user's verbatim ask, reading only their words and its contract.
 model: inherit
 tools: [Read]
 peers: [.agents/skills/spec-audit/SKILL.md, .agents/skills/project/SKILL.md]

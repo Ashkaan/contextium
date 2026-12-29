@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "find-project.ts");
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "find-project-test.")));
@@ -28,7 +29,7 @@ function run(...args: string[]) {
     encoding: "utf8",
     cwd: tmp,
     env: { ...env, NODE_NO_WARNINGS: "1" },
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   return { out: r.stdout.replace(/\n+$/, ""), err: r.stderr, rc: r.status };

@@ -1,0 +1,8 @@
+{
+  "name": "deps-local",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "dep-local": "file:vendor/dep-local-1.0.0.tgz"
+  }
+}

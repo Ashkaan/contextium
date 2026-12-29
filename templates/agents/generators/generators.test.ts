@@ -3,11 +3,11 @@
 // carries. The project index has its own suite, project-index.generate.test.ts.
 // Run: node --test --experimental-strip-types templates/agents/generators/generators.test.ts
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseFrontmatter } from "./parse_frontmatter.ts";
@@ -70,10 +70,13 @@ test("parseFrontmatter: a missing next: is undefined, not empty", () => {
 // integrations/README.md is hand-maintained: it holds the manifest schema the
 // integration-manifest check enforces. The index prints; a run with no flags
 // must never replace that README.
+const SCRATCH = mkdtempSync(join(tmpdir(), "generators-test-"));
+after(() => rmSync(SCRATCH, { recursive: true, force: true }));
+
 // A throwaway workbench holding these generators and one readable integration.
 function integrationFixture(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  const root = mkdtempSync(join(tmpdir(), "integration-index-"));
+  const root = mkdtempSync(join(SCRATCH, "integration-index-"));
   cpSync(here, join(root, ".agents", "generators"), { recursive: true });
   mkdirSync(join(root, "integrations", "demo"), { recursive: true });
   writeFileSync(

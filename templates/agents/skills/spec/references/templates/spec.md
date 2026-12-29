@@ -38,8 +38,9 @@
   a reviewer that sees "1) a" without its option cannot check any decision
   built on it. A row whose Source is `user` without a quote is not a decision
   the user made on the record. A question asked and answered may also be written as spec-kit's clarify bullet,
-  `- Q: <question> → A: <final answer>`. When no grill ran this section reads
-  `N/A — no grill (ad-hoc spec)`; it is never removed. Any item still open
+  `- Q: <question> → A: <final answer>`. Apply the ad hoc decision-ledger rule
+  in .agents/skills/spec/SKILL.md before using `N/A — no grill (ad-hoc spec)`. Keep this
+  section on every spec. Any item still open
   stays in the spec as `[NEEDS CLARIFICATION: …]` where it belongs; no
   `/implement` runs while one remains. This sentence lives in a comment because
   .agents/skills/close/scripts/open-clarifications.ts counts the marker anywhere outside
@@ -130,7 +131,11 @@
 <!--
   CONTEXTIUM: cover every boundary shape (AGENTS.md § Standards → Plan the four before building) — 0 / empty,
   1, empty / null, max, error / invalid — one bullet each, or `N/A — <reason>`.
-  A bullet describing existing code cites `file:line`, read, not remembered.
+  A bullet describing existing code cites `file:line`, read, not remembered. A
+  task that repeats until a measured bar is met (eval runs, retries, rounds)
+  states its cap at max and what the build does at the cap, from a
+  Clarifications row: a build may run unattended, so a cap it must ask for
+  stalls it.
 -->
 
 <!-- /contextium -->
@@ -235,3 +240,11 @@ Not covered:
 - [Assumption about scope boundaries, e.g., "Mobile support is out of scope for v1"]
 - [Assumption about data/environment, e.g., "Existing authentication system will be reused"]
 - [Dependency on existing system/service, e.g., "Requires access to the existing user profile API"]
+<!-- contextium: roadmap-dependencies -->
+
+### Roadmap dependencies
+
+<!-- Omit this section when the row has no roadmap dependencies. -->
+
+- [entry from Depends on] — [required upstream result]
+<!-- /contextium -->

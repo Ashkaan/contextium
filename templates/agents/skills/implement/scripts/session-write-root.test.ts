@@ -30,6 +30,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI_EXIT = resolve(HERE, "../../../packages/cli-exit/cli-exit.ts");
@@ -117,7 +118,7 @@ function swr(
     encoding: "utf8",
     env,
     cwd,
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: `${r.stdout}${r.stderr}`.replace(/\n+$/, "") };
 }
@@ -344,7 +345,7 @@ function viaImport(code: string, extra: NodeJS.ProcessEnv): string {
     encoding: "utf8",
     cwd: REPO,
     env: { ...BASE_ENV, ...extra },
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   return `${r.stdout}${r.stderr}`;
 }

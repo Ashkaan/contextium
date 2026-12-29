@@ -27,6 +27,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 // Home isolation. Anything the linters this exercises write under $HOME (a
 // telemetry log, say) would count a test fixture as a real firing, and the
@@ -126,7 +127,7 @@ function node(script: string, args: string[], opts: { env?: NodeJS.ProcessEnv; c
     encoding: "utf8",
     env: opts.env ?? ENV,
     cwd: opts.cwd,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: `${r.stdout}${r.stderr}`, stdout: r.stdout.replace(/\n+$/, "") };
 }
@@ -332,18 +333,19 @@ function writeSkill(name: string, desc: string, lines: number): string {
   return join(dir, "SKILL.md");
 }
 
-// P1/P2: description over the 1,024-char cap (the Agent Skills spec's) → FAIL;
-// at the cap → no cap error.
-test("desc-cap 1025-fails 1024-ok", () => {
+// P1/P2: description over the 120-character cap (AGENTS.md § Skill
+// shape, checked by check-skills.ts) → FAIL; at the cap → no cap error.
+test("desc-cap 121-fails 120-ok", () => {
   const name = "zz-verify-desccap";
-  let p = writeSkill(name, "x".repeat(1025), 5);
-  assert.notEqual(verifyRc("skill", p), 0, "desc-cap: 1025-char description should fail");
-  p = writeSkill(name, "x".repeat(1024), 5);
+  let p = writeSkill(name, "x".repeat(121), 5);
+  assert.notEqual(verifyRc("skill", p), 0, "desc-cap: 121-char description should fail");
+  assert.ok(verifyOut("skill", p).includes("description is 121 characters"), "desc-cap: names the length");
+  p = writeSkill(name, "x".repeat(120), 5);
   const out = verifyOut("skill", p);
   assert.equal(
     /exceeds|description is/i.test(out),
     false,
-    `desc-cap: 1024-char description should pass the cap gate: ${out}`,
+    `desc-cap: 120-char description should pass the cap gate: ${out}`,
   );
 });
 
@@ -365,18 +367,27 @@ test("first-person rejected", () => {
     assert.equal(verifyRc("skill", path), 0, `single-quoted trigger: ${description}`);
   }
   const apostrophes = writeSkill("zz-verify-fp-apostrophes", "Tracks the user's tasks; I update the client's list.", 5);
-  assert.match(verifyOut("skill", apostrophes), /first-person/, "possessive apostrophes must not hide first-person prose");
+  assert.match(
+    verifyOut("skill", apostrophes),
+    /first-person/,
+    "possessive apostrophes must not hide first-person prose",
+  );
 });
 
-// P2/P4: an agent description longer than one sentence → FAIL; a one-sentence
-// description carrying dotted names, an abbreviation and a decimal must NOT
-// read as several (those dots are not sentence ends). Skills are exempt: the
-// spec folds "when to use it" into the description, so a skill's is at least
-// two sentences, and its length is the only cap.
-test("one-sentence enforced for agents only; a long two-sentence skill passes", () => {
-  const p = writeSkill("zz-verify-onesentence", "Scaffolds a thing for the repo. Use it when authoring one.", 600);
+// P2/P4: a skill or agent description longer than one sentence → FAIL; a
+// one-sentence description carrying dotted names, a version and a decimal must
+// NOT read as several (those dots are not sentence ends). The body has no
+// length cap (AGENTS.md § Skill shape).
+test("one-sentence enforced for skills and agents; a long one-sentence skill passes", () => {
+  let p = writeSkill("zz-verify-onesentence", "Scaffolds a thing for the repo. Use it when authoring one.", 5);
+  assert.ok(verifyOut("skill", p).includes("sentences"), "one-sentence: a two-sentence skill description should fail");
+  p = writeSkill(
+    "zz-verify-onesentence",
+    "Scaffolds a thing in SKILL.md, a v1.2 file; use it when authoring one.",
+    600,
+  );
   const r = verify("skill", p);
-  assert.equal(r.rc, 0, `one-sentence: a 600-line two-sentence skill should pass; got ${r.rc}: ${r.out}`);
+  assert.equal(r.rc, 0, `one-sentence: a 600-line one-sentence skill should pass; got ${r.rc}: ${r.out}`);
 
   const agent = join(REPO_ROOT, ".agents/agents/zz-verify-onesentence-agent.md");
   writeFileSync(
@@ -578,9 +589,10 @@ test("ref https-ok local-flagged", () => {
 // the workbench's .agents/hooks.json (Antigravity) — so verify.ts WARNs
 // (non-blocking) when none does; with no workbench root it says it could not
 // look rather than claiming "not wired" about a file it never opened. A check
-// under .agents/checks/ gets no wiring claim at all: what fires a check is a
-// close gate in land.ts, and a WARN against a dispatcher that does not exist
-// would report every check unwired.
+// under .agents/checks/ gets no wiring claim at all: a close gate in land.ts
+// fires one that meets the admission rule in references/hook.md and the rest
+// run by hand, and a WARN against a dispatcher that does not exist would report
+// every check unwired.
 test("hook-wiring top-level-warns check-silent root-unresolved-says-so", () => {
   const name = "zz-verify-wiring";
   const iso = mkdtempSync(join(TMP, "iso-"));
@@ -591,6 +603,10 @@ test("hook-wiring top-level-warns check-silent root-unresolved-says-so", () => {
     join(SCRIPT_DIR, "../../../packages/cli-exit/cli-exit.ts"),
     join(iso, "templates/agents/packages/cli-exit/cli-exit.ts"),
   );
+  // verify.ts imports the shared checker's description reader.
+  mkdirSync(join(iso, "templates/agents/checks"), { recursive: true });
+  for (const f of ["check-skills.ts", "yaml-scalar.ts"])
+    copyFileSync(join(SCRIPT_DIR, "../../../checks", f), join(iso, "templates/agents/checks", f));
   const isoVerify = join(iso, "templates/agents/skills/author/scripts/verify.ts");
   const path = scaffold("hook", name);
 
@@ -668,6 +684,9 @@ test("hook-wiring climb finds the installed workbench through a home link", () =
     join(SCRIPT_DIR, "../../../packages/cli-exit/cli-exit.ts"),
     join(wb, ".agents/packages/cli-exit/cli-exit.ts"),
   );
+  mkdirSync(join(wb, ".agents/checks"));
+  for (const f of ["check-skills.ts", "yaml-scalar.ts"])
+    copyFileSync(join(SCRIPT_DIR, "../../../checks", f), join(wb, ".agents/checks", f));
   symlinkSync(join(wb, ".agents/skills"), join(fakeHome, ".agents/skills"));
   const linked = join(fakeHome, ".agents/skills/author/scripts/verify.ts");
   const path = scaffold("hook", name);
@@ -680,16 +699,23 @@ test("hook-wiring climb finds the installed workbench through a home link", () =
   assert.equal(r.out.includes("WARN"), false, `hook-wiring-climb: the climb should find the workbench and its manifest: ${r.out}`);
 });
 
-// The dots that are not sentence ends — an abbreviation, a dotted filename, a
-// decimal — must not split a one-sentence agent description.
-test("abbreviation, dotted name and decimal are one sentence", () => {
+// The dots that are not sentence ends — a dotted filename, a decimal — must not
+// split a one-sentence agent description. An abbreviation followed by a space
+// does: the count is mechanical, so a description spells it out (AGENTS.md
+// § Skill shape).
+test("a dotted name and a decimal are one sentence; an abbreviation is spelled out", () => {
   const agent = join(REPO_ROOT, ".agents/agents/zz-verify-dots-agent.md");
-  writeFileSync(
-    agent,
-    "---\nname: zz-verify-dots-agent\ndescription: Reviews diffs (e.g. a SKILL.md edit or a 1.5 MB fixture) when /implement-audit dispatches it.\nmodel: inherit\ntools:\n  - Read\npeers: []\n---\nbody\n",
-  );
-  const r = verify("agent", agent);
-  assert.equal(r.rc, 0, `dots-not-sentences: one sentence with e.g./SKILL.md/1.5 should pass; got ${r.rc}: ${r.out}`);
+  const write = (example: string): void =>
+    writeFileSync(
+      agent,
+      `---\nname: zz-verify-dots-agent\ndescription: Reviews diffs (${example} a SKILL.md edit or a 1.5 MB fixture) when /implement-audit dispatches it.\nmodel: inherit\ntools:\n  - Read\npeers: []\n---\nbody\n`,
+    );
+  write("such as");
+  let r = verify("agent", agent);
+  assert.equal(r.rc, 0, `dots-not-sentences: one sentence with SKILL.md/1.5 should pass; got ${r.rc}: ${r.out}`);
+  write("e.g.");
+  r = verify("agent", agent);
+  assert.match(r.out, /agent description is 2 sentences/, "an abbreviation followed by a space ends a sentence");
 });
 
 // ── An agent's YAML is checked even where PyYAML is not installed ──
@@ -717,4 +743,24 @@ test("agent-yaml checked without PyYAML", () => {
     out.includes("does not parse as YAML"),
     `agent-yaml-nopyyaml: an unquoted ': ' passed without PyYAML: ${out}`,
   );
+});
+
+// The skill branch reads the frontmatter as the shared checker and the
+// published validator do: an opening `--- ` still holds the description.
+test("an opening fence with a trailing space still yields the description", () => {
+  const name = "zz-verify-fence";
+  const p = writeSkill(name, "Scaffolds a thing; use it when authoring one.", 5);
+  writeFileSync(p, readFileSync(p, "utf8").replace(/^---\n/, "--- \n"));
+  const r = verify("skill", p);
+  assert.equal(r.rc, 0, `a "--- " fence should verify clean: ${r.out}`);
+});
+
+// The skill branch judges the description the shared checker decoded: a YAML
+// comment after it is not prose.
+test("a skill description is judged on its decoded value, comments dropped", () => {
+  const name = "zz-verify-comment";
+  const p = writeSkill(name, "Checks files on request. # We use this phrasing.", 5);
+  writeFileSync(p, readFileSync(p, "utf8").replace(/^---\n/, "--- \n"));
+  const r = verify("skill", p);
+  assert.equal(r.rc, 0, `a trailing YAML comment is not first-person prose: ${r.out}`);
 });

@@ -107,19 +107,19 @@ const newRepo = (name: string): string => repoWith(name, { "theme.css": THEME })
   test("not after the worktree's folder", () => lacks(design(wt), "29188b12"));
 
   // An app in a subdirectory keeps its own name.
-  const nested = join(wt, "apps", "finance-portal");
+  const nested = join(wt, "apps", "sample-portal");
   mkdirSync(nested, { recursive: true });
   writeFileSync(join(nested, "theme.css"), THEME);
   const n = gen(nested);
   test("a nested app's file is written", () => assert.equal(n.rc, 0, n.out));
-  test("and named after its own folder, not the repo", () => has(design(nested), "name: Finance-Portal"));
+  test("and named after its own folder, not the repo", () => has(design(nested), "name: Sample-Portal"));
 
   // `.` from inside the app is the same app.
   const dot = spawnSync(process.execPath, ["--experimental-strip-types", GEN, "--print", "."], {
     cwd: nested,
     encoding: "utf8",
   });
-  test("`.` inside an app names that app", () => has(dot.stdout, "name: Finance-Portal"));
+  test("`.` inside an app names that app", () => has(dot.stdout, "name: Sample-Portal"));
 }
 
 // ── 3. Removing the key is the claim that it is now real ──────────────────
@@ -280,6 +280,49 @@ writeFileSync(join(REPO3, "DESIGN.md"), HANDWRITTEN);
   gen(repo);
   test("a backslash-escaped closing quote ends the value without the backslash", () =>
     assert.equal(fontFamily(repo), '    fontFamily: "Arial"'));
+}
+
+// ── 5h. A comment in a Tailwind config neither ends the colour list nor joins it ─
+// The reader counts braces, so a `}` in a comment closed `colors` early and lost
+// every colour after it, and a commented-out colour was listed as a live one.
+{
+  const tailwind = (name: string, colors: string): string => {
+    const r = gen(
+      "--print",
+      repoWith(name, {
+        "tailwind.config.ts": `export default {
+  content: ["./src/**/*.tsx"],
+  theme: {
+    colors: {
+${colors}
+      ink: "#1b232c",
+      sand: "#f4efe6",
+    },
+  },
+};
+`,
+      }),
+    );
+    return r.out;
+  };
+  const line = tailwind("tw-line-comment", "      // the brand's old set ended at }");
+  test("a } in a // comment keeps the colours after it", () => {
+    has(line, 'ink: "#1b232c"');
+    has(line, 'sand: "#f4efe6"');
+  });
+  const block = tailwind("tw-block-comment", "      /* } */");
+  test("a } in a /* */ comment keeps the colours after it", () => {
+    has(block, 'ink: "#1b232c"');
+    has(block, 'sand: "#f4efe6"');
+  });
+  const old = tailwind("tw-old-colours", '      // old: "#ff0000",\n      /* older: "#ff0001" */');
+  test("a colour commented out with // is not listed", () => lacks(old, "#ff0000"));
+  test("nor one commented out with /* */", () => lacks(old, "#ff0001"));
+  const plain = tailwind("tw-glob", "");
+  test("a /** glob in the same config is not a comment", () => {
+    has(plain, 'ink: "#1b232c"');
+    has(plain, 'sand: "#f4efe6"');
+  });
 }
 
 // ── 6. No tokens at all is still a distinct outcome ───────────────────────

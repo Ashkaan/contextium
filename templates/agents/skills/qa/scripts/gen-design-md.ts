@@ -33,6 +33,7 @@ import { spawnSync } from "node:child_process";
 import { type Dirent, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, extname } from "node:path";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { codeFrom } from "./element-scan.ts";
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -294,7 +295,8 @@ async function main(): Promise<void> {
   for (const tw of tailwindFiles) {
     let txt: string;
     try {
-      txt = readFileSync(tw, "utf8");
+      // Comments out: `grab` counts braces, and a commented-out colour is not one.
+      txt = codeFrom(readFileSync(tw, "utf8"), 0).code;
     } catch {
       continue;
     }

@@ -13,6 +13,8 @@ import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { clockFlag } from "../../../packages/test-clock/test-clock.ts";
+
 const CHECK = join(dirname(fileURLToPath(import.meta.url)), "check-roadmap-decisions.ts");
 const scratch: string[] = [];
 after(() => {
@@ -26,8 +28,11 @@ const row = (id: string, status: string, sub = "—", intent = "intent") =>
 const PROJECT = "projects/sales/2026-01-01_demo";
 const ROADMAP = `${PROJECT}/ROADMAP.md`;
 const LOCAL = new Intl.DateTimeFormat("en-CA");
-const today = LOCAL.format(new Date());
-const yesterday = LOCAL.format(new Date(Date.now() - 36 * 3600 * 1000));
+// One instant for the test and the check it launches (pinned with clockFlag),
+// so no run can straddle midnight between the two.
+const NOW = Date.parse("2026-12-11T20:00:00.000Z");
+const today = LOCAL.format(new Date(NOW));
+const yesterday = LOCAL.format(new Date(NOW - 36 * 3600 * 1000));
 
 /** Write `specs/<name>/spec.md` (and `report.md` when given) under the demo project, uncommitted. */
 function spec(dir: string, name: string, body = "# Spec\n", report?: string): void {
@@ -73,7 +78,7 @@ function run(dir: string, ...args: string[]) {
 /** run, with these variables over the environment (LAND_HELD_SPECS unset unless given). */
 function runWith(dir: string, env: Record<string, string>, ...args: string[]) {
   const { LAND_HELD_SPECS: _, ...rest } = process.env;
-  const r = spawnSync(process.execPath, ["--experimental-strip-types", CHECK, ...args], {
+  const r = spawnSync(process.execPath, [clockFlag(NOW), "--experimental-strip-types", CHECK, ...args], {
     cwd: dir,
     encoding: "utf8",
     env: { ...rest, HOME, ...env },

@@ -23,7 +23,7 @@
 //     unresolved must-fix/should-fix lines, cosmetic suggestions, and the reviewer's
 //     checked/unchecked status for each declared item. A follow-up round
 //     keeps the earlier review's check of an item it left unchecked when the
-//     declaration and every path the item names are as that review read them.
+//     claim and the covered inputs it names still match the earlier review.
 //
 // A review attempt is written `incomplete` BEFORE dispatch, so an interrupted or
 // failed attempt never inherits the earlier success; only the earlier complete
@@ -45,14 +45,17 @@
 // SPENDING. The review rounds an owner has spent on a repo (build and QA
 // buckets, the one final pass) live here too, in the owner's durable thread
 // cache rather than /tmp, so a reboot loses no budget. A content, scope, base
-// or executor change never renews them, and a missing or unreadable counter for
-// an owner that registered an audit reads as spent, never as zero.
+// or executing-thread change never renews them, and a missing or unreadable counter for
+// an owner that registered an audit reads as spent, never as zero. Only a
+// proven landing of the thread's earlier change starts a fresh epoch of them
+// for its next change (landingEpoch, counterKey).
 //
-// THE OBLIGATION. The first review-driver entry registers `required` for the
-// repo, so /close refuses the repo's implementation source without a valid
-// receipt even if the report or receipt is later deleted. A close also applies
-// the plan's backstop classification when the thread shows implementation work
-// (a registered audit, unreadable state, or a report carrying a coverage block).
+// THE OBLIGATION. /close refuses every changed reviewed path (needsReview)
+// without a valid receipt, in every thread: an /implement build, an ad-hoc
+// fix and a website fix alike: checking only a thread that shows
+// implementation work lets every other landing go unreviewed. The first
+// review-driver entry also registers `required` for the repo, so the repo
+// stays owed even after its paths revert or the report or receipt is deleted.
 //
 // PIECES. A change too large for one
 // review call is reviewed in pieces: full reviews over one base and head, each
@@ -72,7 +75,7 @@
 // repo's entry, so two commands for two repos at once keep both.
 // Readers take no lock. A write that cannot take the lock within 30 s, or finds
 // the record unreadable, refuses (exit 1) and writes nothing.
-// Counters: <owner dir>/review-rounds[-qa]/<loop key>[.final|.full], or under
+// Counters: <owner dir>/review-rounds[-qa]/<counter key>[.final|.full], or under
 // CODE_REVIEW_ROUND_STATE_DIR[-qa] when that is set (the suites set it).
 //
 // peers:
@@ -115,9 +118,18 @@
 //   audit-dedupe.ts finish --repo <dir> --fallback <file> [--checks-failed]
 //       record the fresh-context reviewer's reply (triage lines, its own
 //       verdict format, or the BEGIN_REVIEW_V1 frame) for a pending attempt.
+//   audit-dedupe.ts prove --repo <dir> --test <finding id>=<command> [--test …]
+//       after final review: prove one finding fixed in one source file.
+//       After all closing rounds, prove every remaining fix.
+//       Each open finding needs a test command that passes on the fixed code
+//       and fails with the code put back as the last review read it (the new
+//       tests kept). Then the receipt approves the current content, recording
+//       the tests and the code no review read (`UNREVIEWED:` lines). Exit 1,
+//       nothing written, when any part does not hold.
 //   audit-dedupe.ts check --owner <id> <worktree>...
 //       the close's reader: exit 0 when every worktree that needs a review has
-//       a valid receipt, else 1 with one `review: <worktree>: <why>` line each.
+//       a valid receipt and none holds an open finding about another worktree
+//       of the build, else 1 with one `review: <worktree>: <why>` line each.
 // Test-only environment (the suite sets these; nothing else should):
 //   AUDIT_DEDUPE_LOCK_WAIT_SECONDS=<s>   the record lock's wait, in place of 30
 //   AUDIT_DEDUPE_TEST_WRITE_BARRIER=<p>  before the first record write, create
@@ -126,15 +138,28 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, lstatSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  lstatSync,
+  readlinkSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 import { withLock } from "../../../packages/file-lock/file-lock.ts";
 import { authorizedBy } from "../../review/authorized-by.ts";
-import { inT3ReviewContext, reviewSessionId } from "../../close/scripts/t3-db.ts";
+import { NO_SCRATCH_LS, stageAll } from "../../close/scripts/git-scratch.ts";
+import { currentThread, inT3ReviewContext, reviewSessionId } from "../../close/scripts/t3-db.ts";
 import { digest } from "../../close/scripts/verify.ts";
+import { readNote } from "../../implement/scripts/handoff-note.ts";
 
 export type Bucket = "build" | "qa" | "merge";
 export type Mode = "range" | "since" | "final";
@@ -174,8 +199,9 @@ function closeThreadId(): string {
 
 let ownerCache: string | undefined;
 /**
- * The audit owner: CODE_REVIEW_LOOP_ID across fresh T3 review children; else,
- * in T3 Code, the executing task (reviewSessionId); elsewhere the close's thread id.
+ * The audit owner: CODE_REVIEW_LOOP_ID, set by the calling thread on every
+ * review command; else, in T3 Code, the executing task (reviewSessionId);
+ * elsewhere the close's thread id.
  */
 export function reviewOwner(): string {
   if (ownerCache !== undefined) return ownerCache;
@@ -202,7 +228,17 @@ export function canonicalRepo(repo: string): string {
   }
 }
 
-/** One fix loop's counter key: the owner AND the repo. Empty without an owner. */
+/**
+ * One owner's key on one repo: the owner AND the repo. Empty without an owner.
+ * It names the snapshot ledger (code-review.ts), which outlives a landing so a
+ * snapshot issued before it still resolves; the round counters are named by
+ * counterKey below, which adds the landing epoch.
+ * A merge's key also names its integration, and resolves while that
+ * integration is open and unapproved — between rounds too, so `prove` can read
+ * the loop it ends. Once a review or a proof
+ * approves it, nothing is charged to it again; a later real merge opens a new
+ * integration with a fresh counter.
+ */
 export function loopKey(repo: string, bucket: Bucket = "build"): string {
   const sid = reviewSid();
   if (sid === "") return "";
@@ -211,9 +247,31 @@ export function loopKey(repo: string, bucket: Bucket = "build"): string {
   const state = readState(reviewOwner());
   if ("corrupt" in state) return "";
   const rs = state.state.repos[canonicalRepo(repo)];
-  return rs?.integration && rs.receipt?.bucket === "merge" && rs.receipt.status === "incomplete"
-    ? `${key}-${rs.integration.id}`
-    : "";
+  return rs?.integration && !rs.integration.complete ? `${key}-${rs.integration.id}` : "";
+}
+
+// ── A fix after landing gets its own allowance ──
+// With the build and QA counters keyed by owner and repo only, a thread that
+// had landed and then made a fix would find its rounds spent, and only another
+// row's landing (which opens an integration) could get it a review. A landing the
+// driver proves (landingEpoch) is recorded as the repo's `landedAt`, and the
+// round counters, the past-ceiling authorizations and the reviewer overrides
+// beside them are keyed by it from then on: the same ceiling, final review,
+// closing rounds and `prove` as any loop, counted afresh for the next change.
+/** The counter key for an epoch: <loop key>, then the landed commit. */
+export const epochKey = (key: string, landedAt: string | undefined): string =>
+  key === "" || !landedAt ? key : `${key}-landed-${landedAt.slice(0, 12)}`;
+/**
+ * The key a bucket's round counter and the files kept beside it are named by:
+ * loopKey, plus the landing epoch for the build and QA buckets. A merge
+ * loop's key already names its integration.
+ */
+export function counterKey(repo: string, bucket: Bucket = "build"): string {
+  const key = loopKey(repo, bucket);
+  if (key === "" || bucket === "merge") return key;
+  const state = readState(reviewOwner());
+  if ("corrupt" in state) return key;
+  return epochKey(key, state.state.repos[canonicalRepo(repo)]?.landedAt);
 }
 
 const safeName = (s: string): string => s.replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -236,6 +294,7 @@ export interface ItemResult {
   status: "checked" | "unchecked";
   evidence: string[];
   carriedFrom?: string;
+  checkedBy?: string[];
 }
 export interface Receipt {
   status: "incomplete" | "complete";
@@ -245,6 +304,8 @@ export interface Receipt {
   since?: string;
   /** HEAD at review time (or the explicitly requested full-range head). */
   head?: string;
+  /** Retry a fresh range selected after the previous standalone change landed. */
+  restartedAfterLanding?: boolean;
   base: string;
   scope: string;
   startedAt: string;
@@ -254,6 +315,20 @@ export interface Receipt {
   /** Issued trees of declared companion repos, for merge provenance. */
   companionTrees?: Record<string, string>;
   companionHeads?: Record<string, string>;
+  /** MERGE_HEAD when a trunk merge was staged but not committed: approved with the content. */
+  mergeHead?: string;
+  companionMergeHeads?: Record<string, string>;
+  /**
+   * The build's other worktrees, each as the last review left it: what
+   * `prove` puts back in one an open finding names, and what a later repair
+   * there is told from. Not companions: nothing here is covered, and a landing
+   * never waits on it.
+   */
+  otherTrees?: Record<string, OtherTree>;
+  /** The ones it could not snapshot, so what changes there after it is unknown. */
+  otherUnread?: string[];
+  /** The landing epoch (RepoState.landedAt) this review began in: a landing ends the findings it carried. */
+  epoch?: string;
   requiredItems: string[];
   /** Each declared path's covered key and the item the reviewer reports it under. */
   itemKeys?: Record<string, string>;
@@ -262,7 +337,9 @@ export interface Receipt {
    * keeps one item per path: claims that share an evidence file each keep it.
    */
   itemPaths?: Record<string, string[]>;
-  /** Items whose review checks a recorded run rather than the current code. */
+  /** Claim IDs and hashes of their declared wording, test, and scope for follow-up reuse. */
+  evidenceClaims?: Record<string, string>;
+  /** Recorded run IDs in earlier receipts, including attempts opened before the upgrade. */
   evidenceItems?: string[];
   authors: string;
   reviewer?: string;
@@ -272,11 +349,28 @@ export interface Receipt {
   ideas?: string[];
   /** Findings set aside as outside this build's change, kept across the loop (sortFindings). */
   noted?: string[];
+  /** New bugs a closing round reported that its repairs did not cause (closingFindings): fixed with a test, never re-reviewed. */
+  late?: string[];
+  /** The last fix, proven by tests (`prove`). */
+  proven?: { at: string; tests: Record<string, string>; findings: string[]; unreviewed: string[]; merged?: string[] };
   /** Blockers a reviewer judged not a bug after the builder's evidence: "<id> <finding> — <evidence>". */
   disproved?: string[];
   /** How many rounds in a row each open blocker was judged still open, by findingId. */
   stillOpen?: Record<string, number>;
-  /** Before 2026-11-22: a fix round's non-blocking findings; read as ideas. */
+  /** The tree each open blocker was reported against, by findingId: where its line number holds. */
+  reportedAt?: Record<string, string>;
+  /** The same for declared companions: each one's tree when the blocker was reported, by findingId then root. */
+  reportedIn?: Record<string, Record<string, string>>;
+  /** The clean-merge baseline this round's diff was taken from, when a trunk merge was in its delta. */
+  baseline?: { tree: string; fallback: string[] };
+  /**
+   * Covered keys only the trunk moved (their diff is not shown) that a
+   * declared item names: each is reviewed only when a round reports its item
+   * checked, and stays a gap, re-asked every round, until one does. A key no
+   * item names is never listed: the trunk's lines in it are covered.
+   */
+  recheck?: string[];
+  /** An older receipt's non-blocking fix-round findings; read as ideas. */
   deferred?: string[];
   nits?: string[];
   gaps?: string[];
@@ -296,6 +390,12 @@ export interface Receipt {
   checksFailed?: boolean;
   /** false: the fresh-context fallback reviewed it — recorded, and reported, as NOT independent. */
   independent?: boolean;
+}
+export interface OtherTree {
+  tree: string;
+  head?: string;
+  /** MERGE_HEAD when a merge was staged there. */
+  mergeHead?: string;
 }
 /** What makes pieces one set: both ends of the reviewed range and what the review was bound to. */
 export interface SliceSet {
@@ -319,6 +419,8 @@ export interface RepoState {
   approvedReceipt?: Receipt;
   /** One bounded fix loop for a real upstream merge after approval. */
   integration?: { id: string; anchor: string; merge: string; complete: boolean };
+  /** The commit the last proven landing put on the trunk: the epoch the round counters are keyed by (counterKey). */
+  landedAt?: string;
   /** The completed pieces of the set being reviewed; absent reads as no set. */
   slices?: Receipt[];
   sliceSet?: SliceSet;
@@ -338,19 +440,31 @@ type Read = { state: State } | { corrupt: string };
 // runs exercise is covered by its own bytes, so a change to it still reopens
 // the review; the record only has to exist.
 export const RECORD_PRESENT = "record";
-function recordKey(key: string): boolean {
+/** Whether a covered key names a record: a `<root>::<path>` key is judged in
+ *  its own repo, a plain one in <workbench>'s. */
+function recordKey(key: string, workbench: boolean): boolean {
   if (key.startsWith("contract:")) return false;
   const sep = key.indexOf("::");
-  return isRecord(sep < 0 ? key : key.slice(sep + 2));
+  return sep < 0 ? isRecord(key, workbench) : isRecord(key.slice(sep + 2), isWorkbench(key.slice(0, sep)));
 }
 /** A covered map with every present record's value replaced by RECORD_PRESENT. */
-export function boundByPresence(covered: Record<string, string>): Record<string, string> {
+export function boundByPresence(covered: Record<string, string>, workbench: boolean): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(covered)) out[k] = v !== "absent" && recordKey(k) ? RECORD_PRESENT : v;
+  for (const [k, v] of Object.entries(covered)) out[k] = v !== "absent" && recordKey(k, workbench) ? RECORD_PRESENT : v;
   return out;
 }
-function presenceReceipt(r: Receipt | undefined): void {
-  if (r?.covered) r.covered = boundByPresence(r.covered);
+function presenceReceipt(r: Receipt | undefined, workbench: boolean): void {
+  if (r?.covered) r.covered = boundByPresence(r.covered, workbench);
+}
+/**
+ * A key only a receipt holds whose path is a record now: a receipt written
+ * before skills' state became records covered
+ * it as source. Neither comparison
+ * counts such a key, so the reclassification alone makes no receipt stale and
+ * never lets an older approval outrank a newer blocked review of these bytes.
+ */
+function legacyRecordKey(k: string, cov: Coverage): boolean {
+  return !Object.hasOwn(cov.covered, k) && recordKey(k, cov.workbench === true);
 }
 
 export function readState(owner: string): Read {
@@ -360,10 +474,11 @@ export function readState(owner: string): Read {
     const s = JSON.parse(readFileSync(f, "utf8")) as State;
     if (s?.version !== 1 || typeof s.repos !== "object" || s.repos === null)
       return { corrupt: `${f} is not version 1` };
-    // Receipts written before 2026-11-20 hold a record's bytes; read them the
+    // An older receipt holds a record's bytes; read them the
     // way coverageNow writes now, so none goes stale on the change alone.
-    for (const rs of Object.values(s.repos)) {
-      for (const r of [rs.receipt, rs.last, rs.approvedReceipt, ...(rs.slices ?? [])]) presenceReceipt(r);
+    for (const [repo, rs] of Object.entries(s.repos)) {
+      const wb = isWorkbench(repo);
+      for (const r of [rs.receipt, rs.last, rs.approvedReceipt, ...(rs.slices ?? [])]) presenceReceipt(r, wb);
     }
     return { state: s };
   } catch (e) {
@@ -433,6 +548,8 @@ export interface Spend {
   full: boolean;
   /** Pieces of the first review after the first: the set counts as one review. */
   pieces?: number;
+  /** Closing rounds run after the final review: each only rechecks bugs already found. */
+  closing?: number;
 }
 export function roundDirs(bucket: Bucket): { dir: string; legacy: string | null } {
   const sfx = bucket === "build" ? "" : `-${bucket}`;
@@ -466,7 +583,7 @@ function spendRegistered(repo: string, bucket: Bucket): boolean | "corrupt" {
  * read, or is missing after the audit registered one — spent, never zero.
  */
 export function readSpend(repo: string, bucket: Bucket): Spend | { unknown: string } | null {
-  const key = loopKey(repo, bucket);
+  const key = counterKey(repo, bucket);
   if (key === "") return bucket === "merge" ? { unknown: "no verified upstream integration attempt is open" } : null;
   const { dir, legacy } = roundDirs(bucket);
   const d = readCount(`${dir}/${key}`);
@@ -478,6 +595,9 @@ export function readSpend(repo: string, bucket: Bucket): Spend | { unknown: stri
   const p = readCount(`${dir}/${key}.pieces`);
   if (p === "corrupt") return { unknown: `the ${bucket} piece counter for this audit is unreadable` };
   const pieces = p === "absent" ? 0 : p;
+  const c = readCount(`${dir}/${key}.closing`);
+  if (c === "corrupt") return { unknown: `the ${bucket} closing-round counter for this audit is unreadable` };
+  const closing = c === "absent" ? 0 : c;
   if (d === "absent") {
     // Once the audit registered its durable counter, a missing one is spent:
     // the /tmp counter it was migrated from can be older than what was spent
@@ -485,13 +605,13 @@ export function readSpend(repo: string, bucket: Bucket): Spend | { unknown: stri
     const reg = spendRegistered(repo, bucket);
     if (reg === "corrupt") return { unknown: "the review state for this audit is unreadable" };
     if (reg) return { unknown: `the ${bucket} round counter is missing although this audit registered one` };
-    if (l === "absent") return { rounds: 0, final, full, pieces };
+    if (l === "absent") return { rounds: 0, final, full, pieces, closing };
   }
-  return { rounds: Math.max(d === "absent" ? 0 : d, l === "absent" ? 0 : l), final, full, pieces };
+  return { rounds: Math.max(d === "absent" ? 0 : d, l === "absent" ? 0 : l), final, full, pieces, closing };
 }
 
 export function writeSpend(repo: string, bucket: Bucket, s: Spend): void {
-  const key = loopKey(repo, bucket);
+  const key = counterKey(repo, bucket);
   if (key === "") return;
   const { dir } = roundDirs(bucket);
   writeAtomic(`${dir}/${key}`, `${s.rounds}\n`);
@@ -499,6 +619,7 @@ export function writeSpend(repo: string, bucket: Bucket, s: Spend): void {
     writeAtomic(`${dir}/${key}.final`, `${new Date().toISOString()}\n`);
   if (s.full && !existsSync(`${dir}/${key}.full`)) writeAtomic(`${dir}/${key}.full`, `${new Date().toISOString()}\n`);
   if (s.pieces) writeAtomic(`${dir}/${key}.pieces`, `${s.pieces}\n`);
+  if (s.closing) writeAtomic(`${dir}/${key}.closing`, `${s.closing}\n`);
 }
 
 // ── The coverage declaration ────────────────────────────────────────────────
@@ -709,8 +830,13 @@ const SPEC_EVIDENCE = /\/(?:specs|evidence)\/.*\.json$/i;
  *  anything else there — a script, a PowerShell file a device manager runs, a config —
  *  is source (a spec's mockup.html and an earlier row's evidence PNG and JSON
  *  read as source would hold a planning-only close). */
-export function isRecord(p: string): boolean {
+export function isRecord(p: string, workbench: boolean): boolean {
   if (/^(?:journal|knowledge|decisions)\//.test(p)) return true;
+  if (workbench) {
+    // A skill's state is data its own script writes during a run (AGENTS.md
+    // § Skill shape); the folder's _doc.md is its documentation and stays source.
+    if (/^\.agents\/skills\/[^/]+\/state\/(?!_doc\.md$)/.test(p)) return true;
+  }
   if (!/^projects\//.test(p) || PROJECT_SOURCE_DIR.test(p)) return false;
   return PLANNING_ASSET.test(p) || SPEC_EVIDENCE.test(p);
 }
@@ -722,13 +848,14 @@ export function isRecord(p: string): boolean {
  * agents under .agents/ that tell a model what to do.
  */
 export function needsReview(p: string, workbench: boolean): boolean {
-  if (!workbench) return !isRecord(p) && !p.endsWith(".md");
+  if (!workbench) return !isRecord(p, false) && !p.endsWith(".md");
   // The installer links AGENTS.md to .agents/AGENTS.md, so a change edits
   // the installed file: both spellings are the working agreement.
   if (p === "AGENTS.md" || p === ".agents/AGENTS.md") return true;
+  if (isRecord(p, true)) return false;
   // A project's own scripts run in layer-2 like an app's code, so they and the
   // inputs they read are reviewed like it; the project's records stay records.
-  if (/^projects\//.test(p)) return !isRecord(p);
+  if (/^projects\//.test(p)) return true;
   if (/^(?:apps|integrations|packages|\.agents)\//.test(p) && !p.endsWith(".md")) return true;
   return /^\.agents\/(?:skills|agents)\//.test(p) && p.endsWith(".md");
 }
@@ -751,6 +878,9 @@ function gitLine(repo: string, args: string[]): string | null {
   return r.status === 0 ? (r.stdout ?? "").trim() : null;
 }
 
+/** Where a repo's trunk is read from, first match wins. */
+const TRUNK_REFS = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"];
+
 /** A real trunk merge that imports code beyond the approved history. */
 function integrationMerge(repo: string, approved: Receipt, report: string | null, companion = false): string | null {
   const covered = new Set(
@@ -759,9 +889,7 @@ function integrationMerge(repo: string, approved: Receipt, report: string | null
     ),
   );
   const reportPath = report?.startsWith(`${repo}/`) ? report.slice(repo.length + 1) : null;
-  const trunk = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"].find(
-    (ref) => gitLine(repo, ["rev-parse", "--verify", "-q", ref]) !== null,
-  );
+  const trunk = TRUNK_REFS.find((ref) => gitLine(repo, ["rev-parse", "--verify", "-q", ref]) !== null);
   if (!trunk) return null;
   const after = new Date(Date.parse(approved.startedAt) - 1000).toISOString();
   const merges = gitLine(repo, ["rev-list", "--first-parent", "--min-parents=2", `--since=${after}`, "HEAD"]);
@@ -776,6 +904,9 @@ function integrationMerge(repo: string, approved: Receipt, report: string | null
     if (approved.head) {
       if (gitLine(repo, ["merge-base", "--is-ancestor", approved.head, first]) === null) continue;
       if (gitLine(repo, ["merge-base", "--is-ancestor", incoming, approved.head]) !== null) continue;
+      // A merge staged when the review or proof approved it was read with it.
+      if (approved.mergeHead && gitLine(repo, ["merge-base", "--is-ancestor", incoming, approved.mergeHead]) !== null)
+        continue;
     } else {
       const committed = Number(gitLine(repo, ["show", "-s", "--format=%ct", merge]));
       if (committed < Math.floor(Date.parse(approved.finishedAt ?? approved.startedAt) / 1000)) continue;
@@ -787,10 +918,13 @@ function integrationMerge(repo: string, approved: Receipt, report: string | null
     if (
       !approved.head &&
       gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", approved.tree, first]).some((p) =>
-        companion ? covered.has(p) : !isRecord(p) || covered.has(p),
+        companion ? covered.has(p) : !isRecord(p, isWorkbench(repo)) || covered.has(p),
       )
     )
       continue;
+    // A merge commit already on the trunk is landed work, not a new
+    // integration: a landing under a waiver leaves one behind.
+    if (gitLine(repo, ["merge-base", "--is-ancestor", merge, trunk]) !== null) continue;
     const changed = gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", first, merge]);
     if (changed.some((p) => covered.has(p))) return merge;
     // The report's bookkeeping may move freely; its coverage block is reviewed
@@ -833,7 +967,8 @@ function companionTrees(repo: string, covered: Record<string, string>, report: s
       {
         env: { ...process.env, CODEX_REVIEW_REPO: root },
         encoding: "utf8",
-        timeout: 60_000,
+        // A product review can snapshot the full Workbench checkout as its companion.
+        timeout: 180_000,
       },
     );
     const tree = r.stdout?.trim();
@@ -854,7 +989,7 @@ function companionTrees(repo: string, covered: Record<string, string>, report: s
  */
 export function branchBase(repo: string, declared: string): string {
   const merging = gitLine(repo, ["rev-parse", "--verify", "-q", "MERGE_HEAD"]) !== null;
-  for (const ref of ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+  for (const ref of TRUNK_REFS) {
     if (gitLine(repo, ["rev-parse", "--verify", "-q", ref]) === null) continue;
     const mb = gitLine(repo, ["merge-base", ref, "HEAD", ...(merging ? ["MERGE_HEAD"] : [])]);
     if (mb) return mb;
@@ -879,13 +1014,142 @@ export function reportLanded(report: string | null): boolean {
   }
 }
 
+/** A close of this worktree published the earlier standalone change. Use the
+ * durable landing row, or an older close's push record while its window is
+ * still available. Git must also prove that the recorded commit reached trunk
+ * and included the reviewed paths. A close may have landed repairs made after
+ * the review, with an explicit override, so those paths can differ in bytes. */
+function standaloneLanded(owner: string, repo: string, review: Receipt): boolean {
+  const head = review.head;
+  const paths = Object.keys(review.covered);
+  if (!head || paths.length === 0) return false;
+  const cache = ownerDir(owner);
+  const rows = (file: string): string[][] => {
+    try {
+      return readFileSync(join(cache, file), "utf8")
+        .split("\n")
+        .slice(0, -1)
+        .map((line) => line.split("\t"));
+    } catch {
+      return [];
+    }
+  };
+  const after = Date.parse(review.finishedAt ?? review.startedAt);
+  const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  const on = (commit: string, ref: string): boolean =>
+    gitLine(repo, ["merge-base", "--is-ancestor", commit, ref]) !== null;
+  const proves = (landed: string, trunk: string, before: string, checkedAt: number): boolean => {
+    if (!(checkedAt > after) || !sha.test(before) || !sha.test(landed) || before === landed) return false;
+    if (!on(landed, `refs/remotes/origin/${trunk}`) || !on(before, landed) || !on(head, landed)) return false;
+    try {
+      const pushed = new Set(gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", before, landed]));
+      const different = new Set(gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", review.tree, landed]));
+      return paths.every((path) => pushed.has(path) || !different.has(path));
+    } catch {
+      return false;
+    }
+  };
+  for (const [, landed = "", wt = "", trunk = "", before = "", at = ""] of rows("landed").reverse())
+    if (wt === repo && proves(landed, trunk, before, Number(at))) return true;
+
+  // Old push records identify the shared checkout only. They prove a landing
+  // for this worktree only if it was the owner's sole checkout for that repo.
+  const ledger = rows("worktrees");
+  const shared = ledger.find(([wt]) => wt === repo)?.[1];
+  if (!shared || ledger.filter(([, root]) => root === shared).length !== 1) return false;
+  const pushes = rows("landed-pushes");
+  const refused = new Set(pushes.filter(([kind]) => kind === "refused").map(([, id]) => id));
+  return pushes.some(
+    ([kind, id = "", root, trunk = "", before = "", landed = ""]) =>
+      kind === "push" &&
+      root === shared &&
+      !refused.has(id) &&
+      proves(landed, trunk, before, Number.parseInt(id.split("-")[0] ?? "", 36)),
+  );
+}
+
+/**
+ * The commit that published this thread's earlier reviewed change to the
+ * trunk, or null when nothing proves one. Proof is either
+ *   - the close's durable landing row for this worktree, written after a
+ *     review of it began, whose landed commit is on origin's trunk (a landing
+ *     under the user's waiver, with no approved receipt, included); or
+ *   - the approved receipt's HEAD on origin's trunk with the receipt's tree
+ *     equal to that HEAD's tree, so no uncommitted edit was reviewed, and the
+ *     same for every declared companion it recorded.
+ * A report on the trunk (reportLanded) is not proof: it says nothing of the code.
+ */
+export function landingEpoch(owner: string, repo: string, rs: RepoState | undefined): string | null {
+  if (!rs) return null;
+  const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  const on = (dir: string, commit: string, ref: string): boolean =>
+    gitLine(dir, ["merge-base", "--is-ancestor", commit, ref]) !== null;
+  const reviews = [rs.receipt, rs.last, rs.approvedReceipt].filter((r): r is Receipt => r !== undefined);
+  const firstReview = Math.min(...reviews.map((r) => Date.parse(r.startedAt)).filter(Number.isFinite));
+  let rows: string[][] = [];
+  try {
+    rows = readFileSync(join(ownerDir(owner), "landed"), "utf8")
+      .split("\n")
+      .slice(0, -1)
+      .map((line) => line.split("\t"));
+  } catch {
+    rows = [];
+  }
+  for (const [, landed = "", wt = "", trunk = "", , at = ""] of rows.reverse()) {
+    if (wt !== repo || !sha.test(landed) || !/^[A-Za-z0-9._/-]+$/.test(trunk)) continue;
+    if (!(Number(at) > firstReview)) continue;
+    if (on(repo, landed, `refs/remotes/origin/${trunk}`)) return landed;
+  }
+  const approved = rs.approvedReceipt;
+  if (!approved?.head) return null;
+  const onTrunk = (dir: string, head: string, tree: string): boolean => {
+    const trunk = TRUNK_REFS.find((ref) => gitLine(dir, ["rev-parse", "--verify", "-q", ref]) !== null);
+    return (
+      trunk !== undefined &&
+      on(dir, head, trunk) &&
+      gitLine(dir, ["rev-parse", "--verify", "-q", `${head}^{tree}`]) === tree
+    );
+  };
+  if (!onTrunk(repo, approved.head, approved.tree)) return null;
+  for (const [root, tree] of Object.entries(approved.companionTrees ?? {})) {
+    const head = approved.companionHeads?.[root];
+    if (!head || !existsSync(root) || !onTrunk(root, head, tree)) return null;
+  }
+  return approved.head;
+}
+
+/**
+ * The landing <rs> has not counted yet, or null. One already inside the current
+ * epoch's landed commit is the same landing proven the other way, and is none.
+ */
+function uncountedLanding(owner: string, repo: string, rs: RepoState | undefined): string | null {
+  const landing = landingEpoch(owner, repo, rs);
+  if (landing === null || landing === rs?.landedAt) return null;
+  return rs?.landedAt && gitLine(repo, ["merge-base", "--is-ancestor", landing, rs.landedAt]) !== null ? null : landing;
+}
+
 /** Every path changed since the branch base: committed, uncommitted and untracked, renames as two paths. */
 export function changedSince(repo: string, base: string): string[] {
   const paths = [
     ...gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", base]),
-    ...gitZ(repo, ["ls-files", "-z", "--others", "--exclude-standard"]),
+    ...gitZ(repo, ["ls-files", "-z", "--others", "--exclude-standard", ...NO_SCRATCH_LS]),
   ];
   return [...new Set(paths)].sort();
+}
+
+/**
+ * The change a worktree would land. Throws when it cannot be read. With no
+ * trunk ref to leave from, the change is measured from HEAD and every committed
+ * edit is invisible; a repo with a remote can land, so that is a failed read,
+ * never an empty change.
+ */
+function changeToLand(wt: string, declared: string): string[] {
+  const base = branchBase(wt, declared);
+  if (base === "HEAD" && gitLine(wt, ["remote", "get-url", "origin"]) !== null)
+    throw new Error(
+      `no trunk ref (${TRUNK_REFS.join(", ")}) to measure the change from — fetch origin, then close again`,
+    );
+  return changedSince(wt, base);
 }
 
 /**
@@ -898,11 +1162,270 @@ export function changedSince(repo: string, base: string): string[] {
  * file the trunk had changed and was refused over the diff budget, so the
  * thread could never close.
  */
-export function mergeReviewPaths(repo: string, since: string, tree: string, changedCovered: string[]): string[] {
+export function mergeReviewPaths(
+  repo: string,
+  since: string,
+  tree: string,
+  changedCovered: string[],
+  baseline: { tree: string; fallback: string[] } | null = null,
+): string[] {
+  if (baseline) return baselineDelta(repo, since, baseline, tree);
   const own = new Set([...changedSince(repo, branchBase(repo, "")), ...changedCovered]);
   return gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", since, tree])
     .filter((p) => own.has(p))
     .sort();
+}
+
+// ── The landing review reads only this build's work ──
+// A merge review that diffs the last reviewed tree against now over whole
+// files hands the reviewer every hunk the trunk brought into a file this build
+// also edits, and a finding there holds this build over another row's code. The
+// review diffs against a baseline instead: the last reviewed tree with only the
+// trunk's import applied, git's own three-way merge, so what is left is this
+// build's local fixes and how it resolved each conflict. Where the baseline
+// cannot be built the review falls back to the wider scope, never a narrower one.
+export type Baseline = { tree: string; fallback: string[]; base: string | null } | { tree: null; reason: string };
+
+/**
+ * The clean-merge baseline: <prevTree> (the last reviewed tree) merged with
+ * <incoming> (the trunk side of the merge: a merge commit's second parent, or
+ * MERGE_HEAD), on the merge base of <incoming> and the reviewed HEAD — or on
+ * the reviewed staged merge parent when it is an ancestor of <incoming>, since
+ * that import is already in <prevTree>. A text conflict keeps git's markers,
+ * so the review shows its resolution; a path git cannot merge as text (binary,
+ * modify/delete, rename) is listed in `fallback`, to be diffed from <prevTree>.
+ * Never throws: a failure is `{ tree: null, reason }`.
+ */
+export function mergeBaseline(
+  repo: string,
+  prevTree: string,
+  prevHead: string | undefined | null,
+  prevMergeHead: string | undefined | null,
+  incoming: string,
+): Baseline {
+  try {
+    if (!prevHead) return { tree: null, reason: "the last review recorded no HEAD (an older receipt)" };
+    const commit = (x: string): string | null => gitLine(repo, ["rev-parse", "--verify", "-q", `${x}^{commit}`]);
+    const inc = commit(incoming);
+    const head = commit(prevHead);
+    if (!inc) return { tree: null, reason: `the incoming trunk commit ${incoming} cannot be read` };
+    if (!head) return { tree: null, reason: `the reviewed HEAD ${prevHead} cannot be read` };
+    if (gitLine(repo, ["rev-parse", "--verify", "-q", `${prevTree}^{tree}`]) === null)
+      return { tree: null, reason: `the reviewed tree ${prevTree} cannot be read` };
+    const staged = prevMergeHead ? commit(prevMergeHead) : null;
+    if (staged === inc) return { tree: prevTree, fallback: [], base: null };
+    const isAnc = (a: string, b: string): boolean => gitLine(repo, ["merge-base", "--is-ancestor", a, b]) !== null;
+    // The local merge commit holds this build's resolutions and fixes: merged
+    // onto the reviewed tree it would hide them. Only the trunk side is applied,
+    // told by being on origin's trunk, not by ancestry: a reviewed HEAD that is
+    // itself on the trunk (an uncommitted change reviewed at the trunk's tip)
+    // has trunk commits descending from it.
+    const trunk = TRUNK_REFS.find((ref) => gitLine(repo, ["rev-parse", "--verify", "-q", ref]) !== null);
+    if (!trunk || !isAnc(inc, trunk))
+      return { tree: null, reason: `${incoming} is not on origin's trunk: it is not the trunk's side` };
+    const base = staged && isAnc(staged, inc) ? staged : gitLine(repo, ["merge-base", head, inc]);
+    if (!base) return { tree: null, reason: `no merge base between the reviewed HEAD and ${incoming}` };
+    if (base === inc) return { tree: prevTree, fallback: [], base };
+    const r = spawnSync(
+      "git",
+      [
+        "-C",
+        repo,
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        `--merge-base=${base}`,
+        prevTree,
+        inc,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 },
+    );
+    if (r.status !== 0 && r.status !== 1)
+      return { tree: null, reason: `git merge-tree failed: ${(r.stderr ?? "").trim() || r.status}` };
+    const [tree = "", ...conflicted] = (r.stdout ?? "").split("\0").filter((p) => p !== "");
+    if (!/^[a-f0-9]{40,64}$/.test(tree)) return { tree: null, reason: "git merge-tree wrote no tree" };
+    const fallback: string[] = [];
+    for (const p of [...new Set(conflicted)].sort()) {
+      const blob = spawnSync("git", ["-C", repo, "cat-file", "-p", `${tree}:${p}`], { maxBuffer: 1 << 28 });
+      const marked = blob.status === 0 && /^<{7} /m.test(blob.stdout.toString("latin1"));
+      if (!marked) fallback.push(p);
+    }
+    return { tree, fallback, base };
+  } catch (e) {
+    return { tree: null, reason: (e as Error).message };
+  }
+}
+
+/**
+ * The trunk commits a merge since <prevHead> brought in, as the commits their
+ * merges named: each second parent of a merge on HEAD's first-parent chain
+ * since <prevHead> that is on origin's trunk, newest first, then MERGE_HEAD
+ * when a trunk merge is staged. Empty when nothing was merged.
+ */
+export function incomingParents(repo: string, prevHead: string): string[] {
+  const trunk = TRUNK_REFS.find((ref) => gitLine(repo, ["rev-parse", "--verify", "-q", ref]) !== null);
+  if (!trunk) return [];
+  const onTrunk = (c: string): boolean => gitLine(repo, ["merge-base", "--is-ancestor", c, trunk]) !== null;
+  const out: string[] = [];
+  const staged = gitLine(repo, ["rev-parse", "--verify", "-q", "MERGE_HEAD"]);
+  if (staged && onTrunk(staged)) out.push(staged);
+  const merges = gitLine(repo, ["rev-list", "--first-parent", "--min-parents=2", `${prevHead}..HEAD`]) ?? "";
+  for (const m of merges.split("\n").filter(Boolean)) {
+    const second = gitLine(repo, ["rev-parse", "--verify", "-q", `${m}^2`]);
+    if (second && onTrunk(second) && !out.includes(second)) out.push(second);
+  }
+  return out;
+}
+
+/**
+ * What a review reads given a baseline: the paths that differ between the
+ * baseline and <tree>, the fallback paths taken from what changed since
+ * <since> instead.
+ */
+export function baselineDelta(
+  repo: string,
+  since: string,
+  baseline: { tree: string; fallback: string[] },
+  tree: string,
+): string[] {
+  const fb = new Set(baseline.fallback);
+  const fromBaseline = gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", baseline.tree, tree]);
+  const fromSince = gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", since, tree]);
+  return [...new Set([...fromBaseline.filter((p) => !fb.has(p)), ...fromSince.filter((p) => fb.has(p))])].sort();
+}
+
+/** One baseline handed to code-review.ts (REVIEW_BASELINE_FILE), keyed by repo in the file. */
+export interface BaselineEntry {
+  prevTree: string;
+  prevHead: string;
+  prevMergeHead: string | null;
+  incoming: string;
+  tree: string;
+  fallback: string[];
+}
+
+/** A `git diff -U0` hunk: old start and count, new start and count. */
+type Hunk = [number, number, number, number];
+/** The hunks of <file> between two tree-ishes, or null when git cannot read them. */
+export function hunksOf(repo: string, from: string, to: string, file: string): Hunk[] | null {
+  const r = spawnSync(
+    "git",
+    ["-C", repo, "diff", "-U0", "--no-renames", "--no-color", from, to, "--", `:(literal)${file}`],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 1 << 28,
+    },
+  );
+  if (r.status !== 0) return null;
+  const out: Hunk[] = [];
+  for (const m of (r.stdout ?? "").matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm))
+    out.push([
+      Number(m[1]),
+      m[2] === undefined ? 1 : Number(m[2]),
+      Number(m[3]),
+      m[4] === undefined ? 1 : Number(m[4]),
+    ]);
+  return out;
+}
+/**
+ * A line of the NEW side of <hunks> mapped to the old side through unchanged
+ * lines, or null when the line is one the diff added. `reverse` maps an old
+ * line to the new side the same way.
+ */
+export function mapLine(n: number, hunks: Hunk[], reverse = false): number | null {
+  let delta = 0;
+  for (const [a, b, c, d] of hunks) {
+    const [start, count, other] = reverse ? [a, b, d] : [c, d, b];
+    const first = count > 0 ? start : start + 1;
+    if (n < first) break;
+    if (count > 0 && n <= start + count - 1) return null;
+    delta += other - count;
+  }
+  return n + delta;
+}
+/** The new-side line numbers <hunks> added. */
+const addedLines = (hunks: Hunk[]): Set<number> =>
+  new Set(hunks.flatMap(([, , c, d]) => Array.from({ length: d }, (_, i) => c + i)));
+
+/** What attributing a line to the trunk's import needs. */
+export interface TrunkImport {
+  repo: string;
+  prevTree: string;
+  baselineTree: string;
+  branchBase: string;
+  nowTree: string;
+  incoming: string;
+  /** Where the import began (mergeBaseline's base): only commits after it are imported. */
+  base: string | null;
+  fallback: string[];
+}
+/**
+ * Which of <spots> are lines the trunk's import wrote, each with the commit
+ * that wrote it (`<short sha> "<subject>"`), by file then line. A
+ * line qualifies when it is new since the last reviewed tree, is not new
+ * against the baseline (so not a local edit or resolution) nor against the
+ * branch base (so not this build's own line), maps through unchanged lines to
+ * the baseline and from there to the incoming trunk commit's file, and blame
+ * at that commit lands on a commit the merge imported. Anything that does not
+ * map, a fallback file, or a blame outside the import is left out, so its
+ * finding is kept.
+ */
+export function trunkImportedLines(
+  t: TrunkImport,
+  spots: { file: string; line: number }[],
+): Map<string, Map<number, string>> {
+  const out = new Map<string, Map<number, string>>();
+  if (!t.base) return out;
+  const fb = new Set(t.fallback);
+  const byFile = new Map<string, number[]>();
+  for (const s of spots) if (!fb.has(s.file)) byFile.set(s.file, [...(byFile.get(s.file) ?? []), s.line]);
+  for (const [file, lines] of byFile) {
+    const sincePrev = hunksOf(t.repo, t.prevTree, t.nowTree, file);
+    const fromBaseline = hunksOf(t.repo, t.baselineTree, t.nowTree, file);
+    const fromBranch = hunksOf(t.repo, t.branchBase, t.nowTree, file);
+    const toIncoming = hunksOf(t.repo, t.incoming, t.baselineTree, file);
+    if (!sincePrev || !fromBaseline || !fromBranch || !toIncoming) continue;
+    const imported = addedLines(sincePrev);
+    const local = addedLines(fromBaseline);
+    const own = addedLines(fromBranch);
+    for (const n of new Set(lines)) {
+      if (!imported.has(n) || local.has(n) || own.has(n)) continue;
+      const atBaseline = mapLine(n, fromBaseline);
+      const atIncoming = atBaseline === null ? null : mapLine(atBaseline, toIncoming);
+      if (atIncoming === null) continue;
+      const blame = spawnSync(
+        "git",
+        [
+          "-C",
+          t.repo,
+          "blame",
+          "--porcelain",
+          "-L",
+          `${atIncoming},${atIncoming}`,
+          `${t.base}..${t.incoming}`,
+          "--",
+          file,
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      );
+      if (blame.status !== 0) continue;
+      const lines2 = (blame.stdout ?? "").split("\n");
+      const commit = /^([a-f0-9]{40,64}) /.exec(lines2[0] ?? "")?.[1];
+      const header = lines2.slice(
+        1,
+        lines2.findIndex((l) => l.startsWith("\t")),
+      );
+      if (!commit || header.includes("boundary")) continue;
+      const subject = (header.find((l) => l.startsWith("summary ")) ?? "summary ").slice(8);
+      let m = out.get(file);
+      if (!m) out.set(file, (m = new Map()));
+      m.set(n, `${commit.slice(0, 12)} ${JSON.stringify(subject)}`);
+    }
+  }
+  return out;
 }
 
 /**
@@ -929,6 +1452,10 @@ export interface Coverage {
   changed: string[];
   /** HEAD when the coverage was read; absent where a caller builds one by hand. */
   head?: string | null;
+  /** MERGE_HEAD when the coverage was read, if a merge is staged. */
+  mergeHead?: string | null;
+  /** Whether the repo is workbench (isWorkbench), which decides its records. */
+  workbench?: boolean;
 }
 
 /**
@@ -952,7 +1479,8 @@ export function coverageNow(repo: string, base: string, report: string | null): 
     }
   }
   const changed = changedSince(repo, branchBase(repo, decl?.base ?? base));
-  const members = changed.filter((p) => !isRecord(p));
+  const workbench = isWorkbench(repo);
+  const members = changed.filter((p) => !isRecord(p, workbench));
   const covered: Record<string, string> = {};
   for (const p of members) covered[p] = digest(join(repo, p));
   if (decl) {
@@ -985,13 +1513,24 @@ export function coverageNow(repo: string, base: string, report: string | null): 
     if (existsSync(contract)) covered[`contract:${contract}`] = digest(contract);
   }
   return {
-    covered: boundByPresence(covered),
+    covered: boundByPresence(covered, workbench),
+    workbench,
     block,
     decl,
     problems,
     changed,
     head: gitLine(repo, ["rev-parse", "--verify", "HEAD^{commit}"]),
+    mergeHead: gitLine(repo, ["rev-parse", "--verify", "-q", "MERGE_HEAD"]),
   };
+}
+/** Each root's MERGE_HEAD, where a merge is staged there. */
+function mergeHeadsOf(roots: string[]): Record<string, string> {
+  return Object.fromEntries(
+    roots.flatMap((root) => {
+      const h = gitLine(root, ["rev-parse", "--verify", "-q", "MERGE_HEAD"]);
+      return h ? [[root, h]] : [];
+    }),
+  );
 }
 
 /** The writer vendors of an `<vendors>|<thread>` authors string, normalised. */
@@ -1008,7 +1547,7 @@ const normaliseAuthors = (vendors: string, thread: string): string =>
 function sameContent(r: Receipt, cov: Coverage): boolean {
   if (r.block !== cov.block) return false;
   const keys = new Set([...Object.keys(cov.covered), ...Object.keys(r.covered)]);
-  return [...keys].every((k) => cov.covered[k] === r.covered[k]);
+  return [...keys].every((k) => cov.covered[k] === r.covered[k] || legacyRecordKey(k, cov));
 }
 
 /** Gap tokens that are not covered keys. */
@@ -1020,6 +1559,28 @@ const GAP_WORDS: Record<string, string> = {
   "#pieces": "the rest of the change: this round built on one piece of an incomplete piece set",
 };
 
+/**
+ * A covered key of this repo that no declared item names. Only a declared
+ * item's check clears a re-check, so such a key has nothing a re-check could
+ * ask: begin never lists one, and finish judges it by its own diff. Listed, a
+ * standalone review, which declares nothing, would stay "not reviewed" on a
+ * clean round with no way out.
+ */
+export function itemless(k: string, itemKeys: Record<string, string> | undefined): boolean {
+  return !k.includes("::") && !k.startsWith("contract:") && !k.startsWith("#") && itemKeys?.[k] === undefined;
+}
+
+/**
+ * The gaps an older receipt holds only because it listed an
+ * itemless key as a re-check. Every such key entered the list moved by the
+ * trunk alone, and every later round that moved it again showed its diff, so
+ * the gap never meant more than "no item was checked" — which no item could.
+ */
+export function vacuousRecheckGaps(r: Receipt): string[] {
+  return (r.gaps ?? []).filter((g) => r.recheck?.includes(g) && itemless(g, r.itemKeys));
+}
+
+const MARKDOWN_LINK = /^\[([^\]\s][^\]]*)\]\([^)\s]*\)/;
 /** The path-like token leading <text>, or null: the one rule for where a
  *  finding points, used by the REPEAT SPOT detector below. It decides no
  *  finding's closure: a blocker closes when a round that was shown it leaves it
@@ -1034,12 +1595,30 @@ const GAP_WORDS: Record<string, string> = {
  *  `loc` is the path with its line; `end` is where the token, with any
  *  closing backtick, quote or link target, ends in <text>. */
 export function leadingPath(text: string): { path: string; loc: string; end: number } | null {
-  const link = /^\[([^\]\s][^\]]*)\]\([^)\s]*\)/.exec(text);
+  const lead = leadingToken(text);
+  if (lead === null) return null;
+  const { tok, end } = lead;
+  const lined = /^(.+?)(:\d+(?:[-:]\d+)*)$/.exec(tok);
+  if (lined && /[A-Za-z._/]/.test(lined[1] ?? "")) return { path: lined[1] as string, loc: tok, end };
+  if (!tok.includes(":") && /[A-Za-z0-9]/.test(tok) && (tok.includes("/") || /\.[A-Za-z0-9]+$/.test(tok)))
+    return { path: tok, loc: tok, end };
+  return null;
+}
+/** The token leadingPath judges, its quoting, parentheses and link target read as described there. */
+function leadingToken(text: string): { tok: string; end: number } | null {
+  const link = MARKDOWN_LINK.exec(text);
   if (link) {
-    const inner = leadingPath(link[1] ?? "");
-    return inner ? { ...inner, end: link[0].length } : null;
+    const inner = leadingToken(link[1] ?? "");
+    return inner ? { tok: inner.tok, end: link[0].length } : null;
   }
-  const open = /^[`'"(]?/.exec(text)?.[0].length ?? 0;
+  // A leading parenthesis wraps the location only when its close ends the
+  // token, sentence punctuation and outer closing brackets aside (`(a/b.ts:12).`,
+  // `(remark, caused by (a/b.ts:12)).`). One that more path
+  // follows is the name's own: a route group (`(group)/page.tsx`) or a file
+  // named so (`(draft).ts`).
+  const group = /^\([^()\s]*\)/.exec(text);
+  const named = group !== null && !/^[.,;:!?)]*(?:\s|$)/.test(text.slice(group[0].length));
+  const open = named ? 0 : (/^[`'"(]?/.exec(text)?.[0].length ?? 0);
   const t = text.slice(open);
   const shut = open > 0 ? (text[0] === "(" ? ")" : text[0]) : "";
   const close = (n: number): number => open + n + (shut !== "" && t[n] === shut ? 1 : 0);
@@ -1053,19 +1632,14 @@ export function leadingPath(text: string): { path: string; loc: string; end: num
   let tok = raw;
   const opens = (x: string): number => x.split("(").length - x.split(")").length;
   while (/[.:]$/.test(tok) || (tok.endsWith(")") && opens(tok) < 0)) tok = tok.slice(0, -1);
-  const lined = /^(.+?)(:\d+(?:[-:]\d+)*)$/.exec(tok);
-  if (lined && /[A-Za-z._/]/.test(lined[1] ?? ""))
-    return { path: lined[1] as string, loc: tok, end: close(tok.length) };
-  if (tok !== "" && !tok.includes(":") && /[A-Za-z0-9]/.test(tok) && (tok.includes("/") || /\.[A-Za-z0-9]+$/.test(tok)))
-    return { path: tok, loc: tok, end: close(tok.length) };
-  return null;
+  return tok === "" ? null : { tok, end: close(tok.length) };
 }
 
 // ── REPEAT SPOT ──
 // The spot is the finding's file and line, read by leadingPath: bare,
 // backticked or a markdown link (`[f.ts:9](/abs/f.ts:9)`), a path holding a
 // colon included. A regex of its own cut such a path at the colon.
-function spotOf(finding: string): { file: string; line: number } | null {
+export function spotOf(finding: string): { file: string; line: number } | null {
   const t = finding.trim();
   const tag = /^\[(?:must-fix|should-fix)\]\s+/.exec(t);
   const lead = tag ? leadingPath(t.slice(tag[0].length)) : null;
@@ -1076,7 +1650,7 @@ function spotOf(finding: string): { file: string; line: number } | null {
 // ── How a review's findings are sorted ──
 // A must-fix or should-fix is a bug in this build and holds it until a round
 // judges it fixed or disproved. An `[idea]` is an improvement the spec did not
-// ask for: it never holds the build and is kept for the improvements row. A
+// ask for: it never holds the build and is kept in the report. A
 // fix round that blocked only on `NOT FIXED:` or a cited `BROKE:` stayed open
 // to invented inputs (three NOT FIXED, each a different made-up layout; four
 // BROKE, all citing one broad spec line), while new real bugs were filed for
@@ -1088,15 +1662,63 @@ export const HELD_TOPIC =
   /\b(?:send|sends|sent|sending|resend|e-?mails?|e-?mailed|sms|texts? messages?|money|payments?|pay|paid|charges?|charged|refunds?|invoices?|payouts?|delete[sd]?|deleting|deletion|purge[sd]?|wipe[sd]?|erase[sd]?)\b/i;
 // A finding in a file outside this build's change is another session's code,
 // unless it says how this change causes it: `caused by <changed path>`. Such a
-// break, in an untouched caller included, is this build's bug (Codex's review,
-// 2026-11-22: a retry change can double-send through a caller nobody edited).
-// A full stop ends the path only before a space or the end: "alpha.txt:2" is
-// one path, not "alpha".
-const CAUSED_BY = /caused by\s+`?([^\s`,;():]+?)(?::\d+(?:-\d+)?)?`?(?=[\s,;)]|[.](?:\s|$)|$)/gi;
+// break, in an untouched caller included, is this build's bug (a
+// retry change can double-send through a caller nobody edited).
+// The path after "caused by" is read by the same rules as a finding's own
+// location (leadingPath): a companion key's `::`, a route group's parentheses
+// and a quoted name with a space all stay one path.
+/** The changed paths a finding says caused it (`caused by <path>`), `./` dropped. */
+function causesOf(t: string): string[] {
+  const out: string[] = [];
+  for (const m of t.matchAll(/caused by\s+/gi)) {
+    const lead = leadingPath(t.slice((m.index ?? 0) + m[0].length));
+    if (lead) out.push(lead.path.replace(/^\.\//, ""));
+  }
+  return out;
+}
+/**
+ * <path> as <known> spells it. A finding may name a declared companion file by
+ * its absolute path (`/root/src/x.ts`) where the change holds its key
+ * (`/root::src/x.ts`); read that way it is the same file. Any
+ * other path is returned as it is.
+ */
+export function asKeyIn(path: string, known: Set<string>): string {
+  if (known.has(path) || !isAbsolute(path)) return path;
+  for (const k of known) {
+    const at = k.indexOf("::");
+    if (at > 0 && path === join(k.slice(0, at), k.slice(at + 2))) return k;
+  }
+  return path;
+}
+// A must-fix or should-fix at a line the trunk's import wrote is another
+// row's landed code, and is noted naming the commit that wrote it, unless it
+// says how this change causes it. <trunkLines> is
+// trunkImportedLines' answer, keyed as <change> keys files; a line it does not
+// hold — this build's own, one nobody recently changed, one that did not map —
+// is sorted as before.
+/** The trunk commit <t> sits on, when it is a blocker at a trunk-imported line no change of this build causes. */
+export function trunkWriter(
+  t: string,
+  file: string | undefined,
+  line: number | undefined,
+  change: Set<string> | null,
+  trunkLines: Map<string, Map<number, string>> | undefined,
+): string | undefined {
+  if (!trunkLines || file === undefined || line === undefined || !/^\[(?:must-fix|should-fix)\]/.test(t)) return;
+  const by = trunkLines.get(file)?.get(line);
+  // A line kept open for want of the build's whole change is no one's yet (resolveFinding).
+  if (by === undefined || KEPT_OPEN.test(t)) return;
+  const causes = causesOf(t);
+  if (causes.length > 0 && (change === null || causes.some((c) => change.has(asKeyIn(c, change))))) return;
+  return by;
+}
+/** A noted trunk finding as the build reads it: the line, then the commit that wrote its spot. */
+export const trunkNoted = (t: string, by: string): string => `${t} — written by ${by} on the trunk`;
 export function sortFindings(
   lines: string[],
   change: Set<string> | null,
   open: string[],
+  trunkLines?: Map<string, Map<number, string>>,
 ): { kept: string[]; ideas: string[]; noted: string[] } {
   const openFiles = new Set(open.flatMap((f) => spotOf(f)?.file ?? []));
   const kept: string[] = [];
@@ -1107,14 +1729,27 @@ export function sortFindings(
     if (t === "") continue;
     if (/^\[idea\]/.test(t)) {
       if (HELD_TOPIC.test(t))
-        kept.push(`[should-fix] ${t.replace(/^\[idea\]\s*/, "")} (held: it may touch sending, money or deleting; disprove it if not)`);
+        kept.push(
+          `[should-fix] ${t.replace(/^\[idea\]\s*/, "")} (held: it may touch sending, money or deleting; disprove it if not)`,
+        );
       else ideas.push(t);
       continue;
     }
     const spot = spotOf(t);
-    if (change !== null && spot && !change.has(spot.file) && !openFiles.has(spot.file)) {
-      const causes = [...t.matchAll(CAUSED_BY)].map((m) => (m[1] as string).replace(/^\.\//, ""));
-      if (!causes.some((c) => change.has(c))) {
+    const file = spot && change !== null ? asKeyIn(spot.file, change) : spot?.file;
+    const by = trunkWriter(t, file?.replace(/^\.\//, ""), spot?.line, change, trunkLines);
+    if (by !== undefined) {
+      noted.push(trunkNoted(t, by));
+      continue;
+    }
+    if (
+      change !== null &&
+      file !== undefined &&
+      !change.has(file) &&
+      !openFiles.has(spot?.file ?? "") &&
+      !KEPT_OPEN.test(t)
+    ) {
+      if (!causesOf(t).some((c) => change.has(asKeyIn(c, change)))) {
         noted.push(t);
         continue;
       }
@@ -1122,6 +1757,421 @@ export function sortFindings(
     kept.push(t);
   }
   return { kept, ideas, noted };
+}
+// ── A finding is read as the changed file it names ──
+// Counted as the build's own only when the reviewer typed a changed path letter
+// for letter, a finding that cites `evidence/line-lengths.ts` for a file deep
+// under projects/, or a file in the build's other repo, would be noted as
+// another session's while the receipt said approved. So
+// each cited path is resolved once, before anything reads it, and the line is
+// rewritten with the full path: sorting, verdicts, the record filter, closing
+// rounds and `prove` all match exactly, as before.
+/** One of the build's other worktrees, with what it has changed since it left its trunk. */
+export interface OtherRepo {
+  root: string;
+  /** What a reviewer may call it: its last two folder names and its shared checkout's. */
+  names: string[];
+  files: string[];
+}
+export interface OtherRepos {
+  /** This worktree's own names. */
+  names: string[];
+  repos: OtherRepo[];
+  /** What could not be read, each with why: while any stands, an unmatched finding is kept open. */
+  unread: string[];
+}
+export interface ResolveContext extends OtherRepos {
+  /** This review's change (changeFiles), or null when unknown: then nothing is resolved or sorted. */
+  change: Set<string> | null;
+  /** This worktree's root. */
+  repo: string;
+  /** Whether this worktree has a file at a repo-relative path. */
+  exists: (path: string) => boolean;
+}
+const FITS_SEVERAL = " — the path fits several changed files: ";
+const KEPT_OPEN = / — kept open: .+ could not be read/;
+/** A `<root>::<path>` key's two parts, or null for a path of the reviewed repo. */
+function splitKey(key: string): { root: string; path: string } | null {
+  const at = key.indexOf("::");
+  return at > 0 && isAbsolute(key) ? { root: key.slice(0, at), path: key.slice(at + 2) } : null;
+}
+/** Every changed file of the build as findings name them: this review's change and the other worktrees'. */
+export function buildChange(change: Set<string>, others: OtherRepo[]): Set<string> {
+  return new Set([...change, ...others.flatMap((o) => o.files.map((f) => `${o.root}::${f}`))]);
+}
+const worktreeNames = (wt: string, shared = ""): string[] => [
+  ...new Set([basename(dirname(wt)), basename(wt), basename(shared)].filter((n) => n !== "")),
+];
+/** The changed files <cited> names: none, the one, or every one a shortened path fits. */
+function filesNamed(cited: string, ctx: ResolveContext & { change: Set<string> }): string[] {
+  const path = cited.replace(/^(?:\.\/)+/, "");
+  const known = buildChange(ctx.change, ctx.repos);
+  if (known.has(path)) return [path];
+  const named = new Map<string, Set<string>>([[ctx.repo, new Set(ctx.names)]]);
+  const files: { root: string; path: string; key: string }[] = [];
+  for (const key of known) {
+    const other = splitKey(key);
+    files.push({ root: other?.root ?? ctx.repo, path: other?.path ?? key, key });
+    if (other && !named.has(other.root)) named.set(other.root, new Set(worktreeNames(other.root)));
+  }
+  for (const o of ctx.repos) named.set(o.root, new Set([...(named.get(o.root) ?? []), ...o.names]));
+  if (isAbsolute(path)) return files.filter((f) => path === join(f.root, f.path)).map((f) => f.key);
+  // `<repo name>/<path>`, when no file here has that path. A name may be cut
+  // at a `.` or `-`: `mcp-tickets` for `mcp-tickets.example.tech`.
+  const lead = ctx.exists(path) ? null : /^([^/]+?)(?:::|\/)(.+)$/.exec(path);
+  if (lead) {
+    const [, label, rest] = lead as unknown as [string, string, string];
+    const isIt = (n: string): boolean => n === label || n.startsWith(`${label}.`) || n.startsWith(`${label}-`);
+    const hits = files.filter((f) => f.path === rest && [...(named.get(f.root) ?? [])].some(isIt));
+    if (hits.length > 0) return hits.map((f) => f.key);
+  }
+  return files.filter((f) => f.path === path || f.path.endsWith(`/${path}`)).map((f) => f.key);
+}
+/**
+ * A cause leadingPath cannot tell from prose: a repo and a path with no line
+ * (`b::src/x.ts`) or an extensionless name (`Makefile`). It is one only when it
+ * names a changed file, which the caller checks.
+ */
+function bareCause(text: string): ReturnType<typeof leadingPath> {
+  const lead = leadingToken(text);
+  return lead && { path: lead.tok, loc: lead.tok, end: lead.end };
+}
+/** The line a citation of <key> carries: <line>, or 1 when leadingPath could not read <key> without one. */
+const lineFor = (key: string, line: string): string =>
+  line === "" && (key.includes(":") || leadingPath(key)?.path !== key) ? ":1" : line;
+/** <key> at <line> as leadingPath reads it back, quoted when the bare form would be cut short. */
+function citation(key: string, line: string, rest = ""): string {
+  const loc = `${key}${lineFor(key, line)}`;
+  const forms = [loc, ...["`", '"', "'"].map((q) => `${q}${loc}${q}`)];
+  return `${forms.find((f) => leadingPath(`${f}${rest}`)?.path === key) ?? loc}${rest}`;
+}
+/** <text> with the path leading it replaced by <key>, its line and what follows kept; a markdown link becomes its text. */
+function withPath(text: string, lead: NonNullable<ReturnType<typeof leadingPath>>, key: string): string {
+  const line = lead.loc.slice(lead.path.length);
+  if (key === lead.path && lineFor(key, line) === line) return text;
+  const at = text.startsWith(lead.loc) ? 0 : 1;
+  const kept = `${text.slice(0, at)}${key}${lineFor(key, line)}${text.slice(at + lead.loc.length)}`;
+  if (text.slice(at).startsWith(lead.loc) && !MARKDOWN_LINK.test(text) && leadingPath(kept)?.path === key) return kept;
+  return citation(key, line, text.slice(lead.end));
+}
+/**
+ * A must-fix or should-fix line with each path it cites — where it is, and
+ * every `caused by` — replaced by the full path of the changed file it names
+ * (`<worktree>::<path>` in another worktree of the build). A path that fits
+ * several is kept as written, and each candidate is added as a cause, so the
+ * line holds the build and every reader accepts any of them. One that fits none
+ * is left for sortFindings, unless part of the build's change could not be read.
+ */
+export function resolveFinding(line: string, ctx: ResolveContext): string {
+  const { change } = ctx;
+  if (change === null) return line;
+  const t = line.trim();
+  const tag = /^\[(must-fix|should-fix|idea)\]\s+/.exec(t);
+  // A held idea becomes a should-fix (sortFindings), so its path is resolved too.
+  if (!tag || (tag[1] === "idea" && !HELD_TOPIC.test(t))) return line;
+  let body = t.slice(tag[0].length);
+  const spot = leadingPath(body);
+  const at = spot ? /^:(\d+)/.exec(spot.loc.slice(spot.path.length)) : null;
+  if (!spot || !at) return line;
+  const several: string[] = [];
+  // Whether some cited path fits a changed file, and whether each cause does.
+  let matched = false;
+  let caused = true;
+  const resolved = (text: string, lead: typeof spot): string => {
+    const keys = filesNamed(lead.path, { ...ctx, change });
+    if (keys.length > 0) matched = true;
+    else if (lead !== spot) caused = false;
+    if (keys.length === 1) return withPath(text, lead, keys[0] as string);
+    several.push(...keys);
+    return text;
+  };
+  // Last first, so an earlier cause's place in the text still holds.
+  for (const m of [...body.matchAll(/caused by\s+/gi)].reverse()) {
+    const start = m.index + m[0].length;
+    const said = body.slice(start);
+    const lead = leadingPath(said) ?? bareCause(said);
+    if (lead) body = body.slice(0, start) + resolved(said, lead);
+  }
+  let out = `${tag[0]}${resolved(body, spot)}`;
+  const causes = new Set(causesOf(out));
+  const add = [...new Set(several)].filter((k) => !causes.has(k)).sort();
+  if (add.length > 0 && !out.includes(FITS_SEVERAL))
+    out = `${out}${FITS_SEVERAL}${add.map((k) => `caused by ${citation(k, `:${at[1]}`)}`).join(", ")}`;
+  // One that fits none, or names a cause that does, may be in the part of the
+  // build's change that could not be read: the line stays open and says so.
+  if ((matched && caused) || ctx.unread.length === 0 || tag[1] === "idea" || KEPT_OPEN.test(out)) return out;
+  return `${out} — kept open: ${ctx.unread.join("; ").replace(/\s+/g, " ")}`;
+}
+/**
+ * The files outside this receipt's own content a finding names: `<root>::<path>`
+ * keys <covered> does not hold (a declared companion's covered file keeps its
+ * own rules). They are in the build's other worktrees, so nothing this repo's
+ * bytes say settles such a finding: only a verdict or a proof does.
+ */
+function otherRepoKeys(finding: string, covered: Record<string, string>): string[] {
+  return [...findingFiles([finding])].filter((k) => splitKey(k) !== null && !Object.hasOwn(covered, k));
+}
+/**
+ * The must-fix and should-fix lines <r> holds open about the build's other
+ * worktrees: each that names a file in one, and each kept open because one could
+ * not be read, whose file may be there.
+ */
+const otherRepoFindings = (r: Receipt | undefined): string[] =>
+  (r?.blocking ?? []).filter((b) => KEPT_OPEN.test(b) || otherRepoKeys(b, r?.covered ?? {}).length > 0);
+/**
+ * The files the builder changed in the build's other worktrees since the review
+ * <r> read them: this round's repairs there, whichever finding they are for. A
+ * file put back to the trunk's bytes is one; a file only a trunk merge brought
+ * in is not. Every changed file of a worktree new to the build since then. One
+ * whose repairs cannot be read is named in `unread`: a file put back there
+ * would be missing from its change.
+ */
+function movedElsewhere(
+  r: Receipt | undefined,
+  others: OtherRepo[],
+): { moved: Map<string, string[]>; unread: string[] } {
+  const unread: string[] = [];
+  const moved = new Map(
+    others.map(({ root, files }): [string, string[]] => {
+      const was = r?.otherTrees?.[root];
+      if (!was && !r?.otherUnread?.includes(root)) return [root, files];
+      const failed = (why: string): [string, string[]] => {
+        unread.push(`what changed in ${root} since the last review could not be read (${why})`);
+        return [root, files];
+      };
+      if (!was) return failed("that review could not snapshot it");
+      const now = snapshotOf(root);
+      if (now === null) return failed("it could not be snapshotted");
+      try {
+        const heads = [was.head, was.mergeHead].filter((h): h is string => h !== undefined);
+        const trunk = TRUNK_REFS.find((ref) => gitLine(root, ["rev-parse", "--verify", "-q", ref]) !== null);
+        const fork = trunk && heads.length > 0 ? gitLine(root, ["merge-base", trunk, ...heads]) : null;
+        const own = new Set([
+          ...files,
+          ...(fork ? gitZ(root, ["diff", "-z", "--no-renames", "--name-only", fork, was.tree]) : []),
+        ]);
+        const all = gitZ(root, ["diff", "-z", "--no-renames", "--name-only", was.tree, now]);
+        return [root, fork ? all.filter((f) => own.has(f)) : all];
+      } catch (e) {
+        return failed((e as Error).message);
+      }
+    }),
+  );
+  return { moved, unread };
+}
+/** How many closing rounds may follow the final review. */
+export const CLOSING_ROUNDS = 3;
+/** The fix loop's round ceiling; code-review.ts holds its history. */
+export const MAX_ROUNDS = 3;
+/** The ceiling in force: CODE_REVIEW_MAX_ROUNDS may only lower it (2..MAX_ROUNDS-1), so a
+ *  test suite can walk a short loop; a value that would raise it, or is not a whole
+ *  number, is ignored, so no caller can buy rounds with it. */
+export function roundCeiling(): number {
+  const lowered = Number(process.env.CODE_REVIEW_MAX_ROUNDS);
+  return Number.isInteger(lowered) && lowered >= 2 && lowered < MAX_ROUNDS ? lowered : MAX_ROUNDS;
+}
+// ── One stop rule for every review loop ──
+// A merge loop ends the way a build loop does: its rounds, the one final
+// review, then proof or up to CLOSING_ROUNDS closing rounds. code-review.ts's
+// refusals and prove's refusal name the step from here, so the two scripts
+// cannot disagree: a merge loop told "the closing rounds are spent" when none
+// had run would need the user to approve a review past the ceiling for a fix
+// whose test was ready.
+/** The step that comes next in a review loop at <spent>, as one clause. */
+export function nextLoopStep(spent: Spend | { unknown: string }, bucket: Bucket, ceiling: number): string {
+  if ("unknown" in spent) return `${spent.unknown} — restore the counter; never reset it`;
+  if (!spent.final) {
+    // Round 1 of a build is its full review; an integration's first round is a fix round.
+    const round = spent.rounds + (bucket === "merge" ? 1 : 2);
+    return round <= ceiling
+      ? `the next step is review round ${round} of at most ${ceiling}: --since <tree>`
+      : "the next step is the one final review of the last repairs: --since <tree> --final, once per loop";
+  }
+  const closing = spent.closing ?? 0;
+  if (closing < CLOSING_ROUNDS)
+    return `the next step is closing round ${closing + 1} of at most ${CLOSING_ROUNDS}: --since <tree> with the review receipt (validate.ts --phase review)`;
+  return (
+    `the final review and all ${CLOSING_ROUNDS} closing rounds have run, so the closing rounds are spent; ` +
+    "the next step is to prove the last fix: audit-dedupe.ts prove --repo <repo> --test <finding id>=<command> " +
+    "for each open finding. A finding no test can prove holds the change: tell the user exactly what still fails"
+  );
+}
+// ── The close's checks before the last review ──
+// A build's own checks run its app's tests; the close's verify runs every suite
+// of every folder the thread changed and fails a test that leaves files in its
+// temp folder. Met first at the close, after all three closing rounds are spent,
+// such a failure's fix can be reviewed only with the user's approval past the
+// ceiling. So a review or proof
+// that no review follows — the last closing round, a round they approved past
+// the ceiling, a proof once the closing rounds are spent — runs only on
+// content `verify.ts --before-review` passed (code-review.ts and prove ask
+// here), and a failure it finds is fixed before that last look. Like the round
+// counter it fails open when verify cannot name the thread (its exit 2): a
+// review outside a thread has no close to answer to.
+const VERIFY = fileURLToPath(new URL("../../close/scripts/verify.ts", import.meta.url));
+const THREAD_TS = fileURLToPath(new URL("../../close/scripts/thread.ts", import.meta.url));
+const ledgerFile = (id: string): string =>
+  join(process.env.HOME || homedir(), ".cache/workbench/threads", id, "worktrees");
+/** The worktrees a thread's ledger lists (write-root.sh); none when it has no ledger. Throws when one is there and cannot be read. */
+function ledgerRows(id: string): { wt: string; shared: string }[] {
+  if (id === "") return [];
+  let text: string;
+  try {
+    text = readFileSync(ledgerFile(id), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  return text.split("\n").flatMap((l) => {
+    const [wt = "", shared = ""] = l.split("\t");
+    return wt === "" ? [] : [{ wt, shared }];
+  });
+}
+// Whose checks count: the thread that closes the change, by its id as the
+// ledger keeps it (write-root.sh does not sanitize it). That is the audit
+// owner — a helper reviewing another thread's build passes the build's id as
+// CODE_REVIEW_LOOP_ID, and only the build closes — except a row handed to a
+// fresh thread: the successor runs the command, holds the moved ledger rows
+// and closes, and a handoff note in one of its worktrees (the T3 one; a
+// product worktree holds none) names the owner as the row's audit owner and
+// the successor as the row's owner, for the successor and a helper alike. With
+// no owner set, the thread running the command.
+function closingThread(cwd: string, me: string): string | null {
+  const owner = process.env.CODE_REVIEW_LOOP_ID?.trim() ?? "";
+  if (owner === "") return null;
+  const ledgerOf = (id: string): string[] => {
+    try {
+      return ledgerRows(id).map((r) => r.wt);
+    } catch {
+      return [];
+    }
+  };
+  // The note in the reviewed worktree, or in a worktree of the thread running
+  // the command (the successor's T3 worktree, when it reviews a product one).
+  for (const wt of [cwd, ...ledgerOf(me)]) {
+    const r = readNote(wt);
+    if ("note" in r && r.note && r.note.auditOwner === owner) return r.note.owner;
+  }
+  return owner;
+}
+/** The ledger rows of the build <repo> belongs to. Throws when they cannot be read. */
+function buildRows(repo: string): { wt: string; shared: string }[] {
+  let me = process.env.WORKBENCH_THREAD_ID?.trim() || process.env.T3CODE_THREAD_ID?.trim() || "";
+  if (me === "") {
+    const here = currentThread();
+    me = "id" in here ? here.id : "";
+  }
+  const thread = closingThread(repo, me) ?? me;
+  try {
+    return ledgerRows(thread).map((r) => ({ ...r, wt: canonicalRepo(r.wt) }));
+  } catch (e) {
+    throw new Error(`the worktree ledger ${ledgerFile(thread)} could not be read (${(e as Error).message})`);
+  }
+}
+/**
+ * The build's other repos: the other worktrees in its thread's ledger, each
+ * with its change. A worktree that is gone is not one of them; one whose change
+ * cannot be read is named in `unread`, as a ledger that cannot be read is.
+ */
+export function otherRepos(repo: string): OtherRepos {
+  let rows: { wt: string; shared: string }[];
+  try {
+    rows = buildRows(repo);
+  } catch (e) {
+    return { names: worktreeNames(repo), repos: [], unread: [(e as Error).message] };
+  }
+  const repos = new Map<string, OtherRepo>();
+  const unread: string[] = [];
+  for (const { wt, shared } of rows) {
+    if (wt === repo || repos.has(wt) || confirmedGone(wt)) continue;
+    try {
+      repos.set(wt, { root: wt, names: worktreeNames(wt, shared), files: changeToLand(wt, "") });
+    } catch (e) {
+      unread.push(`the change in ${wt} could not be read (${(e as Error).message})`);
+    }
+  }
+  return {
+    names: worktreeNames(repo, rows.find((r) => r.wt === repo)?.shared),
+    repos: [...repos.values()],
+    unread,
+  };
+}
+/** The step that clears a held last review, as one clause. */
+export function closeChecksStep(thread: string | null): string {
+  const id = thread === null ? "" : `WORKBENCH_THREAD_ID=${thread} `;
+  return `run \`${id}node --experimental-strip-types .agents/skills/close/scripts/verify.ts --before-review\` from the thread's worktree and fix what it fails, each with a test seen failing first`;
+}
+/** Whether the close's checks passed on the content as it is now: `verify.ts --stamped --before-review`. */
+export function closeChecks(
+  cwd: string,
+): { ok: true } | { ok: false; lines: string[]; thread: string | null } | { unknown: string } {
+  // Outside any thread there is no close to answer to: the same lookup the
+  // close makes (thread.ts --id) finds none, and the check fails open.
+  const inThread = spawnSync(process.execPath, ["--experimental-strip-types", THREAD_TS, "--id"], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (inThread.status !== 0)
+    return {
+      unknown: (inThread.stderr ?? "").trim().split("\n").pop() || `thread.ts exited ${inThread.status}`,
+    };
+  const thread = closingThread(cwd, (inThread.stdout ?? "").trim());
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", VERIFY, "--stamped", "--before-review"], {
+    cwd,
+    encoding: "utf8",
+    env: thread === null ? process.env : { ...process.env, WORKBENCH_THREAD_ID: thread },
+  });
+  const lines = `${r.stdout ?? ""}${r.stderr ?? ""}`.split("\n").filter((l) => l.trim() !== "");
+  if (r.status === 0) return { ok: true };
+  if (r.status === 2) return { unknown: lines.at(-1) ?? "verify exited 2" };
+  return { ok: false, lines: r.error ? [...lines, `verify could not run: ${r.error.message}`] : lines, thread };
+}
+// ── Closing rounds ──
+// After the final review a round only rechecks the bugs already found. A new
+// bug holds the build only when it is a REGRESSION: behavior these repairs
+// broke, at a file this round changed or in an untouched caller whose
+// `caused by <path>` names one (the reviewer is told to report
+// a break in a caller there, and a location-only check would file such a break
+// as LATE, so the last closing round would land it unrepaired). Any other new bug is LATE: the builder
+// fixes it with a test seen failing first, and no review reopens it. Reviewers
+// return about one new must-fix a round however deep the loop runs (measured
+// over a few hundred audits), so a loop that holds on every new one never ends.
+// The marker must open the finding's text, right after its location, so a
+// finding that quotes the word elsewhere is not one.
+function regressionAt(line: string): string | null {
+  const t = line.trim();
+  const tag = /^\[(?:must-fix|should-fix)\]\s+/.exec(t);
+  if (!tag) return null;
+  const lead = leadingPath(t.slice(tag[0].length));
+  if (!lead) return null;
+  const rest = t.slice(tag[0].length + lead.end);
+  return /^\s*:?\s*REGRESSION:/.test(rest) ? lead.path.replace(/^\.\//, "") : null;
+}
+export function closingFindings(
+  kept: string[],
+  roundFiles: Set<string>,
+  open: string[],
+): { held: string[]; late: string[] } {
+  const openKeys = new Set(open.map(findingKey));
+  const held: string[] = [];
+  const late: string[] = [];
+  for (const t of kept) {
+    const at = regressionAt(t);
+    // A re-raised open finding is judged by the receipt, as in any round; a
+    // cosmetic suggestion never holds anything, so it is no late bug either.
+    if (openKeys.has(findingKey(t)) || !/^\[(?:must-fix|should-fix)\]/.test(t.trim())) held.push(t);
+    else if (
+      at !== null &&
+      // Where one kept open is could not be read, so it may be a repair's file.
+      (KEPT_OPEN.test(t) ||
+        roundFiles.has(asKeyIn(at, roundFiles)) ||
+        causesOf(t).some((c) => roundFiles.has(asKeyIn(c, roundFiles))))
+    )
+      held.push(t);
+    else late.push(t);
+  }
+  return { held, late };
 }
 /** A finding's stable id across rounds: F and six hex digits of its normalised line. */
 export function findingId(line: string): string {
@@ -1131,9 +2181,14 @@ export function findingId(line: string): string {
 export const VERDICTS = ["fixed", "disproved", "open"] as const;
 export type Verdict = { id: string; verdict: (typeof VERDICTS)[number]; evidence: string };
 
-/** The files the must-fix and should-fix findings among <findings> point at. */
+/** The files the must-fix and should-fix findings among <findings> point at, and the changed files they say caused them. */
 export function findingFiles(findings: string[]): Set<string> {
-  return new Set(findings.flatMap((f) => spotOf(f)?.file ?? []));
+  return new Set(
+    findings.flatMap((f) => {
+      const spot = spotOf(f);
+      return spot ? [spot.file, ...causesOf(f)] : [];
+    }),
+  );
 }
 
 /** The form two finding lines are compared in: runs of whitespace collapsed, ends trimmed. */
@@ -1152,23 +2207,46 @@ function receiptItemKeys(receipt: Receipt, id: string): string[] {
 
 /** Checks a follow-up can omit from the prompt and retain in its receipt. */
 function unchangedChecks(current: Receipt, previous: Receipt | undefined): ItemResult[] {
-  if (current.mode === "range" || previous?.status !== "complete" || previous.slice || current.block !== previous.block)
+  if (
+    current.mode === "range" ||
+    previous?.status !== "complete" ||
+    previous.slice ||
+    current.base !== previous.base ||
+    current.scope !== previous.scope
+  )
     return [];
-  const evidenceItems = new Set(current.evidenceItems);
-  return (previous.items ?? []).filter((item) => {
+  const previousReviewers = previous.reviewers ?? (previous.reviewer ? [previous.reviewer] : []);
+  const writers = new Set([...authorVendors(previous.authors), ...authorVendors(current.authors)]);
+  const sameBlock = current.block === previous.block;
+  const retained: ItemResult[] = [];
+  for (const item of previous.items ?? []) {
     // A file can stay unchanged while the code it calls or constrains moves.
-    if (item.status !== "checked" || !evidenceItems.has(item.id)) return false;
+    if (item.status !== "checked") continue;
+    const hash = current.evidenceClaims?.[item.id];
+    const priorHash = previous.evidenceClaims?.[item.id];
+    const hasClaim = typeof hash === "string" || current.evidenceItems?.includes(item.id);
+    // A legacy receipt can prove the claim only through the whole block.
+    if (!hasClaim || (!sameBlock && (typeof hash !== "string" || hash !== priorHash))) continue;
+    // Older carry-forward entries name a date but omit the original reviewer.
+    const checkedBy = item.checkedBy ?? (item.carriedFrom ? undefined : previousReviewers);
+    if (checkedBy === undefined && current.authors !== previous.authors) continue;
+    const reviewers = checkedBy ?? previousReviewers;
+    if (reviewers.length === 0 || reviewers.some((v) => writers.has(v.split("/")[0] ?? "") && !overrideReviewer(v)))
+      continue;
     const keys = receiptItemKeys(current, item.id);
     const priorKeys = new Set(receiptItemKeys(previous, item.id));
-    return (
+    if (
       keys.length > 0 &&
       keys.length === priorKeys.size &&
       keys.every(
         (key) =>
           priorKeys.has(key) && Object.hasOwn(current.covered, key) && current.covered[key] === previous.covered[key],
       )
-    );
-  });
+    ) {
+      retained.push({ ...item, carriedFrom: item.carriedFrom ?? previous.finishedAt, checkedBy });
+    }
+  }
+  return retained;
 }
 
 /**
@@ -1207,7 +2285,7 @@ export function receiptReasons(r: Receipt | undefined, cov: Coverage, scope: str
   if (scope !== null && r.scope !== scope) why.push(`reviewed scope '${r.scope}', not '${scope}'`);
   if (r.block !== cov.block) why.push("the report's coverage declaration changed since the review");
   const moved = [...new Set([...Object.keys(cov.covered), ...Object.keys(r.covered)])]
-    .filter((k) => cov.covered[k] !== r.covered[k])
+    .filter((k) => cov.covered[k] !== r.covered[k] && !legacyRecordKey(k, cov))
     .sort();
   if (moved.length > 0) why.push(`changed since the review: ${moved.join(", ")}`);
   return why;
@@ -1225,6 +2303,24 @@ export interface PieceSet {
 }
 
 /**
+ * The other worktrees as a set of pieces read them: the earliest reading among
+ * the pieces that report a finding there, so a fix made between two of them
+ * stays inside what `prove` compares; else the last one.
+ */
+function elsewhereOf(pieces: Receipt[]): Pick<Receipt, "otherTrees" | "otherUnread"> {
+  const names = (p: Receipt, root: string): boolean =>
+    otherRepoFindings(p).some((b) => otherRepoKeys(b, p.covered).some((k) => splitKey(k)?.root === root));
+  const otherTrees: Record<string, OtherTree> = {};
+  const otherUnread: string[] = [];
+  for (const root of new Set(pieces.flatMap((p) => [...Object.keys(p.otherTrees ?? {}), ...(p.otherUnread ?? [])]))) {
+    const from = pieces.find((p) => names(p, root)) ?? pieces.at(-1);
+    const entry = from?.otherTrees?.[root];
+    if (entry) otherTrees[root] = entry;
+    else if (from?.otherUnread?.includes(root)) otherUnread.push(root);
+  }
+  return { otherTrees, ...(otherUnread.length > 0 ? { otherUnread } : {}) };
+}
+/**
  * Pieces combined against the content as it is now. A changed path is read
  * when a piece's reviewed diff held it and that piece's digest of it is the
  * current one; a declared item is checked when a piece reported it checked and
@@ -1236,7 +2332,9 @@ export function pieceSet(pieces: Receipt[], cov: Coverage, scope: string | null)
   const last = pieces[pieces.length - 1] as Receipt;
   const now = cov.covered;
   const unread = cov.changed.filter(
-    (p) => !isRecord(p) && !pieces.some((pc) => (pc.read ?? []).includes(p) && pc.covered[p] === now[p]),
+    (p) =>
+      !isRecord(p, cov.workbench === true) &&
+      !pieces.some((pc) => (pc.read ?? []).includes(p) && pc.covered[p] === now[p]),
   );
   const ids = [...new Set(pieces.flatMap((pc) => (pc.items ?? []).map((i) => i.id)))];
   const items: ItemResult[] = [];
@@ -1275,14 +2373,21 @@ export function pieceSet(pieces: Receipt[], cov: Coverage, scope: string | null)
     covered: { ...now },
     ...(last.companionTrees ? { companionTrees: last.companionTrees } : {}),
     ...(last.companionHeads ? { companionHeads: last.companionHeads } : {}),
+    ...(last.mergeHead ? { mergeHead: last.mergeHead } : {}),
+    ...(last.companionMergeHeads ? { companionMergeHeads: last.companionMergeHeads } : {}),
+    ...elsewhereOf(pieces),
+    ...(last.epoch ? { epoch: last.epoch } : {}),
     requiredItems: last.requiredItems,
     itemKeys: last.itemKeys,
     ...(last.itemPaths ? { itemPaths: last.itemPaths } : {}),
+    ...(last.evidenceClaims ? { evidenceClaims: last.evidenceClaims } : {}),
     authors: last.authors,
     reviewer: pieces.find((pc) => pc.reviewer)?.reviewer,
     reviewers: uniq(pieces.flatMap((pc) => (pc.reviewer ? [pc.reviewer] : []))),
     items,
     blocking: uniq(pieces.flatMap((pc) => pc.blocking ?? [])),
+    reportedAt: Object.assign({}, ...pieces.map((pc) => pc.reportedAt ?? {})),
+    reportedIn: Object.assign({}, ...pieces.map((pc) => pc.reportedIn ?? {})),
     nits: uniq(pieces.flatMap((pc) => pc.nits ?? [])),
     ideas: uniq(pieces.flatMap((pc) => pc.ideas ?? [])),
     noted: uniq(pieces.flatMap((pc) => pc.noted ?? [])),
@@ -1303,7 +2408,74 @@ export function pieceSet(pieces: Receipt[], cov: Coverage, scope: string | null)
 }
 
 /** A valid receipt among the latest attempt and the latest complete one, or the reasons neither is. */
-export function validity(rs: RepoState, cov: Coverage, scope: string | null): { ok: Receipt } | { why: string[] } {
+/**
+ * The changed paths a trunk merge since <r> was resolved to differently from
+ * git's own merge of it (mergeBaseline): a resolution no review read, though
+ * every covered file may still hold the bytes <r> approved — one resolved back
+ * to the build's side drops the trunk's change unseen.
+ * Empty when no trunk merge followed <r>, or none can be rebuilt (a receipt
+ * from before reviews recorded HEAD), which reads as before.
+ */
+export function unreviewedResolution(repo: string, r: Receipt): string[] {
+  // This repo, then each declared companion the receipt recorded, its paths
+  // spelled as covered keys (`<root>::<path>`).
+  const sides: { root: string; tree: string; head?: string; staged?: string; key: (p: string) => string }[] = [
+    { root: repo, tree: r.tree, head: r.head, staged: r.mergeHead, key: (p) => p },
+    ...Object.entries(r.companionTrees ?? {}).map(([root, tree]) => ({
+      root,
+      tree,
+      head: r.companionHeads?.[root],
+      staged: r.companionMergeHeads?.[root],
+      key: (p: string) => `${root}::${p}`,
+    })),
+  ];
+  return sides.flatMap((side) => {
+    if (!side.head || !existsSync(side.root)) return [];
+    const delta = resolutionDelta(side.root, side.tree, side.head, side.staged);
+    // A companion's source outside the primary declaration is its own
+    // receipt's to review: this receipt's review can ask about nothing else.
+    return delta
+      .filter((p) => !isRecord(p, isWorkbench(side.root)))
+      .map(side.key)
+      .filter((k) => side.root === repo || Object.hasOwn(r.covered, k));
+  });
+}
+/**
+ * What differs in <root> now from git's own merge of the trunk commits a merge
+ * since <head> brought in, applied to <tree> (mergeBaseline); [] when no
+ * trunk merge followed <head> or none can be rebuilt. Throws when <root> cannot
+ * be snapshotted: what it was resolved to is then unknown, never git's own.
+ */
+function resolutionDelta(root: string, tree: string, head: string, staged: string | undefined): string[] {
+  const incoming = incomingParents(root, head)[0];
+  if (!incoming) return [];
+  const b = mergeBaseline(root, tree, head, staged, incoming);
+  if (b.tree === null) return [];
+  const now = snapshotOf(root);
+  if (now === null)
+    throw new Error(`${root} could not be snapshotted, so how a trunk merge since the review was resolved is unknown`);
+  return baselineDelta(root, tree, b, now);
+}
+
+export function validity(
+  rs: RepoState,
+  cov: Coverage,
+  scope: string | null,
+  repo?: string,
+): { ok: Receipt } | { why: string[] } {
+  const v = validityOf(rs, cov, scope);
+  if (!("ok" in v) || repo === undefined) return v;
+  let unread: string[];
+  try {
+    unread = unreviewedResolution(repo, v.ok);
+  } catch (e) {
+    return { why: [(e as Error).message] };
+  }
+  return unread.length === 0
+    ? v
+    : { why: [`a trunk merge since the review was resolved differently from git's own merge: ${unread.join(", ")}`] };
+}
+function validityOf(rs: RepoState, cov: Coverage, scope: string | null): { ok: Receipt } | { why: string[] } {
   if (cov.problems.length > 0) return { why: cov.problems };
   // A piece set still being reviewed: what the whole set lacks, never only
   // the latest piece's own reasons.
@@ -1329,6 +2501,92 @@ export function validity(rs: RepoState, cov: Coverage, scope: string | null): { 
     if (b.length === 0) return { ok: rs.last };
   }
   return { why: a };
+}
+
+/**
+ * git's own merge of three blobs of <dir>'s repo, or null when they collide or
+ * one cannot be read. Through files: `merge-file --object-id` aborts in a
+ * linked worktree (git 2.53).
+ */
+export function mergeBlobs(dir: string, ours: string, base: string, theirs: string): Buffer | null {
+  const tmp = mkdtempSync(join(tmpdir(), "audit-merge-"));
+  try {
+    const files: string[] = [];
+    for (const oid of [ours, base, theirs]) {
+      const b = spawnSync("git", ["-C", dir, "cat-file", "blob", oid], { maxBuffer: 1 << 30 });
+      if (b.status !== 0) return null;
+      const f = join(tmp, String(files.length));
+      writeFileSync(f, b.stdout);
+      files.push(f);
+    }
+    const m = spawnSync("git", ["-C", dir, "merge-file", "-p", ...files], { maxBuffer: 1 << 30 });
+    return m.status === 0 ? m.stdout : null;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * <now> with one change to <path> since <reviewed> put back, a tree for each:
+ * its hunks with no context. The whole file is one change when git gives no
+ * hunk (a binary file, one added or removed) or a hunk cannot be put back.
+ */
+export function eachChangeBack(dir: string, reviewed: string, now: string, path: string): string[] {
+  const diff = spawnSync(
+    "git",
+    ["-C", dir, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", reviewed, now, "--", `:(literal)${path}`],
+    { encoding: "latin1", maxBuffer: 1 << 30 },
+  );
+  const [head = "", ...hunks] = diff.stdout.split(/^(?=@@ )/m);
+  const idx = join(tmpdir(), `audit-change-${process.pid}-${Math.random().toString(16).slice(2)}`);
+  const env = { ...process.env, GIT_INDEX_FILE: idx };
+  const git = (args: string[], input?: Buffer) =>
+    spawnSync("git", ["-C", dir, ...args], { env, input, encoding: "utf8" });
+  try {
+    const out: string[] = [];
+    for (const hunk of hunks) {
+      if (git(["read-tree", now]).status !== 0) return [reviewed];
+      const back = git(["apply", "--cached", "-R", "--unidiff-zero", "-"], Buffer.from(head + hunk, "latin1"));
+      const tree = back.status === 0 ? git(["write-tree"]) : null;
+      if (tree === null || tree.status !== 0) return [reviewed];
+      out.push(tree.stdout.trim());
+    }
+    return out.length > 0 ? out : [reviewed];
+  } finally {
+    rmSync(idx, { force: true });
+  }
+}
+
+/** The working tree as a git tree, HEAD and index untouched (code-review.ts --snapshot reads it the same way). */
+export function snapshotOf(repo: string): string | null {
+  const idx = join(tmpdir(), `audit-snapshot-${process.pid}-${Math.random().toString(16).slice(2)}`);
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: idx };
+    const run = (args: string[]) => spawnSync("git", ["-C", repo, ...args], { env, encoding: "utf8" });
+    if (run(["read-tree", "HEAD"]).status !== 0 && run(["read-tree", "--empty"]).status !== 0) return null;
+    if (!stageAll(repo, { index: idx })) return null;
+    const w = run(["write-tree"]);
+    return w.status === 0 ? w.stdout.trim() : null;
+  } finally {
+    rmSync(idx, { force: true });
+  }
+}
+
+/** Each of <roots>, worktrees of the build beside the reviewed one, as it is now; the ones that cannot be read apart. */
+function readOthers(roots: string[]): Pick<Receipt, "otherTrees" | "otherUnread"> {
+  const otherTrees: Record<string, OtherTree> = {};
+  const otherUnread: string[] = [];
+  for (const root of new Set(roots)) {
+    const tree = snapshotOf(root);
+    if (tree === null) {
+      otherUnread.push(root);
+      continue;
+    }
+    const head = gitLine(root, ["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
+    const merging = gitLine(root, ["rev-parse", "--verify", "-q", "MERGE_HEAD"]);
+    otherTrees[root] = { tree, ...(head ? { head } : {}), ...(merging ? { mergeHead: merging } : {}) };
+  }
+  return { otherTrees, ...(otherUnread.length > 0 ? { otherUnread } : {}) };
 }
 
 // ── The CLI ─────────────────────────────────────────────────────────────────
@@ -1375,7 +2633,7 @@ function flags(argv: string[], known: string[], bools: string[] = []): { f: Reco
 }
 function usageExit(why: string): never {
   process.stderr.write(
-    `audit-dedupe: ${why}\nusage: audit-dedupe.ts status|mark|begin|finish|check (see the header)\n`,
+    `audit-dedupe: ${why}\nusage: audit-dedupe.ts status|mark|begin|finish|prove|check (see the header)\n`,
   );
   return exit(2);
 }
@@ -1517,7 +2775,7 @@ async function main(): Promise<void> {
       }
       let v: ReturnType<typeof validity>;
       try {
-        v = validity(rs, coverageNow(repo, rs.base, rs.report), rs.scope);
+        v = validity(rs, coverageNow(repo, rs.base, rs.report), rs.scope, repo);
       } catch (e) {
         v = { why: [(e as Error).message] };
       }
@@ -1549,7 +2807,7 @@ async function main(): Promise<void> {
         warn(`implement-audit: no review receipt for ${repo} — a trailer is a record, not proof of review`);
         exit(1);
       }
-      const v = validity(rs, coverageNow(repo, rs.base, rs.report), rs.scope);
+      const v = validity(rs, coverageNow(repo, rs.base, rs.report), rs.scope, repo);
       if (!("ok" in v)) {
         for (const w of v.why) warn(`implement-audit: ${w}`);
         warn("implement-audit: not marked — a trailer cannot stand in for a review of this content");
@@ -1576,7 +2834,7 @@ async function main(): Promise<void> {
       for (const k of ["--repo", "--tree", "--mode", "--bucket"]) if (!f[k]) usageExit(`begin needs ${k}`);
       let mode = f["--mode"] as Mode;
       let bucket = f["--bucket"] as Bucket;
-      let since = f["--since"];
+      let since: string | undefined = f["--since"];
       if (!["range", "since", "final"].includes(mode)) usageExit(`unknown mode ${mode}`);
       if (!["build", "qa"].includes(bucket)) usageExit(`unknown bucket ${bucket}`);
       // A piece is one part of the build bucket's full review; refused here,
@@ -1600,24 +2858,68 @@ async function main(): Promise<void> {
       // the repo's record afresh: that build's receipt, open findings and
       // declaration described landed work, and carrying them made every later
       // review re-check it (an earlier row's declaration would hold a
-      // planning-only change, each review asking for that row's code). Round counters are kept elsewhere and are not reset.
+      // planning-only change, each review asking for that row's code). Round
+      // counters are kept elsewhere; a proven landing starts a fresh epoch of
+      // them below (landingEpoch), never a reset.
       const registered = state.repos[repo];
+      // A proven landing this thread has not counted yet: the build and QA
+      // counters of the next change are keyed by it (counterKey).
+      const landing = uncountedLanding(owner, repo, registered);
       const landed =
         registered !== undefined &&
         report === null &&
         mode === "range" &&
         registered.report !== null &&
         reportLanded(registered.report);
-      const rs: RepoState = (landed ? undefined : registered) ?? {
+      // A recorded push can prove the same boundary for work with no report.
+      const standalone = report === null && registered?.report === null && registered.receipt;
+      const landedStandalone = !!standalone && standaloneLanded(owner, repo, standalone);
+      const rs: RepoState = (landed || landedStandalone ? undefined : registered) ?? {
         required: true,
         base: f["--base"] ?? "",
         scope: f["--scope"] ?? "",
         report,
         registeredAt: now,
-        spendInit: {},
+        spendInit: registered?.spendInit ?? {},
+        ...(registered?.landedAt ? { landedAt: registered.landedAt } : {}),
       };
+      if (landing) {
+        // The new epoch's counters exist before the record names them, so the
+        // missing-counter rule never reads them as spent; an existing one is
+        // never rewritten.
+        for (const b of ["build", "qa"] as Bucket[]) {
+          const key = epochKey(loopKey(repo, b), landing);
+          if (key === "") continue;
+          const file = `${roundDirs(b).dir}/${key}`;
+          if (!existsSync(file)) writeAtomic(file, "0\n");
+          rs.spendInit[b] = true;
+        }
+        rs.landedAt = landing;
+        // An integration still open when its work landed (under a waiver)
+        // ended with that landing; the next change does not inherit it.
+        rs.integration = undefined;
+        recordOrExit(owner, repo, rs);
+        say(
+          `NOTE: this thread's earlier change landed (${landing.slice(0, 12)}) — the next change has a fresh review allowance`,
+        );
+      }
+      // A follow-up's old snapshot spans two separate changes. Review the
+      // entire current change against its trunk merge-base, including any
+      // earlier unreviewed edits in that change. Retries use the same mode.
+      const restartRange =
+        report === null &&
+        mode === "since" &&
+        (landedStandalone || (rs.receipt?.restartedAfterLanding === true && rs.receipt.status === "incomplete"));
+      if (restartRange) {
+        rs.base = branchBase(repo, "");
+        since = gitLine(repo, ["rev-parse", "--verify", `${rs.base}^{tree}`]) ?? undefined;
+        if (!since) {
+          warn("implement-audit: could not read the trunk merge-base tree for the current change");
+          exit(1);
+        }
+        mode = "range";
+      } else if (f["--base"]) rs.base = f["--base"];
       rs.required = true;
-      if (f["--base"]) rs.base = f["--base"];
       rs.scope = f["--scope"] ?? rs.scope;
       if (report !== null) rs.report = report;
       // Initialise each bucket's durable counter once, carrying any spend a
@@ -1678,8 +2980,10 @@ async function main(): Promise<void> {
           return exit(2);
         };
         for (const pth of slice) {
-          if (isRecord(pth))
-            refuse(`the piece names ${pth}, a record (journal, knowledge, decisions, project Markdown)`);
+          if (isRecord(pth, cov.workbench === true))
+            refuse(
+              `the piece names ${pth}, a record (journal, knowledge, decisions, project Markdown, a skill's state)`,
+            );
           if (!changed.has(pth)) refuse(`the piece names a path not changed since the branch base: ${pth}`);
           const n = (rs.slices ?? []).findIndex(
             (pc) => (pc.read ?? []).includes(pth) && pc.covered[pth] === cov.covered[pth],
@@ -1693,7 +2997,7 @@ async function main(): Promise<void> {
         rs.slices = [];
         rs.sliceSet = undefined;
       }
-      const v = validity(rs, cov, rs.scope);
+      const v = validity(rs, cov, rs.scope, repo);
       if ("ok" in v && v.ok.authors === authors) {
         recordOrExit(owner, repo, rs);
         say("RECEIPT=reuse");
@@ -1733,7 +3037,13 @@ async function main(): Promise<void> {
               );
               const incoming = integrationMerge(
                 root,
-                { ...approved, tree, head: approved.companionHeads?.[root], covered },
+                {
+                  ...approved,
+                  tree,
+                  head: approved.companionHeads?.[root],
+                  mergeHead: approved.companionMergeHeads?.[root],
+                  covered,
+                },
                 rs.report,
                 true,
               );
@@ -1762,54 +3072,95 @@ async function main(): Promise<void> {
         }
       }
       if (rs.receipt?.status === "complete") rs.last = rs.receipt;
+      // ── The clean-merge baseline (mergeBaseline) ──
+      // When the delta since the last reviewed tree holds a trunk merge, in the
+      // merge bucket or a build-bucket follow-up, the round reads what changed
+      // against the last reviewed tree with only the trunk's import applied.
+      // Built per repo: this one and each declared companion the receipt
+      // recorded. A baseline that cannot be built leaves the wider scope.
+      const baselines: Record<string, BaselineEntry> = {};
+      let baseline: { tree: string; fallback: string[] } | null = null;
+      if (mode !== "range" && since && !slice) {
+        const reviewedAt = [rs.last, rs.approvedReceipt, rs.receipt].find(
+          (x) => x?.status === "complete" && x.tree === since,
+        );
+        const sides: { root: string; prevTree: string; head?: string; staged?: string }[] = reviewedAt
+          ? [
+              { root: repo, prevTree: since, head: reviewedAt.head, staged: reviewedAt.mergeHead },
+              ...Object.entries(reviewedAt.companionTrees ?? {}).map(([root, prevTree]) => ({
+                root,
+                prevTree,
+                head: reviewedAt.companionHeads?.[root],
+                staged: reviewedAt.companionMergeHeads?.[root],
+              })),
+            ]
+          : [];
+        if (!reviewedAt && bucket === "merge")
+          say("NOTE: review baseline unavailable — no completed review of the last tree; reviewing the whole delta");
+        for (const side of sides) {
+          if (!existsSync(side.root)) continue;
+          if (!side.head) {
+            if (bucket === "merge" && side.root === repo)
+              say("NOTE: review baseline unavailable — the last review recorded no HEAD; reviewing the whole delta");
+            continue;
+          }
+          const incoming = incomingParents(side.root, side.head)[0];
+          if (!incoming) continue;
+          const b = mergeBaseline(side.root, side.prevTree, side.head, side.staged, incoming);
+          const where = side.root === repo ? "" : ` in ${side.root}`;
+          if (b.tree === null) {
+            say(`NOTE: review baseline unavailable${where} — ${b.reason}; reviewing the whole delta`);
+            continue;
+          }
+          for (const p of b.fallback)
+            say(
+              `NOTE: ${p}${where} could not be merged as text — reviewed as everything changed since the last review`,
+            );
+          baselines[side.root] = {
+            prevTree: side.prevTree,
+            prevHead: side.head,
+            prevMergeHead: side.staged ?? null,
+            incoming,
+            tree: b.tree,
+            fallback: b.fallback,
+          };
+          if (side.root === repo) baseline = { tree: b.tree, fallback: b.fallback };
+        }
+      }
       if (sliceSet) rs.sliceSet = sliceSet;
       const items = declarationItems(cov.decl);
       const itemKeys = declaredKeys(cov.decl),
         itemPaths = declaredItemPaths(cov.decl);
-      const reportPath = rs.report?.startsWith(`${repo}/`) ? rs.report.slice(repo.length + 1) : null;
-      const declarationInDelta =
-        since &&
-        reportPath &&
-        gitZ(repo, ["diff", "-z", "--name-only", since, f["--tree"] as string]).includes(reportPath);
-      if (
-        mode !== "range" &&
-        (cov.block !== rs.last?.block || rs.last?.gaps?.includes("#declaration")) &&
-        rs.report &&
-        !declarationInDelta
-      ) {
+      const declarationNeedsCheck =
+        mode !== "range" && (cov.block !== rs.last?.block || rs.last?.gaps?.includes("#declaration"));
+      // Fix rounds normally omit records from the diff, including a local report.
+      if (declarationNeedsCheck && rs.report) {
         items.push({
           id: "@review-declaration",
           required: true,
-          text: `coverage declaration ${rs.report}: read the current review-coverage block, verify its base and scope and every declared item; declaration: ${JSON.stringify(cov.decl)}`,
+          text: `coverage declaration ${rs.report}: verify the current block's base, scope and declared items. Read test evidence for checks asked for separately. Declaration: ${JSON.stringify(cov.decl)}`,
         });
       }
       const contract = rs.report ? join(dirname(rs.report), "spec.md") : null;
       const contractKey = contract ? `contract:${contract}` : null;
-      const contractPath = contract?.startsWith(`${repo}/`) ? contract.slice(repo.length + 1) : null;
-      const contractInDelta =
-        since &&
-        contractPath &&
-        gitZ(repo, ["diff", "-z", "--name-only", since, f["--tree"] as string]).includes(contractPath);
+      const contractNeedsCheck =
+        mode !== "range" &&
+        contractKey !== null &&
+        (cov.covered[contractKey] !== rs.last?.covered[contractKey] || rs.last?.gaps?.includes(contractKey));
       const contractDeclared =
         contract &&
-        Object.keys(declaredKeys(cov.decl)).some((key) => {
+        Object.keys(itemKeys).some((key) => {
           const at = key.indexOf("::");
           const path = at >= 0 ? join(key.slice(0, at), key.slice(at + 2)) : join(repo, key);
           return canonicalRepo(path) === canonicalRepo(contract);
         });
-      if (
-        mode !== "range" &&
-        contract &&
-        contractKey &&
-        cov.covered[contractKey] &&
-        (cov.covered[contractKey] !== rs.last?.covered[contractKey] || rs.last?.gaps?.includes(contractKey)) &&
-        !contractInDelta &&
-        !contractDeclared
-      ) {
+      if (contract && contractKey && contractNeedsCheck && !contractDeclared) {
         items.push({
           id: "@review-contract",
           required: true,
-          text: `behavior contract ${contract}: read the current contract and confirm the implementation and declared checks still satisfy it`,
+          text: cov.covered[contractKey]
+            ? `behavior contract ${contract}: read the current contract and confirm the implementation and declared checks still satisfy it`
+            : `behavior contract ${contract} was removed: verify where the implementation's behavior is now specified`,
         });
         itemKeys[contractKey] = "@review-contract";
         itemPaths["@review-contract"] = [contractKey];
@@ -1821,12 +3172,61 @@ async function main(): Promise<void> {
           return head ? [[root, head]] : [];
         }),
       );
+      const evidenceClaims: Record<string, string> = Object.create(null);
+      if (cov.decl) {
+        const { base, scope, claims } = cov.decl;
+        for (const { id, claim, negativeTest } of claims) {
+          if (!negativeTest) continue;
+          const { trigger, expected, evidence, repo } = negativeTest;
+          evidenceClaims[id] = sha256(JSON.stringify([base, scope, claim, trigger, expected, evidence, repo]));
+        }
+      }
+      const movedKeys =
+        mode === "range" || !rs.last
+          ? []
+          : Object.keys(cov.covered).filter((key) => cov.covered[key] !== rs.last?.covered[key]);
+      if (contractNeedsCheck && contractKey && !movedKeys.includes(contractKey)) movedKeys.push(contractKey);
+      // What this round reads of this repo with a baseline: what changed
+      // against it, and nothing the trunk alone moved.
+      const baselinePaths = baseline && since ? baselineDelta(repo, since, baseline, f["--tree"] as string) : null;
+      // A covered key only the trunk moved is not diffed: its declared item is
+      // re-checked against the merged code instead, and stays required, asked
+      // again every round, until a round checks it.
+      // A pending re-check carries while its key is still covered: one that
+      // left the change has nothing left to check.
+      // An itemless key has nothing a re-check could ask: what this build
+      // wrote in it was reviewed, and what the trunk wrote is other sessions'
+      // reviewed work, so it is never put on the list (itemless).
+      const recheck = new Set<string>(
+        mode === "range"
+          ? []
+          : (rs.last?.recheck ?? []).filter(
+              (k) => rs.last?.gaps?.includes(k) && Object.hasOwn(cov.covered, k) && !itemless(k, itemKeys),
+            ),
+      );
+      if (baselinePaths)
+        for (const k of movedKeys)
+          if (!k.includes("::") && !k.startsWith("contract:") && !baselinePaths.includes(k) && !itemless(k, itemKeys))
+            recheck.add(k);
+      // A declared companion's file never enters this repo's diff, so one that
+      // moved is likewise re-asked until a round checks it.
+      for (const k of movedKeys) if (k.includes("::")) recheck.add(k);
+      // A declared companion file that differs from that companion's own
+      // baseline is a resolution no diff shows, though its bytes may equal the
+      // reviewed ones: its item is re-checked too.
+      for (const [root, bl] of Object.entries(baselines)) {
+        if (root === repo) continue;
+        const now = snapshotOf(root);
+        for (const p of now === null ? [] : baselineDelta(root, bl.prevTree, bl, now))
+          if (itemKeys[`${root}::${p}`] !== undefined) recheck.add(`${root}::${p}`);
+      }
       rs.receipt = {
         status: "incomplete",
         mode,
         bucket,
         tree: f["--tree"] as string,
         ...(since ? { since } : {}),
+        ...(restartRange || landedStandalone ? { restartedAfterLanding: true } : {}),
         ...(mode === "range" && f["--head"] ? { head: headCommit || f["--head"] } : cov.head ? { head: cov.head } : {}),
         ...(slice ? { slice } : {}),
         base: rs.base,
@@ -1836,13 +3236,28 @@ async function main(): Promise<void> {
         covered: cov.covered,
         companionTrees: externalTrees,
         companionHeads: externalHeads,
+        ...(cov.mergeHead ? { mergeHead: cov.mergeHead } : {}),
+        companionMergeHeads: mergeHeadsOf(Object.keys(externalTrees)),
+        ...(rs.landedAt ? { epoch: rs.landedAt } : {}),
         requiredItems: items.filter((i) => i.required).map((i) => i.id),
         itemKeys,
         itemPaths,
-        evidenceItems: cov.decl?.claims.filter((claim) => claim.negativeTest).map((claim) => claim.id),
+        ...(cov.decl ? { evidenceClaims } : {}),
+        ...(baseline ? { baseline } : {}),
+        ...(recheck.size > 0 ? { recheck: [...recheck].sort() } : {}),
         authors,
       };
       const itemsFile = join(ownerDir(owner), `review-items-${sha256(repo).slice(0, 12)}.json`);
+      // The build's other worktrees as the reviewer is about to read them: an
+      // edit made there while it answers is a repair, not what it read.
+      try {
+        Object.assign(
+          rs.receipt,
+          readOthers(buildRows(repo).flatMap((x) => (x.wt === repo || confirmedGone(x.wt) ? [] : [x.wt]))),
+        );
+      } catch {
+        // No ledger to read them from: finish reads the ones a finding names.
+      }
       try {
         writeRepo(owner, repo, rs);
         if (bucket === "merge" && !rs.spendInit.merge) {
@@ -1854,19 +3269,20 @@ async function main(): Promise<void> {
         // close one is re-reported rather than taken as settled, and one the
         // round leaves out is closed (finish).
         const openFindings = mode === "range" ? [] : (rs.last?.blocking ?? []);
-        const movedKeys =
-          mode === "range" || !rs.last
-            ? []
-            : Object.keys(cov.covered).filter((key) => cov.covered[key] !== rs.last?.covered[key]);
         const pieces = rs.slices ?? [];
         const earlier = slice && pieces.length > 0 ? pieceSet(pieces, cov, rs.scope) : null;
         const settled = new Set(
           (earlier?.combined.items ?? unchangedChecks(rs.receipt, rs.last)).map((item) => item.id),
         );
+        // An item a re-check names is asked again, whatever an earlier check said.
+        for (const k of rs.receipt.recheck ?? []) {
+          const id = itemKeys[k];
+          if (id !== undefined) settled.delete(id);
+        }
         let pendingItems = items.filter(({ id }) => !settled.has(id));
         if (slice) {
           const paths = new Set(slice);
-          const changedPaths = new Set(cov.changed.filter((path) => !isRecord(path)));
+          const changedPaths = new Set(cov.changed.filter((path) => !isRecord(path, cov.workbench === true)));
           const lastPiece = (earlier?.unread ?? [...changedPaths]).every((path) => paths.has(path));
           // The last piece gets outstanding checks so a missed earlier check
           // can still be answered while covering the remaining diff.
@@ -1877,37 +3293,129 @@ async function main(): Promise<void> {
             });
           }
         }
+        // An upstream-merge review reads what changed against the baseline
+        // (this build's fixes and conflict resolutions), or without one this
+        // branch's files and the covered ones that moved; never the rest of what
+        // the trunk imported (mergeReviewPaths). The list is NUL-separated for
+        // git's --pathspec-from-file and the checks' --paths-file.
+        let mergePaths: string[] = [];
+        if (bucket === "merge" && since) {
+          const plain = movedKeys.filter((k) => !k.includes("::") && !k.startsWith("contract:"));
+          const pathsFile = join(ownerDir(owner), `review-paths-${sha256(repo).slice(0, 12)}.txt`);
+          mergePaths = baselinePaths ?? mergeReviewPaths(repo, since, f["--tree"] as string, plain);
+          writeAtomic(pathsFile, mergePaths.map((p) => `${p}\0`).join(""));
+          say(`REVIEW_PATHS_FILE=${pathsFile}`);
+        }
+        // The baselines themselves, for code-review.ts to diff from (it
+        // recomputes each one before using it) and validate.ts to scope the
+        // checks by. A stale file from an earlier round is never named.
+        if (Object.keys(baselines).length > 0) {
+          const baselineFile = join(ownerDir(owner), `review-baseline-${sha256(repo).slice(0, 12)}.json`);
+          writeAtomic(baselineFile, `${JSON.stringify(baselines)}\n`);
+          say(`REVIEW_BASELINE_FILE=${baselineFile}`);
+        }
+        // A declared companion file this build changed, or one that moved since
+        // the last review, is in this change too (`<root>::<path>`), so a
+        // finding on it reaches the receipt.
+        const companionOwn = new Map<string, Set<string>>();
+        const companionDelta = new Map<string, Set<string>>();
+        const companionKeys = Object.keys(cov.covered).filter((k) => {
+          const at = k.indexOf("::");
+          if (at < 0) return false;
+          const root = k.slice(0, at);
+          // With a baseline there, a key only that trunk moved is its work, and
+          // one that differs from the baseline is this build's: a conflict
+          // resolved to the trunk's side included.
+          const bl = baselines[root];
+          if (movedKeys.includes(k) && !bl) return true;
+          if (bl) {
+            let delta = companionDelta.get(root);
+            if (!delta) {
+              const now = snapshotOf(root);
+              delta = new Set(now === null ? [] : baselineDelta(root, bl.prevTree, bl, now));
+              companionDelta.set(root, delta);
+            }
+            if (delta.has(k.slice(at + 2))) return true;
+          }
+          let own = companionOwn.get(root);
+          if (!own) {
+            own = new Set(existsSync(root) ? changedSince(root, branchBase(root, "")) : []);
+            companionOwn.set(root, own);
+          }
+          return own.has(k.slice(at + 2));
+        });
+        // A file the last review read as this build's, put back to the trunk's
+        // bytes since, has left the build's change and is still its repair.
+        const putBack = ((): string[] => {
+          const was = mode === "range" ? undefined : rs.last;
+          const trunk = TRUNK_REFS.find((ref) => gitLine(repo, ["rev-parse", "--verify", "-q", ref]) !== null);
+          const from = was?.head && trunk ? gitLine(repo, ["merge-base", trunk, was.head]) : null;
+          if (!was || !from) return [];
+          const names = (a: string, b: string) => gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", a, b]);
+          const read = new Set(names(from, was.tree));
+          return names(was.tree, f["--tree"] as string).filter((p) => read.has(p));
+        })();
+        // A repaired file is the build's own in this round, one put back to the
+        // trunk's bytes included.
+        const others = otherRepos(repo);
+        const repairs = mode === "range" ? null : movedElsewhere(rs.last, others.repos);
+        const repaired = repairs?.moved ?? new Map<string, string[]>();
+        others.unread.push(...(repairs?.unread ?? []));
+        for (const o of others.repos) o.files = [...new Set([...o.files, ...(repaired.get(o.root) ?? [])])].sort();
         writeAtomic(
           itemsFile,
           `${JSON.stringify({
             items: pendingItems.map(({ id, text }) => ({ id, text })),
             openFindings,
             // The build's whole change, so a finding outside it can be told
-            // from a break this change causes (sortFindings).
-            changeFiles: cov.changed,
+            // from a break this change causes (sortFindings). A merge round's
+            // change also holds what its review reads. A covered file only the
+            // trunk changed is other sessions' reviewed work, not diffed: its
+            // declared item, if it has one, is re-checked.
+            changeFiles: [
+              ...new Set([...cov.changed, ...putBack, ...mergePaths, ...(baselinePaths ?? []), ...companionKeys]),
+            ].sort(),
+            // The build's other worktrees and what each changed, so a finding
+            // about one is told from another session's code (resolveFinding).
+            otherRepos: others,
+            // The open findings about those worktrees, and what changed there
+            // since the last review read them: a repair made there is this
+            // round's, and no trunk merge here settles one (code-review.ts).
+            openElsewhere: otherRepoFindings(rs.last).filter((b) => openFindings.includes(b)),
+            movedElsewhere: [...repaired].flatMap(([root, files]) => files.map((f) => `${root}::${f}`)),
+            // Where each open finding's line number holds, so one at a line the
+            // trunk's import wrote can be told apart (code-review.ts).
+            openFindingsAt: Object.fromEntries(
+              openFindings.flatMap((b) => {
+                const t = rs.last?.reportedAt?.[findingId(b)];
+                return t ? [[b, t]] : [];
+              }),
+            ),
+            openFindingsIn: Object.fromEntries(
+              openFindings.flatMap((b) => {
+                const t = rs.last?.reportedIn?.[findingId(b)];
+                return t ? [[b, t]] : [];
+              }),
+            ),
             changedCoverage:
               mode === "range" || !rs.last
                 ? []
-                : [...movedKeys, ...(cov.block !== rs.last.block ? [`coverage declaration ${rs.report}`] : [])],
+                : [
+                    ...new Set([
+                      ...movedKeys,
+                      ...recheck,
+                      ...(declarationNeedsCheck ? [`coverage declaration ${rs.report}`] : []),
+                    ]),
+                  ],
           })}\n`,
         );
-        // An upstream-merge review reads this branch's files and the covered
-        // ones that moved, never the rest of what the trunk imported
-        // (mergeReviewPaths). The list is NUL-separated for git's
-        // --pathspec-from-file and the checks' --paths-file.
-        if (bucket === "merge" && since) {
-          const plain = movedKeys.filter((k) => !k.includes("::") && !k.startsWith("contract:"));
-          const pathsFile = join(ownerDir(owner), `review-paths-${sha256(repo).slice(0, 12)}.txt`);
-          const paths = mergeReviewPaths(repo, since, f["--tree"] as string, plain);
-          writeAtomic(pathsFile, paths.map((p) => `${p}\0`).join(""));
-          say(`REVIEW_PATHS_FILE=${pathsFile}`);
-        }
       } catch (e) {
         warn(`implement-audit: could not record the attempt: ${(e as Error).message}`);
         exit(1);
       }
       say("RECEIPT=review");
       say(`ITEMS_FILE=${itemsFile}`);
+      if (restartRange) say(`REVIEW_RANGE_BASE=${rs.base}`);
       if (bucket === "merge") say("REVIEW_BUCKET=merge");
       if (since && since !== f["--since"]) say(`REVIEW_SINCE=${since}`);
       return;
@@ -1955,8 +3463,19 @@ async function main(): Promise<void> {
         exit(1);
       }
       if (rc === 4 && rs.last) {
-        // Converged: nothing was reviewed, so the earlier complete receipt stands as it was.
-        rs.receipt = rs.last;
+        // Converged: nothing was reviewed, so the earlier complete receipt
+        // stands as it was, less any gap it holds only for an itemless re-check
+        // (vacuousRecheckGaps): a thread stuck on an older receipt's has no
+        // other round to clear it when nothing has changed since.
+        const vacuous = vacuousRecheckGaps(rs.last);
+        rs.receipt =
+          vacuous.length === 0
+            ? rs.last
+            : {
+                ...rs.last,
+                gaps: (rs.last.gaps ?? []).filter((g) => !vacuous.includes(g)),
+                recheck: (rs.last.recheck ?? []).filter((k) => !vacuous.includes(k)),
+              };
         try {
           writeRepo(owner, repo, rs);
         } catch (e) {
@@ -1969,6 +3488,29 @@ async function main(): Promise<void> {
           { covered: r.covered, block: r.block, decl: null, problems: [], changed: [] },
           rs.scope,
         );
+        // Nothing reviewed a resolution the earlier receipt never read.
+        try {
+          const unread = unreviewedResolution(repo, rs.receipt);
+          if (unread.length > 0)
+            why.push(
+              `a trunk merge since the review was resolved differently from git's own merge: ${unread.join(", ")}`,
+            );
+        } catch (e) {
+          why.push((e as Error).message);
+        }
+        if (vacuous.length > 0 && why.length === 0) {
+          // As a completed round records its approval (below).
+          rs.receipt.approved = true;
+          rs.approvedReceipt = rs.receipt;
+          if (rs.integration) rs.integration.complete = true;
+        }
+        try {
+          if (vacuous.length > 0) writeRepo(owner, repo, rs);
+        } catch (e) {
+          warn(`implement-audit: could not record the review: ${(e as Error).message}`);
+          say("APPROVED=0");
+          exit(1);
+        }
         for (const w of why) warn(`implement-audit: ${w}`);
         say(`APPROVED=${why.length === 0 ? 1 : 0}`);
         return;
@@ -1986,8 +3528,10 @@ async function main(): Promise<void> {
         shown?: unknown;
         ideas?: unknown;
         noted?: unknown;
+        late?: unknown;
         verdicts?: unknown;
         deferred?: unknown;
+        released?: unknown;
       };
       if (fallback !== undefined) {
         let parsed: ReturnType<typeof parseFallbackReply>;
@@ -2001,6 +3545,15 @@ async function main(): Promise<void> {
           say("APPROVED=0");
           exit(1);
         }
+        // It names files as any reviewer does, so each path is read as the
+        // changed file it names, from the change begin handed it.
+        const given = JSON.parse(
+          readFileSync(join(ownerDir(owner), `review-items-${sha256(repo).slice(0, 12)}.json`), "utf8"),
+        ) as { changeFiles: string[]; otherRepos: OtherRepos };
+        const change = new Set(given.changeFiles);
+        parsed.findings = parsed.findings.map((l) =>
+          resolveFinding(l, { ...given.otherRepos, change, repo, exists: (p) => existsSync(join(repo, p)) }),
+        );
         // The fallback reviewer was handed the items file, whose openFindings
         // are what begin wrote for this round (none for a full review): those
         // are what it was shown. It re-reports each one the change does not
@@ -2051,23 +3604,54 @@ async function main(): Promise<void> {
         return;
       }
       r.blocking = lines.filter((l) => /^\[(?:must-fix|should-fix)\]/.test(l));
+      // Where each blocker's line number holds: this round's tree for one it
+      // reported, the earlier tree for one carried open (below).
+      r.reportedAt = Object.fromEntries(r.blocking.map((b) => [findingId(b), r.tree]));
+      r.reportedIn =
+        Object.keys(r.companionTrees ?? {}).length > 0
+          ? Object.fromEntries(r.blocking.map((b) => [findingId(b), { ...r.companionTrees }]))
+          : {};
       const prev = r.mode === "range" ? undefined : rs.last;
       r.nits = lines.filter((l) => l.startsWith("[nit]"));
       const strings = (v: unknown): string[] =>
         Array.isArray(v) ? (v as unknown[]).filter((x): x is string => typeof x === "string") : [];
       // One record across the loop: a later round never drops an earlier idea,
-      // note or disproved blocker. A receipt saved before 2026-11-22 kept its
+      // note or disproved blocker. An older receipt kept its
       // non-blocking findings as `deferred`; they are ideas now.
       const carry = (earlier: string[] | undefined, now: string[]): string[] =>
         r.mode === "range" ? now : [...new Set([...(earlier ?? []), ...now])];
-      r.ideas = carry([...(rs.last?.ideas ?? []), ...(rs.last?.deferred ?? [])], [...strings(res.ideas), ...strings(res.deferred)]);
+      r.ideas = carry(
+        [...(rs.last?.ideas ?? []), ...(rs.last?.deferred ?? [])],
+        [...strings(res.ideas), ...strings(res.deferred)],
+      );
+      // One note per finding: a later round without a baseline notes the same
+      // finding without the commit that wrote its line.
       r.noted = carry(rs.last?.noted, strings(res.noted));
+      // The first attributed note of a finding is the one it was routed by.
+      // The attribution is exactly what trunkNoted appends: a 12-digit commit
+      // and its subject as a JSON string, so a subject holding the same words
+      // cannot split the finding.
+      const findingOf = (n: string): string =>
+        n.replace(/ — written by [0-9a-f]{12} "(?:[^"\\]|\\.)*" on the trunk$/, "");
+      const byFinding = new Map<string, string>();
+      for (const n of r.noted) {
+        const was = byFinding.get(findingOf(n));
+        if (was === undefined || (was === findingOf(was) && n !== findingOf(n))) byFinding.set(findingOf(n), n);
+      }
+      r.noted = [...byFinding.values()];
+      // A closing round's new bugs its repairs did not cause: the builder fixes
+      // each with a test seen failing first, and no review reopens it.
+      r.late = carry(rs.last?.late, strings(res.late));
       r.disproved = carry(rs.last?.disproved, []);
       const verdicts = new Map<string, Verdict>();
       if (Array.isArray(res.verdicts))
         for (const v of res.verdicts as Verdict[])
           if (typeof v?.id === "string" && (VERDICTS as readonly string[]).includes(v?.verdict))
-            verdicts.set(v.id, { id: v.id, verdict: v.verdict, evidence: typeof v.evidence === "string" ? v.evidence : "" });
+            verdicts.set(v.id, {
+              id: v.id,
+              verdict: v.verdict,
+              evidence: typeof v.evidence === "string" ? v.evidence : "",
+            });
       r.items = Array.isArray(res.coverage) ? (res.coverage as ItemResult[]) : [];
       const gaps: string[] = [];
       if (f["--checks-failed"] || r.checksFailed) gaps.push("#checks");
@@ -2084,7 +3668,7 @@ async function main(): Promise<void> {
         const read = new Set([
           ...gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", r.base || "HEAD", head]),
           ...gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", "HEAD"]),
-          ...gitZ(repo, ["ls-files", "-z", "--others", "--exclude-standard"]),
+          ...gitZ(repo, ["ls-files", "-z", "--others", "--exclude-standard", ...NO_SCRATCH_LS]),
         ]);
         if (r.slice) {
           // A piece read only the listed paths its reviewed diff held; what
@@ -2092,17 +3676,25 @@ async function main(): Promise<void> {
           r.read = (r.slice ?? []).filter((p) => read.has(p));
         } else {
           const base = branchBase(repo, r.base);
-          for (const p of changedSince(repo, base)) if (!isRecord(p) && !read.has(p)) gaps.push(p);
+          for (const p of changedSince(repo, base)) if (!isRecord(p, isWorkbench(repo)) && !read.has(p)) gaps.push(p);
         }
       } else {
         if (!prev) gaps.push("#no-base");
         else if (prev.slice) gaps.push("#pieces");
         else {
-          const delta = new Set(gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", r.since ?? "", r.tree]));
+          // With a baseline, what the round's diff held is what changed
+          // against it; a covered key only the trunk moved was not shown.
+          const delta = new Set(
+            r.baseline
+              ? baselineDelta(repo, r.since ?? "", r.baseline, r.tree)
+              : gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", r.since ?? "", r.tree]),
+          );
+          // An itemless key is never a re-check: its own diff reviews it.
+          // begin no longer lists one, but an older receipt may.
+          const recheck = new Set((r.recheck ?? []).filter((k) => !itemless(k, r.itemKeys)));
           // A path in another repo (a companion, or the report beside a product) is
           // never in this repo's delta, so its change is a gap unless it has left
           // the change (leftChange, below).
-          const rel = (abs: string): string => (abs.startsWith(`${repo}/`) ? abs.slice(repo.length + 1) : "\0");
           // A covered key is reviewed by this round when its file is in the
           // round's diff, or when it is a declared path whose item the reviewer
           // reported checked this round: an unchanged dependency newly declared,
@@ -2117,7 +3709,7 @@ async function main(): Promise<void> {
             byFile.set(at >= 0 ? join(key.slice(0, at), key.slice(at + 2)) : join(repo, key), id);
           }
           const reviewed = (k: string): boolean => {
-            if (delta.has(k.startsWith("contract:") ? rel(k.slice("contract:".length)) : k)) return true;
+            if (!k.startsWith("contract:") && !recheck.has(k) && delta.has(k)) return true;
             const id =
               r.itemKeys?.[k] ??
               (k.startsWith("contract:") ? byFile.get(canonicalRepo(k.slice("contract:".length))) : undefined);
@@ -2139,34 +3731,40 @@ async function main(): Promise<void> {
           // logs stay a "not reviewed" gap on every later receipt, cleared only
           // by recreating them and reviewing each repo again. One still on disk is judged as
           // before, so evidence is never undeclared unreviewed.
+          // With a baseline, a key of this repo that no declared item names and
+          // that matches the clean-merge baseline moved only by the trunk's
+          // hand: this build's lines in it were reviewed before the merge, and
+          // the trunk's are other sessions' reviewed work.
+          const trunkOnly = (k: string): boolean => !!r.baseline && itemless(k, r.itemKeys) && !delta.has(k);
           const leftChange = (k: string): boolean => {
             if (Object.hasOwn(r.covered, k) || k.startsWith("#") || k.startsWith("contract:")) return false;
             const at = k.indexOf("::");
             return at < 0 || confirmedGone(join(k.slice(0, at), k.slice(at + 2)));
           };
           for (const k of [...new Set([...Object.keys(r.covered), ...Object.keys(prev.covered)])].sort()) {
-            if (r.covered[k] === prev.covered[k] || leftChange(k)) continue;
+            if (r.covered[k] === prev.covered[k] || leftChange(k) || trunkOnly(k)) continue;
             if (!reviewed(k)) gaps.push(k);
           }
-          if (r.block !== prev.block && !delta.has(rel(rs.report ?? "")) && !checked.has("@review-declaration"))
-            gaps.push("#declaration");
+          if (r.block !== prev.block && !checked.has("@review-declaration")) gaps.push("#declaration");
+          // A re-check holds until its item is checked, moved or not.
+          for (const k of recheck) if (!reviewed(k) && !leftChange(k) && !gaps.includes(k)) gaps.push(k);
           // What the earlier receipt left unreviewed stays unreviewed until a
           // round's delta actually carries it, or the change no longer holds it.
+          const vacuous = new Set(vacuousRecheckGaps(prev));
           for (const g of prev.gaps ?? []) {
             if (g === "#checks" || gaps.includes(g) || leftChange(g)) continue;
-            if (
-              g === "#declaration"
-                ? delta.has(rel(rs.report ?? "")) || checked.has("@review-declaration")
-                : !g.startsWith("#") && reviewed(g)
-            )
-              continue;
+            // A gap an older receipt holds only for an itemless
+            // re-check never meant more than "no item was checked" (vacuousRecheckGaps).
+            if (vacuous.has(g)) continue;
+            if (g === "#declaration" ? checked.has("@review-declaration") : !g.startsWith("#") && reviewed(g)) continue;
             gaps.push(g);
           }
           // Keep the local proof for checks omitted from this round's prompt.
           const checks = new Map(r.items.map((item) => [item.id, item]));
+          const recheckIds = new Set((r.recheck ?? []).flatMap((k) => r.itemKeys?.[k] ?? []));
           for (const item of unchangedChecks(r, prev)) {
-            if (checks.get(item.id)?.status !== "checked")
-              checks.set(item.id, { ...item, carriedFrom: item.carriedFrom ?? prev.finishedAt });
+            if (recheckIds.has(item.id)) continue;
+            if (checks.get(item.id)?.status !== "checked") checks.set(item.id, item);
           }
           r.items = [...checks.values()];
           // An earlier blocker stands until a round that was shown it completes
@@ -2188,28 +3786,106 @@ async function main(): Promise<void> {
           // is wrong.
           const shown = new Set(shownList.map(findingKey));
           const open = new Set(r.blocking.map(findingKey));
+          // A carried blocker the round found at a line the trunk's import
+          // wrote (code-review.ts) is NOTED, never carried again.
+          const released = new Set(strings(res.released).map(findingKey));
           r.stillOpen = {};
           for (const b of prev.blocking ?? []) {
             const k = findingKey(b);
             const id = findingId(b);
+            if (released.has(k) && !open.has(k)) continue;
             const v = shown.has(k) ? verdicts.get(id) : undefined;
             if (v && v.verdict !== "open" && !open.has(k)) {
               if (v.verdict === "disproved") r.disproved.push(`${id} ${b} — ${v.evidence}`);
               continue;
             }
+            // The reviewer's reason, so the build can test the input it names.
+            if (v?.verdict === "open") say(`OPEN: ${id} — the reviewer: ${v.evidence}`);
             if (v?.verdict === "open" || open.has(k)) {
               const n = (prev.stillOpen?.[id] ?? 0) + 1;
               r.stillOpen[id] = n;
-              if (n >= 2) say(`STILL OPEN: ${id} ${b} — judged open after ${n} repairs in a row. Stop patching it: change the approach for that piece (the step that reads the input, the data it starts from) so the whole kind of failure goes, and say why in the report.`);
+              if (n >= 2)
+                say(
+                  `STILL OPEN: ${id} ${b} — judged open after ${n} repairs in a row. Stop patching it: change the approach for that piece (the step that reads the input, the data it starts from) so the whole kind of failure goes, and say why in the report.`,
+                );
             }
             if (open.has(k)) continue;
             r.blocking.push(b);
+            const at = prev.reportedAt?.[id];
+            if (at) r.reportedAt[id] = at;
+            else delete r.reportedAt[id];
+            const atIn = prev.reportedIn?.[id];
+            if (atIn) r.reportedIn[id] = atIn;
+            else delete r.reportedIn[id];
             open.add(k);
           }
           // The base this round builds on was read by the fresh-context
           // fallback: what the round inherits is NOT independent, as one such
           // piece makes a whole piece set (pieceSet).
           if (prev.independent === false) r.independent = false;
+        }
+      }
+      // ── A finding about another worktree of the build outlives this repo's reviews ──
+      // A full review, a piece, or a follow-up built on one piece replaces the
+      // earlier receipt's blockers because it reads this change again. It never
+      // reads the other worktree's, so those stay, until a round shown one
+      // judges it or `prove` closes it. A landing ends them with the receipt.
+      const earlier = rs.last;
+      const carriedRoots = new Set<string>();
+      const carries =
+        r.mode === "range" ? earlier !== undefined && earlier.epoch === r.epoch : prev?.slice !== undefined;
+      if (carries && earlier) {
+        const held = new Set(r.blocking.map(findingKey));
+        const shown = new Set(shownList.map(findingKey));
+        for (const b of otherRepoFindings(earlier)) {
+          const id = findingId(b);
+          const v = shown.has(findingKey(b)) ? verdicts.get(id) : undefined;
+          if (held.has(findingKey(b))) continue;
+          if (v && v.verdict !== "open") {
+            if (v.verdict === "disproved") r.disproved.push(`${id} ${b} — ${v.evidence}`);
+            continue;
+          }
+          r.blocking.push(b);
+          for (const k of otherRepoKeys(b, r.covered)) carriedRoots.add(splitKey(k)?.root ?? "");
+          const tree = earlier.reportedAt?.[id];
+          if (tree) r.reportedAt[id] = tree;
+          const trees = earlier.reportedIn?.[id];
+          if (trees) r.reportedIn[id] = trees;
+        }
+      }
+      // Each other worktree of the build as this round leaves it: `prove` puts
+      // back the ones a finding names, and the next round's repairs are what
+      // changed there since. A follow-up judged every finding, so it reads them
+      // afresh; a full review or a piece judged none it carries, so the earlier
+      // entry of a worktree a carried one names stands.
+      const named = new Set(
+        otherRepoFindings(r).flatMap((b) => otherRepoKeys(b, r.covered).map((k) => splitKey(k)?.root)),
+      );
+      let roots: (string | undefined)[];
+      try {
+        roots = buildRows(repo).flatMap((x) => (x.wt === repo || confirmedGone(x.wt) ? [] : [x.wt]));
+      } catch {
+        roots = [...named];
+      }
+      if (roots.length > 0) {
+        const began = r.otherTrees ?? {};
+        const unread = r.otherUnread ?? [];
+        r.otherTrees = {};
+        delete r.otherUnread;
+        for (const root of new Set(roots)) {
+          if (root === undefined) continue;
+          const kept = r.mode === "range" && carriedRoots.has(root) ? earlier?.otherTrees?.[root] : undefined;
+          const read =
+            kept ?? began[root] ?? (unread.includes(root) ? undefined : readOthers([root]).otherTrees?.[root]);
+          if (read) {
+            r.otherTrees[root] = read;
+            continue;
+          }
+          (r.otherUnread ??= []).push(root);
+          if (named.has(root))
+            warn(
+              `implement-audit: ${root} could not be snapshotted, so prove cannot be used for the finding there; a round given the evidence of its fix still can close it`,
+            );
         }
       }
       r.gaps = gaps;
@@ -2251,6 +3927,11 @@ async function main(): Promise<void> {
         rs.approvedReceipt = done;
         if (rs.integration) rs.integration.complete = true;
       }
+      // An earlier approval stands when this repo's bytes are put back to what
+      // it read (validityOf). They say nothing of an open finding in another
+      // worktree, so it is not left to fall back to; approvedReceipt keeps it
+      // for landings.
+      if (rs.last?.approved && otherRepoFindings(done).length > 0) rs.last = undefined;
       try {
         writeRepo(owner, repo, rs);
       } catch (e) {
@@ -2259,12 +3940,13 @@ async function main(): Promise<void> {
         exit(1);
       }
       for (const w of why) warn(`implement-audit: ${w}`);
-      // None of these hold the build. The build lists each in its report's
-      // § Not built, and the ideas become one improvements row
-      // (.agents/skills/implement/SKILL.md).
+      // None of these hold the build. The build lists the first three in its
+      // report's § Not built (.agents/skills/implement/SKILL.md) and fixes each LATE one
+      // with a test (.agents/skills/implement-audit/SKILL.md § closing rounds).
       for (const i of r.ideas ?? []) say(`IDEA: ${i}`);
       for (const n of r.noted ?? []) say(`NOTED: ${n}`);
       for (const d of r.disproved ?? []) say(`DISPROVED: ${d}`);
+      for (const l of r.late ?? []) say(`LATE: ${findingId(l)} ${l}`);
       say(`APPROVED=${done.approved ? 1 : 0}`);
       if (pending) {
         // Not a failure: the next piece reads these. Anything else that already
@@ -2279,6 +3961,729 @@ async function main(): Promise<void> {
       }
       return;
     }
+    case "prove": {
+      // ── The last fix, proven by tests ──
+      // A build may land when its only unreviewed code is a fix with a test
+      // that failed before it and passes now. Without this, a loop whose every
+      // round finds that the last repair broke a case that had worked ends with
+      // a fix that has no review left.
+      // The proof is run, not claimed: each test passes on the fixed code and
+      // fails with the reviewed code put back, the tests and records no finding
+      // names kept (.agents/skills/implement-audit/SKILL.md § Prove the last fix). Content is
+      // moved by git trees (modes and links kept), and the fixed tree is saved
+      // under a ref first, so an interrupted proof is undone by the next one.
+      const tests = new Map<string, string>();
+      const plain: string[] = [];
+      for (let i = 0; i < argv.length; i++) {
+        if (argv[i] !== "--test") {
+          plain.push(argv[i] as string);
+          continue;
+        }
+        const m = /^(F[0-9a-f]{6})=([\s\S]+)$/.exec(argv[++i] ?? "");
+        if (!m) usageExit("--test takes <finding id>=<command>");
+        tests.set(m[1] as string, m[2] as string);
+      }
+      const { f } = flags(plain, ["--repo"]);
+      if (!f["--repo"] || tests.size === 0)
+        usageExit("prove needs --repo and one --test <finding id>=<command> per open finding");
+      const owner = needOwner();
+      if (owner === "") exit(1);
+      const repo = canonicalRepo(f["--repo"] as string);
+      const refuse = (why: string): never => {
+        warn(`implement-audit: ${why}`);
+        say("APPROVED=0");
+        return exit(1);
+      };
+      const gitIn = (dir: string, args: string[], env: NodeJS.ProcessEnv = process.env) =>
+        spawnSync("git", ["-C", dir, ...args], { env, encoding: "utf8", maxBuffer: 1 << 30 });
+      // The fixed tree an interrupted proof left out of a worktree goes back
+      // first. The ref is shared by every worktree of a repo, so the saved commit
+      // names its worktree, and one saved by another worktree is never restored
+      // here (a declared companion is often a repo other threads work in).
+      const REF = "refs/workbench/prove-backup";
+      const inTree = (dir: string, tree: string, paths: string[]): Set<string> =>
+        new Set(paths.length === 0 ? [] : gitZ(dir, ["ls-tree", "-z", "-r", "--name-only", tree, "--", ...paths]));
+      /** Puts <paths> in <dir>'s worktree as <tree> holds them; a path <tree> lacks is removed. */
+      /** Whether a folder on the way to <q> in <dir> is a symlink: nothing is written or removed through one. */
+      const linkedParent = (dir: string, q: string): boolean => {
+        const parts = q.split("/").slice(0, -1);
+        for (let i = 1; i <= parts.length; i++) {
+          try {
+            if (lstatSync(join(dir, ...parts.slice(0, i))).isSymbolicLink()) return true;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      };
+      const checkout = (dir: string, tree: string, paths: string[]): boolean => {
+        if (paths.some((q) => linkedParent(dir, q))) return false;
+        const idx = join(tmpdir(), `prove-index-${process.pid}-${Math.random().toString(16).slice(2)}`);
+        try {
+          const present = inTree(dir, tree, paths);
+          const env = { ...process.env, GIT_INDEX_FILE: idx };
+          if (gitIn(dir, ["read-tree", tree], env).status !== 0) return false;
+          const keep = paths.filter((q) => present.has(q));
+          for (const q of paths.filter((x) => !present.has(x))) rmSync(join(dir, q), { force: true });
+          return keep.length === 0 || gitIn(dir, ["checkout-index", "-f", "--", ...keep], env).status === 0;
+        } catch {
+          return false;
+        } finally {
+          rmSync(idx, { force: true });
+        }
+      };
+      /** A path's mode and blob in <tree> ("<mode> <oid>"), or null where the tree has none. */
+      const entry = (dir: string, tree: string, q: string): string | null => {
+        const hit = gitZ(dir, ["ls-tree", "-z", tree, "--", q]).find((e) => e.slice(e.indexOf("\t") + 1) === q);
+        if (!hit) return null;
+        const [mode, , oid] = hit.slice(0, hit.indexOf("\t")).split(" ");
+        return `${mode} ${oid}`;
+      };
+      // The saved commit names its worktree, the reviewed tree it put back and
+      // each path it swapped, so a retry puts back only those paths, and only
+      // where they still hold the reviewed bytes: work written after the
+      // interruption stays.
+      const MARK = "worktree: ";
+      const REVIEWED = "reviewed: ";
+      const PATH = "path: ";
+      /**
+       * Whether <q> on disk is exactly what checking it out of <tree> would
+       * write: its raw bytes against git's output with the worktree's filters
+       * (line endings included), and its mode. A hash would read a CRLF rewrite
+       * as the LF original under core.autocrlf=input.
+       */
+      const diskIs = (dir: string, q: string, tree: string): boolean => {
+        const want = entry(dir, tree, q);
+        const f = join(dir, q);
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(f);
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          return want === null && (code === "ENOENT" || code === "ENOTDIR");
+        }
+        if (want === null) return false;
+        const mode = want.split(" ")[0];
+        const blobOut = (filters: boolean) =>
+          spawnSync("git", ["-C", dir, "cat-file", filters ? "--filters" : "-p", `${tree}:${q}`], {
+            maxBuffer: 1 << 30,
+          });
+        // A path that cannot be read is not known to match: it is left for a person.
+        const raw = (): Buffer | null => {
+          try {
+            return st.isSymbolicLink() ? Buffer.from(readlinkSync(f)) : readFileSync(f);
+          } catch {
+            return null;
+          }
+        };
+        if (st.isSymbolicLink()) {
+          const b = blobOut(false);
+          const got = raw();
+          return mode === "120000" && b.status === 0 && got !== null && Buffer.compare(got, b.stdout) === 0;
+        }
+        if (!st.isFile() || (st.mode & 0o111 ? "100755" : "100644") !== mode) return false;
+        const b = blobOut(true);
+        const got = raw();
+        return b.status === 0 && got !== null && Buffer.compare(got, b.stdout) === 0;
+      };
+      /**
+       * Puts back what an interrupted proof swapped in <dir>, reading each path
+       * on disk rather than through git, which skips an ignored file, and never
+       * through a symlinked folder, where a removal would land elsewhere. A path
+       * still holding the reviewed bytes is restored; one already at the fixed
+       * bytes needs nothing; one holding anything else was written since, so it
+       * is left, and so is the backup, which then holds the repair's only copy.
+       * A backup that names no worktree may be another worktree's (the ref is
+       * shared by every worktree of a repo), so nothing is restored from it.
+       * Returns what a person must settle; an empty list means the ref is spent.
+       */
+      const restoreBackup = (dir: string): string[] => {
+        const commit = gitIn(dir, ["rev-parse", "--verify", "-q", REF]).stdout.trim();
+        if (commit === "") return [];
+        const backup = gitIn(dir, ["rev-parse", "--verify", "-q", `${commit}^{tree}`]).stdout.trim();
+        if (backup === "") return [`${REF} in ${dir} has no readable worktree tree`];
+        const msg = (gitIn(dir, ["log", "-1", "--format=%B", commit]).stdout ?? "").split("\n");
+        const field = (k: string): string[] => msg.filter((l) => l.startsWith(k)).map((l) => l.slice(k.length).trim());
+        const by = field(MARK)[0];
+        const reviewed = field(REVIEWED)[0];
+        const deleteBackup = `git -C ${dir} update-ref -d ${REF} ${commit}`;
+        const keep = `inspect it (git -C ${dir} show ${commit}), then delete it (${deleteBackup})`;
+        if (by === undefined || !reviewed)
+          return [
+            `${REF} in ${dir} names no worktree, so it may be another worktree's; nothing was restored from it: ${keep}`,
+          ];
+        if (by !== dir) {
+          warn(`implement-audit: ${REF} in ${dir} was saved by the worktree ${by}; left for it`);
+          return [];
+        }
+        let swappedPaths: string[];
+        try {
+          swappedPaths = field(PATH).map((x) => JSON.parse(x) as string);
+        } catch {
+          return [`${REF} in ${dir} lists a path that cannot be read; nothing was restored from it: ${keep}`];
+        }
+        const paths: string[] = [];
+        const changed: string[] = [];
+        for (const q of swappedPaths) {
+          if (linkedParent(dir, q)) changed.push(q);
+          else if (diskIs(dir, q, backup)) continue;
+          else if (diskIs(dir, q, reviewed)) paths.push(q);
+          else changed.push(q);
+        }
+        if (!checkout(dir, backup, paths) || paths.some((q) => !diskIs(dir, q, backup)))
+          return [`an interrupted proof left the fixed code out of ${dir}; restore it from ${REF}`];
+        if (paths.length > 0)
+          warn(
+            `implement-audit: restored the fixed code an interrupted proof had left out (${paths.length} path(s)${dir === repo ? "" : ` in ${dir}`})`,
+          );
+        if (changed.length > 0)
+          return [
+            `${changed.join(", ")} changed after the interrupted proof in ${dir} (or a folder on its path is now a symlink), so its fixed version stays in ${REF} (git -C ${dir} show ${commit}:<path>); bring the repair back by hand, then delete the ref (${deleteBackup}) and prove again`,
+          ];
+        return gitIn(dir, ["update-ref", "-d", REF, commit]).status === 0
+          ? []
+          : [`could not clear the recovered backup in ${dir} because ${REF} changed or could not be written`];
+      };
+      const state = loadOrFail(owner);
+      const rs = state.repos[repo];
+      // Every repo is restored that can be before any is refused, so one
+      // conflict never strands another repo's repair.
+      const unsettled = [
+        repo,
+        ...[rs?.receipt, rs?.last].flatMap((x) => [
+          ...Object.keys(x?.companionTrees ?? {}),
+          ...Object.keys(x?.otherTrees ?? {}),
+        ]),
+      ]
+        .filter((root, i, all) => all.indexOf(root) === i && existsSync(root))
+        .flatMap(restoreBackup);
+      if (unsettled.length > 0) return refuse(unsettled.join("; "));
+      // A refused closing round leaves its attempt incomplete; the round before it is the review.
+      const r = rs?.receipt?.status === "complete" ? rs.receipt : rs?.last?.status === "complete" ? rs.last : undefined;
+      if (!rs || !r) return refuse("no completed review to prove the last fix against");
+      // A build loop and a merge loop end alike; the
+      // refusal names the step code-review.ts names in the same state.
+      const spent = readSpend(repo, r.bucket);
+      if (spent === null) return refuse("no round counter is kept without a review owner, so there is no loop to end");
+      if ("unknown" in spent || !spent.final)
+        return refuse(`prove runs after the final review; ${nextLoopStep(spent, r.bucket, roundCeiling())}`);
+      const early = (spent.closing ?? 0) < CLOSING_ROUNDS;
+      const open = r.blocking ?? [];
+      if (open.length === 0) return refuse("no finding is open, so there is no fix to prove");
+      const ids = new Set(open.map(findingId));
+      const missing = [...ids].filter((id) => !tests.has(id));
+      if (missing.length > 0) return refuse(`no test names ${missing.join(", ")}`);
+      const stray = [...tests.keys()].filter((id) => !ids.has(id));
+      if (stray.length > 0) return refuse(`${stray.join(", ")} is not an open finding`);
+      const coverage = (): Coverage => {
+        let c: Coverage;
+        try {
+          c = coverageNow(repo, rs.base, rs.report);
+        } catch (e) {
+          return refuse(`${(e as Error).message} — the fix cannot be bound to its content`);
+        }
+        if (c.problems.length > 0) return refuse(c.problems.join("; "));
+        return c;
+      };
+      // Only the open findings and the files the fix moved, in this repo or a
+      // declared companion, may stand between this receipt and approval: an
+      // unchecked item, a gap, a changed declaration or another repo's change
+      // is more than a last fix.
+      const before = coverage();
+      const others = receiptReasons({ ...r, blocking: [], covered: before.covered }, before, rs.scope);
+      if (others.length > 0) return refuse(`more than the last fix is unapproved: ${others.join("; ")}`);
+      const nowTree = snapshotOf(repo);
+      if (nowTree === null) return refuse("the worktree could not be snapshotted");
+      const moved = gitZ(repo, ["diff", "-z", "--no-renames", "--name-only", r.tree, nowTree]).sort();
+      const movedSet = new Set(moved);
+      // A moved test or record is kept as it is for the red run, so the new
+      // regression test is there to fail; it is not the fix. The exception is
+      // the file an open finding names, by its spot or a cause it names: a
+      // defect in a guard or a checker is fixed there, and that file is the
+      // fix (a guard in a test file, or a checker a spec keeps as a record).
+      // It is matched as the named-file check below matches.
+      const isTest = (q: string): boolean =>
+        /(^|\/)(tests?|__tests__)\//.test(q) || /\.(test|spec)\.[A-Za-z0-9]+$/.test(q);
+      const named = open.flatMap((b) => {
+        const at = spotOf(b)?.file.replace(/^\.\//, "");
+        return [...(at ? [at] : []), ...causesOf(b)];
+      });
+      const isNamed = (key: string): boolean => {
+        const one = new Set([key]);
+        return named.some((n) => asKeyIn(n, one) === key);
+      };
+      /** The test and record files let into the fix set because a finding names them, as `code` labels them. */
+      const letIn = new Set<string>();
+      // ── What the trunk brought in is not the fix ──
+      // A file a trunk merge brought in is another session's landed, reviewed
+      // work: it is neither put back nor called unreviewed. It is told by what the trunk itself changed between the
+      // merge-base the reviewed code had (from the receipt's HEAD) and the one
+      // the branch has now. Asking instead whether the branch differs from the
+      // trunk called a repair back to the trunk's exact bytes merged work, and a
+      // fix to a file a merge brought in needs the same rule
+      // whichever way its bytes fall. A file both the trunk and this loop changed
+      // is the fix; its reviewed bytes are the reviewed code with the trunk's
+      // change applied, so the red run removes only the repair.
+      const own = new Map<string, Set<string>>();
+      const ownOf = (dir: string): Set<string> => {
+        let set = own.get(dir);
+        if (!set) {
+          set = new Set(changedSince(dir, branchBase(dir, "")));
+          own.set(dir, set);
+        }
+        return set;
+      };
+      const located = (k: string): { dir: string; path: string } | null => {
+        const at = k.indexOf("::");
+        if (at >= 0) return { dir: k.slice(0, at), path: k.slice(at + 2) };
+        if (!isAbsolute(k)) return null;
+        const top = gitLine(dirname(k), ["rev-parse", "--show-toplevel"]);
+        return top ? { dir: top, path: relative(top, k) } : null;
+      };
+      interface Side {
+        dir: string;
+        label: (q: string) => string;
+        reviewed: string;
+        now: string;
+        head: string | undefined;
+        /** MERGE_HEAD staged when the review read this side, if any. */
+        staged: string | undefined;
+        code: string[];
+        /** The reviewed entry of a file the trunk also changed ("<mode> <oid>"), or null for none. */
+        rebuilt: Map<string, string | null>;
+      }
+      const merged: string[] = [];
+      const sideBases = new Map<string, { then: string; now: string }>();
+      // A merge staged when the review read the code was part of what it read,
+      // so its incoming side counts toward the reviewed merge-base.
+      const trunkSince = (
+        dir: string,
+        head: string | undefined,
+        staged: string | undefined,
+      ): Set<string> | "none" | null => {
+        const trunk = TRUNK_REFS.find((ref) => gitLine(dir, ["rev-parse", "--verify", "-q", ref]) !== null);
+        if (!trunk) return "none";
+        const then = head ? gitLine(dir, ["merge-base", trunk, head, ...(staged ? [staged] : [])]) : null;
+        if (!then) return null;
+        const now = branchBase(dir, "");
+        sideBases.set(dir, { then, now });
+        return new Set(then === now ? [] : gitZ(dir, ["diff", "-z", "--no-renames", "--name-only", then, now]));
+      };
+      const classify = (side: Side, paths: string[]): string | null => {
+        const trunk = trunkSince(side.dir, side.head, side.staged);
+        for (const q of paths) {
+          if (isTest(q) || isRecord(q, isWorkbench(side.dir))) {
+            if (!isNamed(side.label(q))) continue;
+            letIn.add(side.label(q));
+          }
+          if (trunk === null) {
+            // A receipt from before reviews recorded HEAD: what this branch changed is its own.
+            if (ownOf(side.dir).has(q)) side.code.push(q);
+            else merged.push(side.label(q));
+            continue;
+          }
+          if (trunk === "none" || !trunk.has(q)) {
+            side.code.push(q);
+            continue;
+          }
+          // Mode and bytes are merged alike, so a trunk change to either is
+          // kept in the rebuilt file (an executable bit the trunk added is not
+          // a failure the repair cured).
+          const { then, now } = sideBases.get(side.dir) as { then: string; now: string };
+          const mine = entry(side.dir, side.reviewed, q);
+          const base = entry(side.dir, then, q);
+          const theirs = entry(side.dir, now, q);
+          const collide = `${side.label(q)}: the trunk's change to it conflicts with the reviewed code, so the reviewed bytes cannot be rebuilt to prove the fix`;
+          let expected: string | null;
+          if (mine === base) expected = theirs;
+          else if (theirs === base || mine === theirs) expected = mine;
+          else {
+            if (!mine || !base || !theirs) return collide;
+            const [mm, mo] = mine.split(" ") as [string, string];
+            const [bm, bo] = base.split(" ") as [string, string];
+            const [tm, to] = theirs.split(" ") as [string, string];
+            const mode = mm === bm ? tm : tm === bm || tm === mm ? mm : null;
+            if (mode === null) return collide;
+            let oid: string;
+            if (mo === bo) oid = to;
+            else if (to === bo || mo === to) oid = mo;
+            else {
+              const m = mergeBlobs(side.dir, mo, bo, to);
+              const w =
+                m !== null
+                  ? spawnSync("git", ["-C", side.dir, "hash-object", "-w", "--stdin"], { input: m, encoding: "utf8" })
+                  : null;
+              if (!w || w.status !== 0) return collide;
+              oid = w.stdout.trim();
+            }
+            expected = `${mode} ${oid}`;
+          }
+          if (expected === entry(side.dir, side.now, q)) merged.push(side.label(q));
+          else {
+            side.code.push(q);
+            side.rebuilt.set(q, expected);
+          }
+        }
+        return null;
+      };
+      const sides: Side[] = [
+        {
+          dir: repo,
+          label: (q) => q,
+          reviewed: r.tree,
+          now: nowTree,
+          head: r.head,
+          staged: r.mergeHead,
+          code: [],
+          rebuilt: new Map(),
+        },
+      ];
+      const companionMoved = new Map<string, string[]>();
+      const foreign: string[] = [];
+      for (const k of [...new Set([...Object.keys(before.covered), ...Object.keys(r.covered)])]) {
+        if (before.covered[k] === r.covered[k] || movedSet.has(k)) continue;
+        const at = k.indexOf("::");
+        const root = at >= 0 ? k.slice(0, at) : "";
+        if (root !== "" && r.companionTrees?.[root]) {
+          companionMoved.set(root, [...(companionMoved.get(root) ?? []), k.slice(at + 2)]);
+          continue;
+        }
+        const loc = located(k);
+        if (loc && existsSync(loc.dir) && !ownOf(loc.dir).has(loc.path)) merged.push(k);
+        else foreign.push(k);
+      }
+      if (foreign.length > 0) return refuse(`the fix moved more than this repo's files: ${foreign.join(", ")}`);
+      // A companion's record is covered by its presence alone, so a named one
+      // that changed is found by its bytes, the reviewed companion tree against
+      // the one now. A companion test file is found only when declared:
+      // an undeclared one is bound to no receipt, so a proof could not hold it.
+      const companionNow = new Map<string, string>();
+      for (const [root, reviewed] of Object.entries(r.companionTrees ?? {})) {
+        const paths = named.flatMap((n) => {
+          if (n.startsWith(`${root}::`)) return [n.slice(root.length + 2)];
+          return isAbsolute(n) && n.startsWith(`${root}/`) ? [relative(root, n)] : [];
+        });
+        const wanted = [...new Set(paths)].filter(
+          (q) => isRecord(q, isWorkbench(root)) && !(companionMoved.get(root) ?? []).includes(q),
+        );
+        if (wanted.length === 0) continue;
+        const now = snapshotOf(root);
+        if (now === null) return refuse(`the declared companion ${root} could not be snapshotted`);
+        companionNow.set(root, now);
+        for (const q of wanted)
+          if (entry(root, reviewed, q) !== entry(root, now, q))
+            companionMoved.set(root, [...(companionMoved.get(root) ?? []), q]);
+      }
+      const primaryWhy = classify(sides[0] as Side, moved);
+      if (primaryWhy) return refuse(primaryWhy);
+      // Another worktree of the build an open finding names is proved there too:
+      // everything that changed since the last review read it. One that
+      // is also a declared companion is one side, from that same reading.
+      const namedRoots = new Set(open.flatMap((b) => otherRepoKeys(b, r.covered).map((k) => splitKey(k)?.root)));
+      const elsewhere = new Map(
+        Object.entries(r.otherTrees ?? {}).filter(([root]) => namedRoots.has(root) && existsSync(root)),
+      );
+      for (const [root, was] of elsewhere) {
+        const now = companionNow.get(root) ?? snapshotOf(root);
+        if (now === null) return refuse(`the worktree ${root} an open finding names could not be snapshotted`);
+        companionNow.set(root, now);
+        const paths = gitZ(root, ["diff", "-z", "--no-renames", "--name-only", was.tree, now]);
+        if (paths.length > 0) companionMoved.set(root, [...new Set([...(companionMoved.get(root) ?? []), ...paths])]);
+      }
+      // A declared companion's moved files are proved there, the same way.
+      for (const [root, paths] of companionMoved) {
+        const now = companionNow.get(root) ?? snapshotOf(root);
+        if (now === null) return refuse(`the declared companion ${root} could not be snapshotted`);
+        const was = elsewhere.get(root);
+        sides.push({
+          dir: root,
+          label: (q) => `${root}::${q}`,
+          reviewed: was?.tree ?? (r.companionTrees?.[root] as string),
+          now,
+          head: was ? was.head : r.companionHeads?.[root],
+          staged: was ? was.mergeHead : r.companionMergeHeads?.[root],
+          code: [],
+          rebuilt: new Map(),
+        });
+        const side = sides.at(-1) as Side;
+        const why = classify(side, paths.sort());
+        if (why) return refuse(why);
+        const extra = side.code
+          .map(side.label)
+          .filter(
+            (k) =>
+              Object.hasOwn(r.covered, k) &&
+              !isNamed(k) &&
+              !named.some((n) => n === join(root, splitKey(k)?.path ?? "")),
+          );
+        if (extra.length > 0)
+          return refuse(
+            `more than the last fix changed: a declared companion's change no open finding names: ${extra.join(", ")}`,
+          );
+      }
+      const code = sides.flatMap((s) => s.code.map(s.label));
+      if (code.length === 0) return refuse("no code changed since the last review, so there is no fix to prove");
+      if (early && (open.length !== 1 || code.length !== 1))
+        return refuse(
+          `early proof needs one open finding and one changed source file; ${nextLoopStep(spent, r.bucket, roundCeiling())}`,
+        );
+      // With the closing rounds spent no review follows this proof.
+      if (!early) {
+        const checks = closeChecks(repo);
+        if ("unknown" in checks)
+          warn(
+            `implement-audit: the close's checks could not be read (${checks.unknown}); the proof runs without them`,
+          );
+        else if (!checks.ok)
+          return refuse(
+            `no review follows this proof, and the close's checks have not passed on this content: ${checks.lines.join("; ")}. Next: ${closeChecksStep(checks.thread)}, then prove again`,
+          );
+      }
+      // Each fix touches the file its finding names, or the changed file it says
+      // caused a break in an untouched caller, so its test fails for that code.
+      const codeSet = new Set(code);
+      for (const b of open) {
+        const at = spotOf(b)?.file.replace(/^\.\//, "");
+        if (!at || ![at, ...causesOf(b)].some((f) => codeSet.has(asKeyIn(f, codeSet))))
+          return refuse(`${findingId(b)}: the fix does not change the file the finding names (${at ?? "none"})`);
+      }
+      const ownFiles = (b: string): string[] =>
+        [spotOf(b)?.file.replace(/^\.\//, "") ?? "", ...causesOf(b)]
+          .map((f) => asKeyIn(f, codeSet))
+          .filter((f): f is string => typeof f === "string" && codeSet.has(f));
+      /** The pairs of open findings whose fixes are in one file. */
+      const sharing = open.flatMap((a, i) => {
+        const own = new Set(ownFiles(a));
+        return open.slice(i + 1).flatMap((b) => (ownFiles(b).some((q) => own.has(q)) ? [[a, b] as const] : []));
+      });
+      const runTest = (cmd: string): number | null =>
+        spawnSync("bash", ["-c", cmd], { cwd: repo, stdio: ["ignore", "ignore", "ignore"], timeout: 30 * 60 * 1000 })
+          .status;
+      /** The reviewed tree with each rebuilt file's reviewed bytes in place. */
+      const reviewedTree = (s: Side): string | null => {
+        if (s.rebuilt.size === 0) return s.reviewed;
+        const idx = join(tmpdir(), `prove-reviewed-${process.pid}-${Math.random().toString(16).slice(2)}`);
+        try {
+          const env = { ...process.env, GIT_INDEX_FILE: idx };
+          if (gitIn(s.dir, ["read-tree", s.reviewed], env).status !== 0) return null;
+          for (const [q, e] of s.rebuilt) {
+            const args =
+              e === null
+                ? ["update-index", "--force-remove", "--", q]
+                : ["update-index", "--add", "--cacheinfo", e.replace(" ", ",") + `,${q}`];
+            if (gitIn(s.dir, args, env).status !== 0) return null;
+          }
+          const w = gitIn(s.dir, ["write-tree"], env);
+          return w.status === 0 ? w.stdout.trim() : null;
+        } finally {
+          rmSync(idx, { force: true });
+        }
+      };
+      // The reviewed code put back in each repo the fix touched, the tests and
+      // records no finding names kept; then the fix. Each fixed tree is saved
+      // under a ref first, naming its worktree, so an interrupted proof is
+      // undone by the next one.
+      const swapped = sides.filter((s) => s.code.length > 0);
+      const trees = new Map<Side, string>();
+      for (const s of swapped) {
+        const tree = reviewedTree(s);
+        if (tree === null) return refuse("the reviewed code could not be rebuilt");
+        trees.set(s, tree);
+      }
+      const saved = new Map<Side, string>();
+      const unsave = (): void => {
+        for (const [s, commit] of saved) gitIn(s.dir, ["update-ref", "-d", REF, commit]);
+      };
+      for (const s of swapped) {
+        if (gitIn(s.dir, ["rev-parse", "--verify", "-q", REF]).stdout.trim() !== "") {
+          unsave();
+          return refuse(
+            `${REF} in ${s.dir} holds another worktree's interrupted proof; prove again once it is restored`,
+          );
+        }
+        const commit = gitIn(s.dir, [
+          "commit-tree",
+          s.now,
+          "-m",
+          [
+            "prove: the fixed tree",
+            "",
+            `${MARK}${s.dir}`,
+            `${REVIEWED}${trees.get(s)}`,
+            ...s.code.map((q) => `${PATH}${JSON.stringify(q)}`),
+          ].join("\n"),
+        ]).stdout.trim();
+        if (commit === "" || gitIn(s.dir, ["update-ref", REF, commit, "0".repeat(commit.length)]).status !== 0) {
+          unsave();
+          return refuse("the fixed tree could not be saved before the proof");
+        }
+        saved.set(s, commit);
+      }
+      // Which fix files hold the reviewed code on disk now, by label. A swap
+      // writes only over the bytes the last one left, so an edit made while a
+      // test runs is never overwritten.
+      const reviewedNow = new Set<string>();
+      const swap = (want: Set<string>): string | undefined => {
+        for (const s of swapped) {
+          const reviewed = trees.get(s) as string;
+          const moves = s.code.filter((q) => want.has(s.label(q)) !== reviewedNow.has(s.label(q)));
+          const edited = moves.filter((q) => !diskIs(s.dir, q, reviewedNow.has(s.label(q)) ? reviewed : s.now));
+          if (edited.length > 0) return `${edited.map(s.label).join(", ")} changed while the proof ran; prove again`;
+          for (const toReviewed of [true, false]) {
+            const group = moves.filter((q) => want.has(s.label(q)) === toReviewed);
+            // Marked first: a checkout that fails part way may have written some.
+            if (toReviewed) for (const q of group) reviewedNow.add(s.label(q));
+            if (group.length > 0 && !checkout(s.dir, toReviewed ? reviewed : s.now, group))
+              return "the reviewed code could not be put back";
+            if (!toReviewed) for (const q of group) reviewedNow.delete(s.label(q));
+          }
+        }
+      };
+      // The shell's own exits for a command it could not start, or one a signal
+      // ended (128 + its number, 64 at most): no test failed.
+      const notStarted = (st: number | null): boolean =>
+        st === 126 || st === 127 || (typeof st === "number" && st > 128 && st <= 192);
+      const couldNotRun = (id: string, st: number | null): string =>
+        `${id}: its test could not run on the reviewed code (exit ${st}): ${tests.get(id)}`;
+      const failed = new Set<string>();
+      const testBothTrees = (): string | undefined => {
+        for (const [id, cmd] of tests)
+          if (runTest(cmd) !== 0) return `${id}: its test does not pass on the fixed code: ${cmd}`;
+        const why = swap(codeSet);
+        if (why) return why;
+        // A test the shell could not finish (a signal, the time limit) proves
+        // nothing, and neither does one it could not start.
+        for (const [id, cmd] of tests) {
+          const st = runTest(cmd);
+          if (notStarted(st)) return couldNotRun(id, st);
+          if (typeof st === "number" && st !== 0) failed.add(id);
+        }
+        // Two findings can name one suite, and one real fix then fails it for
+        // both: each is run again with only the files its own finding names put
+        // back, so a fix that does nothing is not carried by another's.
+        if (open.length < 2 || failed.size < tests.size) return;
+        for (const b of open) {
+          const id = findingId(b);
+          const moved = swap(new Set(ownFiles(b)));
+          if (moved) return moved;
+          const st = runTest(tests.get(id) as string);
+          if (notStarted(st)) return couldNotRun(id, st);
+          if (typeof st !== "number" || st === 0) failed.delete(id);
+        }
+        if (failed.size < tests.size) return;
+        return swap(new Set()) ?? tellApart();
+      };
+      /**
+       * Put back by file, one repair in a file two findings name fails a test
+       * for both. So each change in their files is put back alone, and a pair
+       * whose tests fail on the very same changes is refused: nothing shows
+       * that more than one of them was fixed.
+       */
+      const tellApart = (): string | undefined => {
+        const asked = [...new Set(sharing.flat())];
+        const files = new Set(asked.flatMap(ownFiles));
+        // Whether each change fails a finding's test; null when that run says nothing.
+        const fails = new Map(asked.map((b) => [b, [] as (boolean | null)[]]));
+        for (const s of swapped)
+          for (const q of s.code.filter((x) => files.has(s.label(x))))
+            for (const partial of eachChangeBack(s.dir, trees.get(s) as string, s.now, q)) {
+              if (!diskIs(s.dir, q, s.now)) return `${s.label(q)} changed while the proof ran; prove again`;
+              if (!checkout(s.dir, partial, [q])) return "the reviewed code could not be put back";
+              const ran = new Map<string, number | null>();
+              for (const b of asked) {
+                const cmd = tests.get(findingId(b)) as string;
+                const st = ran.has(cmd) ? (ran.get(cmd) as number | null) : runTest(cmd);
+                ran.set(cmd, st);
+                fails.get(b)?.push(notStarted(st) || st === null ? null : st !== 0);
+              }
+              if (!diskIs(s.dir, q, partial)) return `${s.label(q)} changed while the proof ran; prove again`;
+              if (!checkout(s.dir, s.now, [q])) return "the fixed code could not be put back";
+            }
+        for (const [a, b] of sharing)
+          if (!fails.get(a)?.some((x, i) => x !== null && fails.get(b)?.[i] === !x))
+            return `${findingId(a)}, ${findingId(b)}: their tests fail on the same changes, so one fix could pass for both; give each a test of its own bug, and keep an unchanged line between the two fixes`;
+      };
+      let proofFailure: string | undefined;
+      let recoveryFailure: string | undefined;
+      try {
+        proofFailure = testBothTrees();
+      } finally {
+        for (const [s, commit] of saved) {
+          // Only a file still holding the reviewed bytes is put back to the fix.
+          // One holding anything else was written while a test ran: it is left,
+          // and so is the backup, which then holds the fix's only copy.
+          const moved = s.code.filter((q) => !diskIs(s.dir, q, s.now));
+          const back = moved.filter((q) => reviewedNow.has(s.label(q)) && diskIs(s.dir, q, trees.get(s) as string));
+          const edited = moved.filter((q) => !back.includes(q));
+          const put = back.length === 0 || checkout(s.dir, s.now, back);
+          if (edited.length > 0)
+            recoveryFailure ??= `${edited.map(s.label).join(", ")} changed while the proof ran and was left as it is; the fix's backup is kept in ${REF}: read it with git -C ${s.dir} show ${REF}:<path>, then delete it (git -C ${s.dir} update-ref -d ${REF} ${commit})`;
+          else if (!put || (proofFailure === undefined && snapshotOf(s.dir) !== s.now))
+            recoveryFailure ??= `the worktree ${s.dir} no longer matches the fixed code; its backup is kept in ${REF}`;
+          else if (gitIn(s.dir, ["update-ref", "-d", REF, commit]).status !== 0)
+            recoveryFailure ??= `could not clear the backup in ${s.dir} because ${REF} changed or could not be written`;
+        }
+      }
+      if (recoveryFailure) return refuse(recoveryFailure);
+      if (proofFailure) return refuse(proofFailure);
+      const passing = [...tests.keys()].filter((id) => !failed.has(id));
+      // A regression test written inside a named test file is put back with
+      // that file, so it cannot fail; say so where that may be why.
+      const namedIn = code.filter((q) => letIn.has(q));
+      if (passing.length > 0)
+        return refuse(
+          `${passing.join(", ")}: its test does not fail on the reviewed code, so it does not prove the fix` +
+            (namedIn.length > 0
+              ? `; the red run puts back every file of the fix set (${code.join(", ")}), ${namedIn.join(", ")} included because a finding names it, so the regression test must live outside every file of the fix set`
+              : "") +
+            (early ? `; ${nextLoopStep(spent, r.bucket, roundCeiling())}` : ""),
+        );
+      const cov = coverage();
+      if (JSON.stringify(cov.covered) !== JSON.stringify(before.covered) || cov.block !== before.block)
+        return refuse("the content changed while the proof ran; prove again");
+      const at = new Date().toISOString();
+      // The proof approves what is there now, a merge it called MERGED
+      // included, so the receipt records the heads and companion trees of now:
+      // a later edit must not read that merge as new.
+      const companionTreesNow: Record<string, string> = { ...(r.companionTrees ?? {}) };
+      const companionHeadsNow: Record<string, string> = { ...(r.companionHeads ?? {}) };
+      for (const root of Object.keys(r.companionTrees ?? {})) {
+        const t = sides.find((s) => s.dir === root)?.now ?? snapshotOf(root);
+        if (t) companionTreesNow[root] = t;
+        const h = gitLine(root, ["rev-parse", "--verify", "HEAD"]);
+        if (h) companionHeadsNow[root] = h;
+      }
+      const proven: Receipt = {
+        ...r,
+        tree: nowTree,
+        ...(cov.head ? { head: cov.head } : {}),
+        mergeHead: cov.mergeHead ?? undefined,
+        companionTrees: companionTreesNow,
+        companionHeads: companionHeadsNow,
+        companionMergeHeads: mergeHeadsOf(Object.keys(r.companionTrees ?? {})),
+        otherTrees: undefined,
+        otherUnread: undefined,
+        blocking: [],
+        covered: cov.covered,
+        block: cov.block,
+        gaps: [],
+        finishedAt: at,
+        approved: true,
+        proven: { at, tests: Object.fromEntries(tests), findings: open, unreviewed: code, merged },
+      };
+      rs.last = r;
+      rs.receipt = proven;
+      rs.approvedReceipt = proven;
+      // A proof approves the merge it ends, as a clean review does (finish), so
+      // a later real merge opens an integration of its own.
+      if (rs.integration) rs.integration.complete = true;
+      recordOrExit(owner, repo, rs);
+      for (const [id, cmd] of tests) say(`PROVEN: ${id} — fails on the reviewed code, passes now: ${cmd}`);
+      for (const q of code) say(`UNREVIEWED: ${q}`);
+      for (const q of merged) say(`MERGED: ${q} — landed on the trunk by another session`);
+      say("APPROVED=1");
+      return;
+    }
     case "check": {
       const { f, rest } = flags(argv, ["--owner"]);
       const owner = f["--owner"] ?? "";
@@ -2286,33 +4691,15 @@ async function main(): Promise<void> {
       const read = readState(owner);
       const corrupt = "corrupt" in read ? read.corrupt : null;
       const state = "state" in read ? read.state : null;
-      const rows: { wt: string; changed: string[] | null; err?: string }[] = rest.map((wt) => {
-        const repo = canonicalRepo(wt);
+      const changeOf = (wt: string): { wt: string; changed: string[] | null; err?: string } => {
         try {
-          const rs = state?.repos[repo];
-          return { wt, changed: changedSince(wt, branchBase(wt, rs?.base ?? "")) };
+          // An unreadable change is a refusal, never a pass; verify.ts and land.ts fetch first.
+          return { wt, changed: changeToLand(wt, state?.repos[canonicalRepo(wt)]?.base ?? "") };
         } catch (e) {
           return { wt, changed: null, err: (e as Error).message };
         }
-      });
-      // Implementation work in this thread: a registered audit, unreadable state,
-      // or a report carrying a coverage block.
-      const implementation =
-        corrupt !== null ||
-        rest.some((wt) => state?.repos[canonicalRepo(wt)]?.required) ||
-        rows.some(
-          (row) =>
-            row.changed?.some((p) => {
-              if (!/^projects\/.+\/specs\/[^/]+\/report\.md$/.test(p)) return false;
-              try {
-                return readFileSync(join(row.wt, p), "utf8")
-                  .split("\n")
-                  .some((l) => l.trim() === OPEN);
-              } catch {
-                return false;
-              }
-            }) ?? false,
-        );
+      };
+      const rows = rest.map(changeOf);
       const why: string[] = [];
       for (const row of rows) {
         const repo = canonicalRepo(row.wt);
@@ -2323,21 +4710,49 @@ async function main(): Promise<void> {
         }
         // Nothing but records differs from the trunk: there is no source left
         // to land unreviewed, whatever was registered (a landed branch, a retry).
-        if (row.changed.every(isRecord)) continue;
         const wb = isWorkbench(row.wt);
+        if (row.changed.every((p) => isRecord(p, wb))) {
+          // An open finding in another worktree of the build is no part of this
+          // change: it holds while its file is still in that one's, and
+          // one whose file could not be matched holds until a round judges it.
+          // A landing since its review ended both.
+          const latest = rs?.receipt?.status === "complete" ? rs.receipt : rs?.last;
+          const theirs = otherRepoFindings(latest);
+          const ended =
+            theirs.length > 0 && (latest?.epoch !== rs?.landedAt || uncountedLanding(owner, repo, rs) !== null);
+          for (const b of ended ? [] : theirs) {
+            const at = otherRepoKeys(b, latest?.covered ?? {});
+            const holds =
+              KEPT_OPEN.test(b) ||
+              at.some((k) => {
+                const at = splitKey(k);
+                if (!at || confirmedGone(at.root)) return false;
+                const there = rows.find((x) => canonicalRepo(x.wt) === at.root) ?? changeOf(at.root);
+                // A change that cannot be read may still hold the file.
+                return there.changed === null || there.changed.includes(at.path);
+              });
+            if (holds)
+              why.push(`review: ${row.wt}: an open finding is in another worktree of this build: ${findingId(b)} ${b}`);
+          }
+          continue;
+        }
+        // Every thread's reviewed code needs a receipt, whether or not it ran
+        // /implement; a registered audit keeps the repo owed after its paths revert.
         const src = row.changed.filter((p) => needsReview(p, wb));
-        if (!rs?.required && !(implementation && src.length > 0)) continue;
+        if (!rs?.required && src.length === 0) continue;
         if (corrupt !== null) {
           why.push(`review: ${row.wt}: ${corrupt}`);
           continue;
         }
         if (!rs) {
-          why.push(`review: ${row.wt}: no review receipt for implementation source (${src.slice(0, 5).join(", ")})`);
+          why.push(
+            `review: ${row.wt}: no review receipt for changed source (${src.slice(0, 5).join(", ")}) — run /implement-audit, or land under the user's "Land without review" waiver`,
+          );
           continue;
         }
         let v: ReturnType<typeof validity>;
         try {
-          v = validity(rs, coverageNow(row.wt, rs.base, rs.report), rs.scope);
+          v = validity(rs, coverageNow(row.wt, rs.base, rs.report), rs.scope, repo);
         } catch (e) {
           v = { why: [(e as Error).message] };
         }

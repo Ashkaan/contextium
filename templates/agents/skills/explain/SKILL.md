@@ -1,6 +1,6 @@
 ---
 name: explain
-description: Deep research into a topic or issue — investigates until confident, then presents an executive summary and root-cause analysis. Use when you need to understand WHY something happens. Takes [topic, question, or issue description].
+description: Investigates a topic or issue until its cause is shown, then explains it; use to learn why something happens.
 allowed-tools: Bash Read Grep Glob Task WebSearch WebFetch AskUserQuestion
 metadata:
   peers: ".agents/agents/research-agent.md .agents/skills/explain/scripts/parallel-research.ts .agents/skills/debate/scripts/dispatch-agents.ts .agents/skills/review/policy.json .agents/skills/implement/SKILL.md"

@@ -19,6 +19,9 @@ methodology is short. The interesting part is the habit, and you pick that up by
 - For `/author` to verify a bash hook it writes, and for the reviewer's map of who calls what a diff
   changed: `npm i -g typescript@5 web-tree-sitter tree-sitter-bash`. Without them `/author` names
   that command, and the reviewer falls back to a plain-text search.
+- Optional: `npm i -g mdast-util-from-markdown`. With it, `/author` checks that a skill which says
+  what to do when a web page will not load points at the steps in `integrations/README.md`. Without
+  it, such a skill is named as unchecked and nothing fails.
 - An AI tool to drive the loop. T3 Code is the recommended one; Claude Code, Codex, Cursor, VS Code
   with Copilot, Gemini CLI, Antigravity and Grok Build all work.
 - For reviews that are independent of the model writing your code: the Codex CLI or the Grok CLI,
@@ -97,7 +100,7 @@ AGENTS.md               a link to .agents/AGENTS.md, the working agreement
                         tools=<every tool wired in this workbench>
   skills/               the eleven skills and their scripts
   agents/               four agent prompts the skills dispatch in a fresh context
-  checks/               the checks /close runs before it commits
+  checks/               the checks /close runs before it pushes
   hooks/                the pre-tool guards, and claude-hooks.json: the guards in the shape
                         Claude Code, Codex and Grok Build read
   hooks.json            the guards in Antigravity's shape, only while Antigravity is wired
@@ -284,7 +287,7 @@ When a choice would be expensive to reverse — a database, a data format, a bou
 systems — write it down as a decision record in `decisions/`. The format is
 [MADR](https://adr.github.io/madr/)'s minimal one, described in `decisions/README.md`: the problem,
 the options, the one chosen and why. A record only says `accepted` when it quotes the words that
-accepted it; otherwise it is `proposed`. `/close` checks that before it commits, so a conversation
+accepted it; otherwise it is `proposed`. `/close` checks that before it pushes, so a conversation
 can't quietly turn into a decision nobody made.
 
 ## Two more skills worth knowing early

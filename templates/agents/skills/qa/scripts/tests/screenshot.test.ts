@@ -2,8 +2,9 @@
 // `playwright` package: usage exits (2), no usable Playwright (7), the happy
 // path's PNGs + manifest.json + motion burst (0), identical shots across routes
 // (6), an off-origin landing (7), a 4xx/5xx route (9) with /404 allowed its own
-// code, a blank capture (8) and QA_INK_FLOOR=0 lifting it, --no-motion, and the
-// CF-Access + act-as headers a stub `op` resolves, or QA_CF_ACCESS_ID /
+// code, a blank capture (8) and QA_INK_FLOOR=0 lifting it, --no-motion, a part
+// whose PNG comes back short or whose page changed height (the height note), a page that
+// refuses the walk or whose opening height cannot be read, and the CF-Access + act-as headers a stub `op` resolves, or QA_CF_ACCESS_ID /
 // QA_CF_ACCESS_SECRET hold. The fake records every
 // context and navigation, so what the real browser WOULD have been asked is
 // asserted. The script is spawned, never imported.
@@ -29,9 +30,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { CHILD_LIMIT_MS } from "../../../../packages/test-limits/test-limits.ts";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { qaShotSlug } from "../lib.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "screenshot.ts");
 const TMP = mkdtempSync(join(tmpdir(), "screenshot-test-"));
@@ -55,13 +58,34 @@ const { dirname } = require("node:path");
 const log = (s) => appendFileSync(process.env.FAKE_LOG, s + "\\n");
 const statusMap = JSON.parse(process.env.FAKE_STATUS || "{}");
 const landedMap = JSON.parse(process.env.FAKE_LANDED || "{}");
+// A real PNG, 1px wide and 2px tall (magick -size 1x2 xc:'#336699' -strip).
+const SHORT_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAACAQMAAACjTyRkAAAAA1BMVEUzZpk7I4HSAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC";
 // A DevTools session as qaSignAccess uses it: a request is paused only when an
 // enabled pattern matches it, as Chromium does; each continue is logged with
 // the headers it set, "plain" when the request was never paused.
+// It also answers Page.getLayoutMetrics with the page's height (Page.heightNow). FAKE_LAYOUT_HANG=1 never answers it
+// once the page is measured; FAKE_OPENING ("throw" or "hang") is how it answers before that, during the walk.
 class Cdp {
-  constructor() { this.patterns = []; this.paused = null; this.urls = {}; this.n = 0; }
+  constructor(page) { this.page = page; this.patterns = []; this.paused = null; this.urls = {}; this.n = 0; }
   on(event, f) { if (event === "Fetch.requestPaused") this.paused = f; }
+  async detach() {}
   async send(method, params) {
+    if (method === "Page.getLayoutMetrics") {
+      log("layout metrics");
+      if (process.env.FAKE_OPENING === "throw" && !this.page.measured) throw new Error("no layout metrics");
+      if (this.page.measured ? process.env.FAKE_LAYOUT_HANG : process.env.FAKE_OPENING === "hang") {
+        // Observe the backstop this read arms and let its callback run on the
+        // next timer turn. Other timers keep the ordinary clock.
+        const schedule = globalThis.setTimeout;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+          globalThis.setTimeout = schedule;
+          log("layout deadline " + delay);
+          return schedule(callback, 0, ...args);
+        };
+        return new Promise(() => {});
+      }
+      return { cssContentSize: { x: 0, y: 0, width: 390, height: this.page.heightNow() } };
+    }
     if (method === "Fetch.enable") this.patterns = params.patterns;
     if (method === "Fetch.continueRequest") {
       const url = this.urls[params.requestId];
@@ -92,19 +116,21 @@ class Req {
 const res = (req, status) => ({ request: () => req, status: () => status, url: () => req.url() });
 const SHEET = "https://fonts.example/css2?family=Q&token=do-not-print";
 let gotoCount = 0;
+/** The first try's page and the sheet it was still loading: a retake is a page of its own, so they are kept here. */
+let abandoned = null;
 class Page {
-  constructor(ctx) { this.route = "/"; this.current = ""; this.ctx = ctx; this.listeners = {}; this.attempts = 0; }
+  constructor(ctx) { this.route = "/"; this.current = ""; this.ctx = ctx; this.listeners = {}; }
   context() { return this.ctx; }
   mainFrame() { return FRAME; }
   on(event, f) { (this.listeners[event] ||= []).push(f); }
+  off(event, f) { this.listeners[event] = (this.listeners[event] || []).filter((x) => x !== f); }
   emit(event, x) { for (const f of this.listeners[event] || []) f(x); }
   sheets() {
     const scenario = process.env.FAKE_SHEETS || "";
-    this.attempts++;
-    if (scenario === "retry" && this.attempts === 1) {
+    if (scenario === "retry" && gotoCount === 1) {
       // The first attempt's sheet is abandoned with the navigation; its failure arrives during the second.
-      this.abandoned = new Req(SHEET, "net::ERR_ABORTED");
-      this.emit("request", this.abandoned);
+      abandoned = { page: this, sheet: new Req(SHEET, "net::ERR_ABORTED") };
+      this.emit("request", abandoned.sheet);
       // A sheet that failed outright before the network changed, which the committed attempt never asks for.
       const early = new Req("https://fonts.example/early.css");
       this.emit("request", early);
@@ -112,7 +138,7 @@ class Page {
       throw new Error("page.goto: net::ERR_NETWORK_CHANGED at " + this.route);
     }
     if (scenario === "retry") {
-      this.emit("requestfailed", this.abandoned);
+      abandoned.page.emit("requestfailed", abandoned.sheet);
       const ok = new Req("https://fonts.example/other.css");
       this.emit("request", ok);
       this.emit("response", res(ok, 200));
@@ -178,6 +204,20 @@ class Page {
       e.name = "TimeoutError";
       throw e;
     }
+    if (scenario === "doc-redirect-404") {
+      // The route redirects to a same-origin 404 whose document arrives whole; a held request keeps it from going idle.
+      const start = new Req(this.target, null, null, true);
+      this.emit("request", start);
+      this.emit("response", res(start, 302));
+      this.emit("requestfinished", start);
+      const target = new Req(this.target + "-gone", null, start, true);
+      this.emit("request", target);
+      this.emit("response", res(target, 404));
+      this.emit("requestfinished", target);
+      const e = new Error("page.goto: Timeout 30000ms exceeded.");
+      e.name = "TimeoutError";
+      throw e;
+    }
     if (scenario === "doc-whole" || scenario === "doc-half") {
       // The document answers 200; a request held open keeps the page from going idle, so goto times out.
       // doc-whole: the document's body arrived in full; doc-half: it stalled part way.
@@ -206,7 +246,8 @@ class Page {
     await request(this, "https://cdn.example/f.woff2");
     if (process.env.FAKE_THROW && this.route === process.env.FAKE_THROW) throw new Error("boom");
     const status = statusMap[this.route] ?? 200;
-    return { status: () => status };
+    const redirected = (process.env.FAKE_REDIRECTED || "").split(" ").includes(this.route);
+    return { status: () => status, request: () => ({ redirectedFrom: () => (redirected ? { url: () => url } : null) }) };
   }
   url() { return this.current; }
   // getAnimations / rewind pass no argument; inkFraction passes the base64 image.
@@ -223,9 +264,26 @@ class Page {
       if (this.gotoIndex < from) return { timedOut: false, faces: [] };
       return JSON.parse(process.env.FAKE_FONTS || '{"timedOut":false,"faces":[]}');
     }
-    // The reveal pass's image wait passes its timeout and answers how many images are still loading;
-    // the selectors it forces visible are logged, read out of the function's own text.
-    if (String(fn).includes('"lazy"')) {
+    // The walk down the page: its stride, the skipped content it draws, each scroll, each frame at the
+    // foot, and the current end of a page with no opening height. FAKE_WALK=throw refuses the first scroll;
+    // FAKE_WALK=slow takes 60ms for each, as the page does.
+    if (String(fn).includes("window.innerHeight")) return 1280;
+    if (String(fn).includes("contentVisibility")) return log("draw skipped");
+    if (String(fn).includes("requestAnimationFrame")) return void (await new Promise((r) => setTimeout(r, 30)));
+    if (String(fn).includes("document.body.scrollHeight")) {
+      log("read the current end");
+      return this.heightNow();
+    }
+    if (String(fn).includes("window.scrollTo({ top,")) {
+      log("scroll " + arg);
+      if (process.env.FAKE_WALK === "throw") throw new Error("Execution context was destroyed");
+      if (process.env.FAKE_WALK === "slow") await new Promise((r) => setTimeout(r, 60));
+      return;
+    }
+    // The image wait passes its timeout and answers how many images are still loading.
+    if (String(fn).includes('"lazy"')) return Number(process.env.FAKE_PENDING ?? "0");
+    // The selectors the reveal forces visible are logged, read out of the function's own text.
+    if (String(fn).includes("[data-animate]")) {
       log(\`reveal \${(String(fn).match(/"(\\[data-animate\\][^"]*)"/) || [])[1] || ""}\`);
       log("driver font wait at reveal: " + (process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY ? "off" : "on"));
       if (process.env.FAKE_SHEETS === "recover-late") {
@@ -234,7 +292,7 @@ class Page {
         this.emit("response", res(again, 200));
         this.emit("requestfinished", again);
       }
-      return Number(process.env.FAKE_PENDING ?? "0");
+      return;
     }
     if (arg !== undefined) {
       // FAKE_INK_MATCH: a shot whose bytes hold this text has ink 0.3; the rest FAKE_INK.
@@ -242,15 +300,72 @@ class Page {
       if (match && Buffer.from(String(arg), "base64").toString().includes(match)) return 0.3;
       return Number(process.env.FAKE_INK ?? "0.3");
     }
+    // The deck count: FAKE_SLIDES maps a route to how many .slide elements it holds.
+    if (String(fn).includes('querySelectorAll(".slide")')) {
+      log("count slides");
+      return JSON.parse(process.env.FAKE_SLIDES || "{}")[this.route] ?? 0;
+    }
+    // The first read measures the page; FAKE_HEIGHT_AFTER answers every later one ("throw" for a page that cannot).
+    // FAKE_HEIGHT_BY_SHOT answers by how many shots were saved so far: "7000,7400,7000" is 7000 before any, then 7400, then 7000;
+    // "throw" there is a read that fails.
     if (String(fn).includes("documentElement.scrollHeight")) {
       log("measure height");
-      return Number(process.env.FAKE_HEIGHT ?? "1600");
+      this.measured = true;
+      return this.heightNow();
     }
     if (String(fn).includes("a.currentTime = 0")) log("rewind");
     return [];
   }
+  // The page's height, by script or by layout metrics alike. The walk's reads come before the
+  // measurement: they answer the height the page is measured at, and are not counted.
+  heightNow() {
+    if (!this.measured) return Number((process.env.FAKE_HEIGHT_BY_SHOT || process.env.FAKE_HEIGHT || "1600").split(",")[0]);
+    this.heightReads = (this.heightReads || 0) + 1;
+    const byShot = process.env.FAKE_HEIGHT_BY_SHOT;
+    if (byShot) {
+      const list = byShot.split(",");
+      const at = list[Math.min(this.saved || 0, list.length - 1)];
+      if (at === "throw") throw new Error("Execution context was destroyed");
+      return Number(at);
+    }
+    const later = process.env.FAKE_HEIGHT_AFTER;
+    if (this.heightReads > 1 && later === "throw") throw new Error("Execution context was destroyed");
+    if (this.heightReads > 1 && later) return Number(later);
+    return Number(process.env.FAKE_HEIGHT ?? "1600");
+  }
   async screenshot(opts) {
+    const flags = \`fullPage=\${!!opts.fullPage} animations=\${opts.animations}\${opts.clip ? " clip=" + JSON.stringify(opts.clip) : ""} driverFontWait=\` + (process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY ? "off" : "on");
+    // A shot with no path is only returned, as Playwright does.
+    if (!opts.path) {
+      log(\`unsaved shot \${flags}\`);
+      return Buffer.from("");
+    }
+    this.saved = (this.saved || 0) + 1;
+    // FAKE_MOVES maps a route to where its page takes itself while it is shot, a document that answers 200;
+    // a place starting "#" is an address changed in place.
+    const moves = JSON.parse(process.env.FAKE_MOVES || "{}")[this.route];
+    if (moves) {
+      this.current = new URL(moves, this.target).toString();
+      if (!moves.startsWith("#")) {
+        const doc = new Req(this.current, null, null, true);
+        this.emit("request", doc);
+        this.emit("response", res(doc, 200));
+        this.emit("requestfinished", doc);
+      }
+    }
     mkdirSync(dirname(opts.path), { recursive: true });
+    // FAKE_SHORT_PART: a shot whose path holds this text is a real 1x2 PNG, shorter than any clip.
+    if (process.env.FAKE_SHORT_PART && opts.path.includes(process.env.FAKE_SHORT_PART)) {
+      writeFileSync(opts.path, Buffer.from(SHORT_PNG, "base64"));
+      log(\`shot \${opts.path} short \${flags}\`);
+      return;
+    }
+    // FAKE_ZERO_PART: a shot whose path holds this text is a PNG's first 24 bytes, its IHDR naming height 0.
+    if (process.env.FAKE_ZERO_PART && opts.path.includes(process.env.FAKE_ZERO_PART)) {
+      writeFileSync(opts.path, Buffer.from(SHORT_PNG, "base64").subarray(0, 24).fill(0, 20, 24));
+      log(\`shot \${opts.path} zero \${flags}\`);
+      return;
+    }
     // FAKE_SAME_EXCEPT: every shot is the same bytes except those whose path holds this text.
     const except = process.env.FAKE_SAME_EXCEPT;
     const same = process.env.FAKE_SAME || (except && !opts.path.includes(except));
@@ -264,7 +379,7 @@ class Page {
 class Ctx {
   constructor(o) { log(\`context \${JSON.stringify(o)}\`); }
   async addCookies(c) { log("cookies " + JSON.stringify(c)); }
-  async newCDPSession(page) { page.cdp = new Cdp(); return page.cdp; }
+  async newCDPSession(page) { const c = new Cdp(page); if (!page.cdp) page.cdp = c; return c; }
   async newPage() { return new Page(this); }
   async close() {}
 }
@@ -326,6 +441,7 @@ const OUT = join(SHOTS, "app-1/r1");
 function run(args: string[], env: Record<string, string> = {}) {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
+    timeout: env.FAKE_LAYOUT_HANG || env.FAKE_OPENING ? CHILD_LIMIT_MS : undefined,
     env: {
       ...hermeticEnv(),
       PATH: `${BIN}:${process.env.PATH}`,
@@ -352,6 +468,7 @@ interface Row {
   sha: string;
   bytes: number;
   landedOrigin: string;
+  slides?: number;
   fontNotes?: Note[];
 }
 interface Note {
@@ -399,6 +516,9 @@ test("no playwright → 7", () => {
 test("no browser launched", () => assert.equal(log(), ""));
 
 // ── happy path ──
+// Every shot is named qaShotSlug(route): the route slug plus a fingerprint of the raw route.
+const I = qaShotSlug("/");
+const A = qaShotSlug("/about");
 let happy = { rc: 0 as number | null, out: "" };
 test("happy path → 0, names the run dir", () => {
   reset();
@@ -406,7 +526,7 @@ test("happy path → 0, names the run dir", () => {
   assert.equal(happy.rc, 0, happy.out);
   assert.ok(happy.out.includes(`qa: shots + manifest → ${OUT}`), happy.out);
 });
-for (const f of ["index-1440.png", "index-390.png", "about-1440.png", "about-390.png"]) {
+for (const f of [`${I}-1440.png`, `${I}-390.png`, `${A}-1440.png`, `${A}-390.png`]) {
   test(`wrote ${f}`, () => assert.ok(existsSync(join(OUT, f))));
 }
 test("manifest.json written", () => assert.ok(existsSync(join(OUT, "manifest.json"))));
@@ -425,7 +545,7 @@ test("manifest row: route · width · status · sha · ink · bytes · origin", 
     ),
   ));
 test("stdout table row for /about @390", () =>
-  assert.match(happy.out, new RegExp(`/about.*390.*${join(OUT, "about-390.png").replace(/[.]/g, "\\.")}.*200`)));
+  assert.match(happy.out, new RegExp(`/about.*390.*${join(OUT, `${A}-390.png`).replace(/[.]/g, "\\.")}.*200`)));
 test("route joined onto base", () => assert.match(log(), /^goto http:\/\/localhost:8813\/about$/m));
 test("context: width, scale 1, motion NOT reduced, touch only at the phone width", () => {
   assert.ok(
@@ -452,13 +572,13 @@ test("one mouse browser and one touchscreen browser, each closed", () => {
   );
 });
 test("settled still: fullPage, animations disabled, masks applied", () =>
-  assert.ok(log().includes(`shot ${OUT}/index-1440.png fullPage=true animations=disabled masks=.clock,.ad`), log()));
+  assert.ok(log().includes(`shot ${OUT}/${I}-1440.png fullPage=true animations=disabled masks=.clock,.ad`), log()));
 test("motion: manifest + 4-frame burst per route × width", () => {
   assert.ok(existsSync(join(OUT, "motion/manifest.json")));
   assert.equal(readdirSync(join(OUT, "motion")).filter((f) => f.endsWith(".png")).length, 16);
 });
 test("burst frames allow animations", () =>
-  assert.ok(log().includes(`shot ${OUT}/motion/index-1440-t0000.png fullPage=false animations=allow`), log()));
+  assert.ok(log().includes(`shot ${OUT}/motion/${I}-1440-t0000.png fullPage=false animations=allow`), log()));
 test("motion summary line", () =>
   assert.ok(
     happy.out.includes("motion: 0/4 route×viewport captures declared animations; 4 showed frame-to-frame change"),
@@ -502,17 +622,268 @@ test("a 7,000px page is three clipped parts, each with its own row", () => {
   const rows = manifest().filter((m) => m.route === "/long");
   assert.deepEqual(
     rows.map((m) => (m as Row & { path: string }).path.split("/").at(-1)),
-    ["long-390-part1.png", "long-390-part2.png", "long-390-part3.png"],
+    [1, 2, 3].map((n) => `${qaShotSlug("/long")}-390-part${n}.png`),
   );
   assert.ok(log().includes('clip={"x":0,"y":0,"width":390,"height":3000}'), log());
   assert.ok(log().includes('clip={"x":0,"y":6000,"width":390,"height":1000}'), log());
 });
+// ── two routes that slug alike each keep their own shots ──
+// `/` and `/index` both slug to `index`, so with a name built from the slug
+// alone the later capture overwrote the earlier one and the sighted record
+// refused the run. Every shot carries qaShotSlug(route).
+const fileOf = (p: string): string => p.split("/").at(-1) ?? "";
+const fourPairs = ["/|1440", "/|390", "/index|1440", "/index|390"];
+test("/ and /index: four stills, four distinct paths, each its own route's capture", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/ /index", "--viewports", "1440,390"]);
+  assert.equal(r.rc, 0, r.out);
+  const rows = manifest() as (Row & { path: string })[];
+  assert.deepEqual(rows.map((m) => `${m.route}|${m.width}`).sort(), [...fourPairs].sort());
+  assert.equal(new Set(rows.map((m) => m.path)).size, 4, JSON.stringify(rows.map((m) => m.path)));
+  for (const m of rows) {
+    assert.equal(fileOf(m.path), `${qaShotSlug(m.route)}-${m.width}.png`, m.path);
+    assert.match(m.sha, /^[0-9a-f]{16}$/);
+    assert.ok(readFileSync(m.path, "utf8").startsWith(`shot ${m.route} `), `${m.path} holds another route's capture`);
+  }
+});
+test("/ and /index: two distinct four-frame bursts per width, each its own route's", () => {
+  // Its own capture, so the case runs alone (--test-name-pattern) as well as in order.
+  reset();
+  const r = run([...BASE, "--pages", "/ /index", "--viewports", "1440,390"]);
+  assert.equal(r.rc, 0, r.out);
+  const rows = JSON.parse(readFileSync(join(OUT, "motion/manifest.json"), "utf8")) as {
+    route: string;
+    width: number;
+    frames: string[];
+  }[];
+  assert.deepEqual(rows.map((m) => `${m.route}|${m.width}`).sort(), [...fourPairs].sort());
+  const frames = rows.flatMap((m) => m.frames);
+  assert.equal(new Set(frames).size, 16, JSON.stringify(frames));
+  for (const m of rows) {
+    assert.deepEqual(
+      m.frames.map(fileOf),
+      ["0000", "0120", "0260", "0520"].map((t) => `${qaShotSlug(m.route)}-${m.width}-t${t}.png`),
+    );
+    for (const f of m.frames)
+      assert.ok(readFileSync(f, "utf8").startsWith(`shot ${m.route} `), `${f} holds another route's frame`);
+  }
+});
+test("/a/b and /a_b as 7,000px pages: six distinct parts, three per route", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/a/b /a_b", "--viewports", "390", "--no-motion"], { FAKE_HEIGHT: "7000" });
+  assert.equal(r.rc, 0, r.out);
+  const rows = manifest() as (Row & { path: string })[];
+  assert.equal(rows.length, 6);
+  assert.equal(new Set(rows.map((m) => m.path)).size, 6, JSON.stringify(rows.map((m) => m.path)));
+  for (const route of ["/a/b", "/a_b"]) {
+    const mine = rows.filter((m) => m.route === route);
+    assert.deepEqual(
+      mine.map((m) => fileOf(m.path)),
+      [1, 2, 3].map((n) => `${qaShotSlug(route)}-390-part${n}.png`),
+    );
+    for (const m of mine)
+      assert.ok(readFileSync(m.path, "utf8").startsWith(`shot ${route} `), `${m.path} holds another route's part`);
+  }
+});
+// An empty or whitespace-only page list shoots the root, tabs and newlines
+// included: a tab-only list used to split to zero routes and shoot nothing.
+for (const [name, pages] of [
+  ["empty", ""],
+  ["spaces", "   "],
+  ["tab and newline", "\t\n"],
+]) {
+  test(`--pages ${name} → / is shot as ${qaShotSlug("/")}-390.png`, () => {
+    reset();
+    const r = run([...BASE, "--pages", pages, "--viewports", "390", "--no-motion"]);
+    assert.equal(r.rc, 0, r.out);
+    const rows = manifest() as (Row & { path: string })[];
+    assert.deepEqual(
+      rows.map((m) => `${m.route}|${fileOf(m.path)}`),
+      [`/|${qaShotSlug("/")}-390.png`],
+    );
+  });
+}
 test("a page under the cap is one shot with no clip", () => {
   reset();
   const r = run([...BASE, "--pages", "/short", "--viewports", "390", "--no-motion"], { FAKE_HEIGHT: "3000" });
   assert.equal(r.rc, 0, r.out);
   assert.equal(manifest().length, 1);
-  assert.equal(log().includes("clip="), false);
+  const saved = log()
+    .split("\n")
+    .filter((l) => l.startsWith("shot "));
+  assert.equal(saved.length, 1, log());
+  assert.equal(saved[0]?.includes("clip="), false, log());
+});
+
+// ── a part whose PNG is shorter than its rows is named ──
+// A part's rows are what its PNG holds, read from the file's header; a file
+// that is not a readable PNG (the fake's text captures) keeps its clip height.
+type Part = Row & { path: string; rows: number; heightNote?: string };
+const heightLines = (out: string) => out.split("\n").filter((l) => l.startsWith("height: "));
+test("a part whose PNG comes back short: its rows are the PNG's, one height line, a note on every part", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_SHORT_PART: "-part2",
+  });
+  assert.equal(r.rc, 0, r.out);
+  const rows = manifest() as Part[];
+  assert.deepEqual(
+    rows.map((m) => m.rows),
+    [3000, 2, 1000],
+  );
+  const lines = heightLines(r.out);
+  assert.equal(lines.length, 1, r.out);
+  assert.match(lines[0] ?? "", /^height: \/long @390 /);
+  assert.match(lines[0] ?? "", /2px/);
+  assert.match(lines[0] ?? "", /3000px/);
+  for (const m of rows) assert.match(m.heightNote ?? "", /part 2 is 2px of its 3000px/, m.path);
+});
+test("a short part is still named when the page's height cannot be read after capture", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_HEIGHT_AFTER: "throw",
+    FAKE_SHORT_PART: "-part3",
+  });
+  assert.equal(r.rc, 0, r.out);
+  const rows = manifest() as Part[];
+  assert.deepEqual(
+    rows.map((m) => m.rows),
+    [3000, 3000, 2],
+  );
+  assert.equal(heightLines(r.out).length, 1, r.out);
+  for (const m of rows) assert.match(m.heightNote ?? "", /part 3 is 2px of its 1000px/, m.path);
+});
+test("a height that changes during capture and changes back before the last part is still named", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT_BY_SHOT: "7000,7400,7400,7000",
+  });
+  assert.equal(r.rc, 0, r.out);
+  const lines = heightLines(r.out);
+  assert.equal(lines.length, 1, r.out);
+  for (const m of manifest() as Part[]) assert.match(m.heightNote ?? "", /7000px.*7400px/, m.path);
+});
+test("a height read that fails once does not stop the later ones: a change after it is still named", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT_BY_SHOT: "7000,throw,throw,7400",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(heightLines(r.out).length, 1, r.out);
+  for (const m of manifest() as Part[]) assert.match(m.heightNote ?? "", /7000px.*7400px/, m.path);
+});
+test("the reads after each part run none of the page's script, and one left unanswered ends them", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_LAYOUT_HANG: "1",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(heightLines(r.out), []);
+  const lines = log().split("\n");
+  assert.deepEqual(
+    lines.filter((line) => line.startsWith("layout deadline ")),
+    ["layout deadline 2000"],
+    log(),
+  );
+  assert.equal(lines.filter((l) => l === "measure height").length, 1, log());
+  const afterMeasuring = lines.slice(lines.indexOf("measure height"));
+  assert.equal(afterMeasuring.filter((l) => l === "layout metrics").length, 1, log());
+  assert.equal(manifest().length, 3);
+});
+
+// ── the walk down the page before the still (LATE ROWS) ──
+const listLines = (out: string) => out.split("\n").filter((l) => l.startsWith("list: "));
+test("a page that refuses the walk is still revealed and shot whole, with no list line", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_WALK: "throw",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(listLines(r.out), []);
+  assert.equal(
+    log()
+      .split("\n")
+      .filter((l) => /^scroll \d/.test(l)).length,
+    1,
+    log(),
+  );
+  assert.match(log(), /^reveal \[data-animate\]/m);
+  assert.deepEqual(
+    (manifest() as Part[]).map((m) => m.rows),
+    [3000, 3000, 1000],
+  );
+});
+for (const how of ["throw", "hang"])
+  test(`a page whose opening height cannot be read (${how}) has no limit: scrolled once, shot whole, no list line`, () => {
+    reset();
+    const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+      FAKE_HEIGHT: "51408",
+      FAKE_OPENING: how,
+    });
+    assert.equal(r.rc, 0, r.out);
+    assert.deepEqual(listLines(r.out), []);
+    const lines = log().split("\n");
+    assert.equal(lines.filter((l) => l === "read the current end").length, 1, log());
+    assert.equal(lines.filter((l) => /^scroll \d/.test(l)).length, Math.ceil(51408 / 1280), log());
+    assert.equal(manifest().length, 18);
+    assert.equal((manifest() as Part[]).at(-1)?.rows, 408);
+  });
+test("a scroll with no limit to stop at still ends on the walk's time, with no scroll left running behind the shot", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "51408",
+    FAKE_OPENING: "throw",
+    FAKE_WALK: "slow",
+    QA_WALK_MAX_MS: "600",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.match(
+    listLines(r.out).join("\n"),
+    /^list: \/long @390 — still loading: .*600ms.*opened at an unread height, shown to 51408px/,
+  );
+  const lines = log().split("\n");
+  const scrolls = lines.filter((l) => /^scroll \d/.test(l)).length;
+  assert.ok(scrolls >= 1 && scrolls < Math.ceil(51408 / 1280), log());
+  const revealed = lines.findIndex((l) => l.startsWith("reveal "));
+  assert.equal(lines.slice(revealed).filter((l) => /^scroll \d/.test(l)).length, 0, log());
+});
+test("a PNG whose header names height 0 is unreadable: its rows are the clip's, and no note", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_ZERO_PART: "-part2",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(
+    (manifest() as Part[]).map((m) => m.rows),
+    [3000, 3000, 1000],
+  );
+  assert.deepEqual(heightLines(r.out), []);
+});
+test("a height that cannot be read after capture, with whole parts, adds no note", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_HEIGHT_AFTER: "throw",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(heightLines(r.out), []);
+  for (const m of manifest() as Part[]) assert.equal(m.heightNote, undefined, m.path);
+});
+test("a height that changed during capture is named on stderr, beside the shot that was kept", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/long", "--viewports", "390", "--no-motion"], {
+    FAKE_HEIGHT: "7000",
+    FAKE_HEIGHT_AFTER: "7400",
+  });
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(heightLines(r.out).length, 1, r.out);
+  assert.equal(manifest().length, 3);
+  for (const m of manifest() as Part[]) assert.match(m.heightNote ?? "", /7000px.*7400px/, m.path);
 });
 
 // ── a page in parts is judged whole by the blank and identical-shot gates ──
@@ -554,7 +925,12 @@ test("identical shots → 6", () => {
   assert.ok(r.out.includes("1440px: /, /about rendered byte-identical"), r.out);
 });
 test("one route, identical across widths is not a collision", () =>
-  assert.equal(run([...BASE, "--pages", "/", "--viewports", "1440,390", "--no-motion"], { FAKE_SAME: "1" }).rc, 0));
+  assert.equal(
+    run([...BASE, "--pages", "/", "--viewports", "1440,390", "--no-motion"], {
+      FAKE_SAME: "1",
+    }).rc,
+    0,
+  ));
 
 // ── gate: off-origin landing → 7 (wins over collisions) ──
 test("off-origin → 7, reported before the collision", () => {
@@ -581,6 +957,145 @@ test("403 → 9 with the act-as hint; /404 answering 404 is allowed", () => {
   assert.equal(r.out.includes("/404 @1440"), false);
   assert.ok(r.out.includes("--auth-act-as"));
 });
+// An app's not-found screen at an unknown address answers 404, drawn in its own frame.
+test("--expect-status lets a named route answer its one code, and no other", () => {
+  reset();
+  const ok = run(
+    [
+      ...BASE,
+      "--pages",
+      "/ /no-such-page",
+      "--viewports",
+      "1440",
+      "--no-motion",
+      "--expect-status",
+      "/no-such-page=404",
+    ],
+    {
+      FAKE_STATUS: '{"/no-such-page":404}',
+    },
+  );
+  assert.equal(ok.rc, 0, ok.out);
+  reset();
+  const wall = run(
+    [
+      ...BASE,
+      "--pages",
+      "/ /no-such-page /other",
+      "--viewports",
+      "1440",
+      "--no-motion",
+      "--expect-status",
+      "/no-such-page=404",
+    ],
+    {
+      FAKE_STATUS: '{"/no-such-page":403,"/other":404}',
+    },
+  );
+  assert.equal(wall.rc, 9);
+  assert.ok(wall.out.includes("/no-such-page @1440: HTTP 403"), wall.out);
+  assert.ok(wall.out.includes("/other @1440: HTTP 404"), wall.out);
+  // A named route answers exactly its code: a 200 shell is not the not-found page.
+  reset();
+  const shell = run([
+    ...BASE,
+    "--pages",
+    "/no-such-page",
+    "--viewports",
+    "1440",
+    "--no-motion",
+    "--expect-status",
+    "/no-such-page=404",
+  ]);
+  assert.equal(shell.rc, 9);
+  assert.ok(shell.out.includes("/no-such-page @1440: HTTP 200, expected 404 (--expect-status)"), shell.out);
+  // Nor is another error page a redirect reached.
+  reset();
+  const moved = run(
+    [
+      ...BASE,
+      "--pages",
+      "/sales/reviews",
+      "--viewports",
+      "1440",
+      "--no-motion",
+      "--expect-status",
+      "/sales/reviews=404",
+    ],
+    {
+      FAKE_STATUS: '{"/sales/reviews":404}',
+      FAKE_REDIRECTED: "/sales/reviews",
+    },
+  );
+  assert.equal(moved.rc, 9);
+  assert.ok(moved.out.includes("through a redirect"), moved.out);
+  // An explicit code wins over /404's built-in one, and a page named without its slash is the same page.
+  reset();
+  const gone = run(
+    [
+      ...BASE,
+      "--pages",
+      "/404 no-such-page",
+      "--viewports",
+      "1440",
+      "--no-motion",
+      "--expect-status",
+      "/404=410 /no-such-page=404",
+    ],
+    {
+      FAKE_STATUS: '{"/404":410,"/no-such-page":404}',
+    },
+  );
+  assert.equal(gone.rc, 0, gone.out);
+  // The same redirect when the page never goes network-idle: its document is recovered, its redirect kept (round 2).
+  reset();
+  const idle = run(
+    [
+      ...BASE,
+      "--pages",
+      "/sales/reviews",
+      "--viewports",
+      "1440",
+      "--no-motion",
+      "--expect-status",
+      "/sales/reviews=404",
+    ],
+    {
+      FAKE_SHEETS: "doc-redirect-404",
+    },
+  );
+  assert.equal(idle.rc, 9, idle.out);
+  assert.ok(idle.out.includes("/sales/reviews @1440: HTTP 404, through a redirect"), idle.out);
+  // Nor is a page that answered the code and then went elsewhere, or loaded again with another one, by its own script.
+  for (const [to, rc] of [
+    ["/home", 9],
+    ["/no-such-page", 9],
+    ["#top", 0],
+  ] as const) {
+    reset();
+    const went = run(
+      [
+        ...BASE,
+        "--pages",
+        "/no-such-page",
+        "--viewports",
+        "1440",
+        "--no-motion",
+        "--expect-status",
+        "/no-such-page=404",
+      ],
+      { FAKE_STATUS: '{"/no-such-page":404}', FAKE_MOVES: JSON.stringify({ "/no-such-page": to }) },
+    );
+    assert.equal(went.rc, rc, `${to}: ${went.out}`);
+    if (rc === 9) assert.ok(went.out.includes("/no-such-page @1440: HTTP 404, through a redirect"), went.out);
+  }
+  const bare = run([...BASE, "--pages", "/", "--viewports", "1440", "--no-motion", "--expect-status"]);
+  assert.equal(bare.rc, 2);
+  assert.ok(bare.out.includes("--expect-status needs a value"), bare.out);
+  const bad = run([...BASE, "--pages", "/", "--viewports", "1440", "--no-motion", "--expect-status", "/x=200"]);
+  assert.equal(bad.rc, 2);
+  assert.ok(bad.out.includes("--expect-status: /x=200 is not <route>=<4xx or 5xx code>"), bad.out);
+});
 test("an image still loading after the wait is named on stderr, and the run still exits 0", () => {
   reset();
   const r = run([...BASE, "--pages", "/", "--viewports", "1440", "--no-motion"], { FAKE_PENDING: "2" });
@@ -606,7 +1121,10 @@ test("ink 0 → 8 at the 0.02% floor", () => {
 });
 test("QA_INK_FLOOR=0 accepts the blank", () =>
   assert.equal(
-    run([...BASE, "--pages", "/", "--viewports", "1440", "--no-motion"], { FAKE_INK: "0", QA_INK_FLOOR: "0" }).rc,
+    run([...BASE, "--pages", "/", "--viewports", "1440", "--no-motion"], {
+      FAKE_INK: "0",
+      QA_INK_FLOOR: "0",
+    }).rc,
     0,
   ));
 
@@ -692,7 +1210,9 @@ test("fonts are checked before the rewind and before the still is measured, and 
 });
 test("a browser that cannot report its fonts leaves the shots, noted as unverified in both phases", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "390"], { FAKE_FONTS: "throw" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "390"], {
+    FAKE_FONTS: "throw",
+  });
   assert.equal(r.rc, 0, r.out);
   assert.equal(manifest()[0]?.fontNotes?.[0]?.kind, "unverified");
   assert.equal(motionManifest()[0]?.fontNotes?.[0]?.kind, "unverified");
@@ -706,31 +1226,49 @@ test("a font note cannot rescue an invalid route: the status gate still exits 9"
   });
   assert.equal(r.rc, 9, r.out);
   assert.deepEqual(manifest()[0]?.fontNotes, [
-    { phase: "still", kind: "timeout", reason: "still loading after 5000ms", family: "Switzer" },
+    {
+      phase: "still",
+      kind: "timeout",
+      reason: "still loading after 5000ms",
+      family: "Switzer",
+    },
   ]);
 });
 
 // ── stylesheets: only the committed navigation, and only while still failed ──
 test("an abandoned attempt's stylesheet, failing late during the retry, leaves no note", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], { FAKE_SHEETS: "retry" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], {
+    FAKE_SHEETS: "retry",
+    NETWORK_CUT_TEST_WAITS_MS: "0,0,0",
+  });
   assert.equal(r.rc, 0, r.out);
-  assert.match(r.out, /retrying once/);
+  assert.match(r.out, /this machine's network changed and cut 1 file; trying again in 0s/);
+  assert.doesNotMatch(r.out, /^network:/m);
+  assert.equal(manifest().length, 1);
   assert.equal(manifest()[0]?.fontNotes, undefined, JSON.stringify(manifest()[0]));
   assert.equal(motionManifest()[0]?.fontNotes, undefined);
 });
 test("a stylesheet that answers 503 and then loads leaves no note", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], { FAKE_SHEETS: "recover" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], {
+    FAKE_SHEETS: "recover",
+  });
   assert.equal(r.rc, 0, r.out);
   assert.equal(manifest()[0]?.fontNotes, undefined, JSON.stringify(manifest()[0]));
   assert.equal(motionManifest()[0]?.fontNotes, undefined);
 });
 test("a stylesheet that fails with no face registered is noted in both phases by origin, never by URL", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "390"], { FAKE_SHEETS: "fail" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "390"], {
+    FAKE_SHEETS: "fail",
+  });
   assert.equal(r.rc, 0, r.out);
-  const expected = { kind: "stylesheet-error", reason: "net::ERR_CONNECTION_REFUSED", origin: "https://fonts.example" };
+  const expected = {
+    kind: "stylesheet-error",
+    reason: "net::ERR_CONNECTION_REFUSED",
+    origin: "https://fonts.example",
+  };
   assert.deepEqual(manifest()[0]?.fontNotes, [{ phase: "still", ...expected }]);
   assert.deepEqual(motionManifest()[0]?.fontNotes, [{ phase: "motion", ...expected }]);
   assert.match(r.out, /^font: \/ @390 motion — typography may differ: stylesheet-error https:\/\/fonts\.example/m);
@@ -739,7 +1277,9 @@ test("a stylesheet that fails with no face registered is noted in both phases by
 });
 test("a stylesheet that recovers after the motion burst is noted on the motion only", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "390"], { FAKE_SHEETS: "recover-late" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "390"], {
+    FAKE_SHEETS: "recover-late",
+  });
   assert.equal(r.rc, 0, r.out);
   assert.equal(motionManifest()[0]?.fontNotes?.[0]?.kind, "stylesheet-error");
   assert.equal(manifest()[0]?.fontNotes, undefined, JSON.stringify(manifest()[0]));
@@ -752,13 +1292,19 @@ test("a face idle before the burst and loaded by its end is noted as unverified 
     FAKE_FONTS_AFTER: '{"timedOut":false,"faces":[{"family":"Switzer","status":"loaded","began":true}]}',
   });
   assert.equal(r.rc, 0, r.out);
-  const expected = { kind: "unverified", reason: "began loading during capture", family: "Switzer" };
+  const expected = {
+    kind: "unverified",
+    reason: "began loading during capture",
+    family: "Switzer",
+  };
   assert.deepEqual(motionManifest()[0]?.fontNotes, [{ phase: "motion", ...expected }]);
   assert.deepEqual(manifest()[0]?.fontNotes, [{ phase: "still", ...expected }]);
 });
 test("a sheet that redirects to a failing mirror, then to a working one, leaves no note", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], { FAKE_SHEETS: "redirect" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], {
+    FAKE_SHEETS: "redirect",
+  });
   assert.equal(r.rc, 0, r.out);
   assert.equal(manifest()[0]?.fontNotes, undefined, JSON.stringify(manifest()[0]));
   assert.equal(motionManifest()[0]?.fontNotes, undefined);
@@ -791,7 +1337,9 @@ test("a face already in use at the wait, or registered loaded during capture, is
 });
 test("a failed mirror URL loaded directly and successfully later leaves no note", () => {
   reset();
-  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], { FAKE_SHEETS: "redirect-direct" });
+  const r = run([...BASE, "--pages", "/", "--viewports", "1440"], {
+    FAKE_SHEETS: "redirect-direct",
+  });
   assert.equal(r.rc, 0, r.out);
   assert.equal(manifest()[0]?.fontNotes, undefined, JSON.stringify(manifest()[0]));
 });
@@ -833,4 +1381,16 @@ test("a route given twice is captured once", () => {
     1,
     log(),
   );
+});
+
+// ── the deck count: which pages are slide decks ──
+test("every still row counts the page's .slide elements: 2 on a deck, 0 elsewhere", () => {
+  reset();
+  const r = run([...BASE, "--pages", "/ /about", "--viewports", "1440,390"], {
+    FAKE_SLIDES: '{"/":2}',
+  });
+  assert.equal(r.rc, 0, r.out);
+  const rows = manifest();
+  assert.equal(rows.length, 4);
+  for (const m of rows) assert.equal(m.slides, m.route === "/" ? 2 : 0, JSON.stringify(m));
 });

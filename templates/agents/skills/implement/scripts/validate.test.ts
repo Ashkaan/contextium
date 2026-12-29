@@ -35,6 +35,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -42,13 +43,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { cksum, qaInteractionStampPath } from "../../qa/scripts/lib.ts";
+import { cksum, qaInteractionStampPath, qaSightStampPath } from "../../qa/scripts/lib.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const VALIDATE = join(SCRIPT_DIR, "validate.ts");
 const CLI_EXIT = resolve(SCRIPT_DIR, "../../../packages/cli-exit/cli-exit.ts");
 const SKILLS_DIR = resolve(SCRIPT_DIR, "../..");
+const GIT_SCRATCH = join(SKILLS_DIR, "close/scripts/git-scratch.ts");
 const MARK_QA_DONE = join(SKILLS_DIR, "qa/scripts/mark-qa-done.ts");
+const E2E_RECORD = join(SCRIPT_DIR, "e2e-record.ts");
 
 const TMP = mkdtempSync(join(tmpdir(), "validate-test-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -67,15 +70,20 @@ delete process.env.CODE_REVIEW_LOOP_ID;
 let OWNER = 0;
 
 // These cases test the marker's keys and the gate that reads them, not the
-// interaction check behind a served app's marker (tested in
-// .agents/skills/qa/scripts/tests/interaction-check.test.ts), so they lay its stamp down.
-function stampInteraction(doneDir: string, tree: string, app: string): void {
+// interaction check or the sighted review behind a served app's marker (tested
+// in .agents/skills/qa/scripts/tests/interaction-check.test.ts and sight-check.test.ts),
+// so they lay both records down.
+function stampQaChecks(doneDir: string, tree: string, app: string): void {
   const saved = process.env.QA_DONE_DIR;
   process.env.QA_DONE_DIR = doneDir;
   try {
     const f = qaInteractionStampPath(app, tree);
     mkdirSync(dirname(f), { recursive: true });
     writeFileSync(f, "");
+    writeFileSync(
+      qaSightStampPath(app, tree),
+      JSON.stringify({ tree, shots: ["home-1440.png"], manifest: "/runs/x/manifest.json", rows: [] }),
+    );
   } finally {
     if (saved === undefined) delete process.env.QA_DONE_DIR;
     else process.env.QA_DONE_DIR = saved;
@@ -104,12 +112,14 @@ process.exit(r.status ?? 1);
   );
   return tsPath;
 }
-/** A copy of the scripts folder, three levels below a planted cli-exit as the real one sits. */
+/** A copy of the scripts folder, with cli-exit and git-scratch planted where the real ones sit. */
 function scriptsCopy(name: string): string {
   const dir = join(TMP, name, ".agents/skills/implement/scripts");
   mkdirSync(dir, { recursive: true });
   mkdirSync(join(TMP, name, ".agents/packages/cli-exit"), { recursive: true });
   copyFileSync(CLI_EXIT, join(TMP, name, ".agents/packages/cli-exit/cli-exit.ts"));
+  mkdirSync(join(TMP, name, ".agents/skills/close/scripts"), { recursive: true });
+  copyFileSync(GIT_SCRATCH, join(TMP, name, ".agents/skills/close/scripts/git-scratch.ts"));
   for (const f of [
     "layer-1.ts",
     "layer-2.ts",
@@ -609,7 +619,19 @@ test("the agent's Zero findings line is a clean review", () =>
     ).rc,
     0,
   ));
-test("exit 124 (timeout) fails the phase", () => assert.equal(reviewCase("slow", "", 124).rc, 1));
+test("a timed-out build review can retry the same attempt", () => {
+  const args = ["--phase", "review", "--base", "HEAD", "--head", "HEAD", "--scope", "seed.txt"];
+  const OWNER = "build-timeout-retry";
+  const timedOut = runValidate(args, { STUB_REVIEW: makeReviewer("", 124, "slow"), OWNER });
+  assert.equal(timedOut.rc, 124, timedOut.all);
+  assert.match(timedOut.err, /spent no round/);
+  assert.match(timedOut.err, /reuse.*approval.*unchanged/i);
+  assert.match(timedOut.out, /NEED_FIX=0/);
+  assert.doesNotMatch(timedOut.out, /RECEIPT: approved/);
+  const retry = runValidate(args, { STUB_REVIEW: SEED_REVIEWER, OWNER });
+  assert.equal(retry.rc, 0, retry.all);
+  assert.match(retry.out, /RECEIPT: approved/);
+});
 test("a dead chain says the review did not happen", () =>
   assert.ok(reviewCase("dead2", "", 1).all.includes("did NOT happen")));
 
@@ -681,6 +703,7 @@ test("no web target prints an empty QA_TARGETS, and names the record to keep", a
   const out = runValidate(["--phase", "qa-list"], { STUB_TARGETS: NO_TARGETS }).out;
   await t.test("no web target prints an empty QA_TARGETS", () => assert.ok(out.includes("QA_TARGETS="), out));
   await t.test("and names the record to keep", () => assert.ok(out.includes("skipped-not-web"), out));
+  await t.test("and says no email changed either", () => assert.match(out, /no web or email target in this change/));
 });
 
 test("two targets are two QA_TARGETS lines, the first and the second", async (t) => {
@@ -731,9 +754,18 @@ test("a web target with no marker blocks the close, and names the target", async
   const r = requireQa(TARGETS, TREE1);
   await t.test("a web target with no marker blocks the close", () => assert.equal(r.rc, 1));
   await t.test("and names the target", () => assert.ok(r.out.includes(`FAIL: qa-marker ${APP_A}`), r.out));
+  // The list holds client emails too, and an email never gets screenshots.
+  await t.test("and says what finishes an email as well as a web page", () => {
+    assert.match(r.all, /A web target needs impeccable/);
+    assert.match(
+      r.all,
+      /An email target needs\s+the user's check of a delivered copy \(step-5c-email\), never screenshots/,
+    );
+    assert.doesNotMatch(r.all, /web target\(s\)/);
+  });
 });
 test("one of two marked is still a block: the marked one passes, the unmarked one fails", async (t) => {
-  stampInteraction(QA_DONE, TREE1, APP_A);
+  stampQaChecks(QA_DONE, TREE1, APP_A);
   markQaDone(QA_DONE, ["--tree", TREE1, APP_A]);
   const r = requireQa(TARGETS, TREE1);
   await t.test("one of two marked is still a block", () => assert.equal(r.rc, 1));
@@ -741,7 +773,7 @@ test("one of two marked is still a block: the marked one passes, the unmarked on
   await t.test("the unmarked one fails", () => assert.ok(r.out.includes(`FAIL: qa-marker ${APP_B}`), r.out));
 });
 test("both marked passes, and says how many", async (t) => {
-  stampInteraction(QA_DONE, TREE1, APP_B);
+  stampQaChecks(QA_DONE, TREE1, APP_B);
   markQaDone(QA_DONE, ["--tree", TREE1, APP_B]);
   const r = requireQa(TARGETS, TREE1);
   await t.test("both marked passes", () => assert.equal(r.rc, 0, r.all));
@@ -807,6 +839,23 @@ test("a finding in /qa's own edits fails the phase, and is reported", async (t) 
   rmSync(join(REPO, "qa-fix.txt"), { force: true });
   await t.test("a finding in /qa's own edits fails the phase", () => assert.equal(r.rc, 1));
   await t.test("and is reported", () => assert.ok(r.out.includes("/qa broke it"), r.out));
+});
+test("a timed-out post-QA review preserves the retry and E2E obligations", () => {
+  const args = ["--phase", "qa-revalidate", "--since", SNAP_NOW, "--scope", "seed.txt"];
+  const OWNER = freshQaOwner();
+  try {
+    const timedOut = runValidate(args, { STUB_REVIEW: makeReviewer("", 124, "qa-timeout"), OWNER });
+    assert.equal(timedOut.rc, 124, timedOut.all);
+    assert.match(timedOut.err, /spent no round/);
+    assert.match(timedOut.out, /NEED_FIX=0/);
+    assert.match(timedOut.out, /NEED_E2E=1/);
+    assert.doesNotMatch(timedOut.out, /RECEIPT: approved/);
+    const retry = runValidate(args, { STUB_REVIEW: UNMOVED, OWNER });
+    assert.equal(retry.rc, 0, retry.all);
+    assert.match(retry.out, /RECEIPT: approved/);
+  } finally {
+    rmSync(join(REPO, "qa-fix.txt"), { force: true });
+  }
 });
 // No independent reviewer for /qa's edits: pending, exactly as in --phase review.
 test("qa-revalidate with no independent reviewer is pending, and asks for the fallback review", async (t) => {
@@ -1151,6 +1200,27 @@ test("the post-QA layers get a quoted or newline name as one record", () => {
   assert.ok(got.includes("nl\nqa-fix.txt"), `nl<LF>qa-fix.txt missing from layer 1 stdin: ${JSON.stringify(got)}`);
 });
 
+// A merge driver's scratch file is git's, gone by the close: it is not a moved
+// file, and a real new one beside it still is.
+test("the post-QA layers never get git's merge scratch file", () => {
+  const { dir, stdin } = nulProbe("nul-probe-scratch");
+  const snap = snapshot(ARGS_PROBE);
+  writeFileSync(join(REPO, ".merge_file_67RGsD"), "x\n");
+  writeFileSync(join(REPO, "beside-scratch.txt"), "x\n");
+  try {
+    runNode(join(dir, "validate.ts"), ["--repo", REPO, "--phase", "qa-revalidate", "--since", snap, "--scope", ""], {
+      env: probeEnv(),
+    });
+  } finally {
+    rmSync(join(REPO, ".merge_file_67RGsD"), { force: true });
+    rmSync(join(REPO, "beside-scratch.txt"), { force: true });
+  }
+  assert.deepEqual(
+    records(stdin).filter((p) => p === ".merge_file_67RGsD" || p === "beside-scratch.txt"),
+    ["beside-scratch.txt"],
+  );
+});
+
 // The scope branch hands over resolve-scope's list the same way.
 test("the checks layers get a staged newline name as one record", () => {
   const { dir, stdin } = nulProbe("nul-probe-scope");
@@ -1218,7 +1288,7 @@ const MARKER_KEYS = join(TMP, "marker-keys");
 let treeMarker = "";
 let legacyHash = "";
 test("the change-set marker keeps the bare-basename key the Stop hook reads", () => {
-  stampInteraction(MARKER_KEYS, TREE1, MARKREPO);
+  stampQaChecks(MARKER_KEYS, TREE1, MARKREPO);
   markQaDone(MARKER_KEYS, ["--tree", TREE1, MARKREPO]);
   const porcelain = git(MARKREPO, "status", "--porcelain");
   legacyHash = cksum(porcelain);
@@ -1281,11 +1351,27 @@ function commitAll(dir: string): void {
   git(dir, "add", "-A");
   git(dir, "commit", "-qm", "change");
 }
-/** A report outside the repo, so the report itself is never a changed file. */
+/** A one-step walk, so cases 1-20 test red-first alone. */
+const WALK_OK = "# Tasks\n\n```e2e-walk\nok | command | true\n```\n";
+/**
+ * A report in a spec folder of its own outside the repo, so the report itself is
+ * never a changed file; the folder's tasks.md declares `walk` (null: no block).
+ */
 function reportWith(...lines: string[]): string {
-  const f = join(REPORT_TMP, `report-${++reportSeq}.md`);
+  return reportIn(WALK_OK, ...lines);
+}
+function reportIn(tasks: string | null, ...lines: string[]): string {
+  const d = join(REPORT_TMP, `spec-${++reportSeq}`);
+  mkdirSync(d);
+  if (tasks !== null) writeFileSync(join(d, "tasks.md"), tasks);
+  const f = join(d, "report.md");
   writeFileSync(f, ["---", "spec: 064-x", "spec-status: complete", "---", "", "# Report", "", ...lines, ""].join("\n"));
   return f;
+}
+/** Run one walk step through the real recorder, against the repo as it is now. */
+function walkStep(dir: string, report: string, id: string): void {
+  const r = runNode(E2E_RECORD, ["run", "--spec", dirname(report), "--repo", dir, id]);
+  if (r.status !== 0 && id === "ok") assert.fail(`walk step ${id} failed: ${r.stdout}${r.stderr}`);
 }
 const bold = (v: string) => `**test-failure-observed:** \`${v}\``;
 const EXCERPT = "not ok 1 - rejects an empty list … expected 0, got 3";
@@ -1293,7 +1379,13 @@ function runReport(dir: string, args: string[]) {
   const r = runNode(VALIDATE, ["--repo", dir, "--phase", "report", ...args]);
   return { rc: r.status, out: r.stdout, err: r.stderr, all: `${r.stdout}${r.stderr}` };
 }
-const reportPhase = (dir: string, base: string, report: string) => runReport(dir, ["--base", base, "--report", report]);
+/** The report phase after the folder's one-step walk is recorded on the case's final repo state. */
+const reportPhase = (dir: string, base: string, report: string) => {
+  walkStep(dir, report, "ok");
+  return runReport(dir, ["--base", base, "--report", report]);
+};
+/** The report phase with the walk left as the case made it. */
+const reportOnly = (dir: string, base: string, report: string) => runReport(dir, ["--base", base, "--report", report]);
 const redFirstFails = (out: string) => out.split("\n").filter((l) => l.startsWith("FAIL: red-first "));
 
 test("report 1: only a source file changed and the line reads none — passes, saying no test changed", () => {
@@ -1522,6 +1614,66 @@ test("report 20: the key is read bold, backticked or bare", async (t) => {
       assert.ok(r.out.includes("FAIL: red-first tests/a.test.ts"), r.all);
     });
   }
+});
+
+// ── --phase report: the walk's records ────
+//
+// Every declared e2e-walk step needs a current passing record, written by
+// e2e-record.ts on the tree that ships, or the report phase refuses.
+
+test("report 21: a spec folder with no e2e-walk block is refused, asking for a re-walk", () => {
+  const { dir, base } = scratchRepo();
+  const r = reportOnly(dir, base, reportIn("# Tasks\n", bold("none")));
+  assert.equal(r.rc, 1, r.all);
+  assert.ok(r.out.includes("FAIL: e2e (no e2e-walk block"), r.all);
+  assert.ok(r.out.includes("NEED_E2E=1") && r.out.includes("NEED_FIX=1"), r.out);
+});
+
+test("report 22: every step recorded on the current tree passes, naming the count", () => {
+  const { dir, base } = scratchRepo();
+  const r = reportPhase(dir, base, reportWith(bold("none")));
+  assert.equal(r.rc, 0, r.all);
+  assert.ok(r.out.includes("PASS: e2e (1 step(s) recorded on"), r.all);
+  assert.ok(r.out.includes("NEED_E2E=0"), r.out);
+});
+
+test("report 23: a source edit after the walk makes the record stale", () => {
+  const { dir, base } = scratchRepo();
+  const report = reportWith(bold("none"));
+  walkStep(dir, report, "ok");
+  put(dir, "src/late.ts");
+  const r = reportOnly(dir, base, report);
+  assert.equal(r.rc, 1, r.all);
+  assert.ok(r.out.includes("FAIL: e2e ok (recorded on"), r.all);
+  assert.ok(r.out.includes("NEED_E2E=1"), r.out);
+});
+
+test("report 24: red-first and the walk both failing are both reported", () => {
+  const { dir, base } = scratchRepo();
+  put(dir, "tests/a.test.ts");
+  const r = reportOnly(dir, base, reportWith(bold("none")));
+  assert.equal(r.rc, 1, r.all);
+  assert.ok(r.out.includes("FAIL: red-first tests/a.test.ts"), r.all);
+  assert.ok(r.out.includes("FAIL: e2e ok (no record)"), r.all);
+  assert.ok(r.out.includes("NEED_FIX=1") && r.out.includes("NEED_E2E=1"), r.out);
+});
+
+test("report 25: a recorded step that failed is refused, naming its exit", () => {
+  const { dir, base } = scratchRepo();
+  const report = reportIn("```e2e-walk\nbad | command | exit 4\n```\n", bold("none"));
+  walkStep(dir, report, "bad");
+  const r = reportOnly(dir, base, report);
+  assert.equal(r.rc, 1, r.all);
+  assert.ok(r.out.includes("FAIL: e2e bad (last run exited 4)"), r.all);
+});
+
+test("report 26: a migrated spec whose only block is one smoke step, recorded, passes", () => {
+  const { dir, base } = scratchRepo();
+  const report = reportIn("# Tasks\n\n```e2e-walk\nsmoke | command | test -s seed.txt\n```\n", bold("none"));
+  walkStep(dir, report, "smoke");
+  const r = reportOnly(dir, base, report);
+  assert.equal(r.rc, 0, r.all);
+  assert.ok(r.out.includes("PASS: e2e (1 step(s)"), r.all);
 });
 
 // ── The review receipt: one path, reused only for the content it covered ──
@@ -2027,6 +2179,54 @@ test("pieces: --slice is a caller error with --since, without --base/--head, or 
   assert.equal(calls(), 0);
 });
 
+// A must-fix in the build's other worktree holds
+// the review that found it, though that file is not one of this repo's.
+test("receipt: a finding in the build's other worktree is printed and NEED_FIX=1, and so is a round with nothing changed", () => {
+  resetRepo();
+  const bug = "[must-fix] /w/other-repo::src/tools.ts:3: the call is made twice — witness: a retry → 2";
+  const json = JSON.stringify({ vendor: "grok/stub", attempt: 1, findings: [bug], coverage: JSON.parse(ALL_CHECKED) });
+  const stub = tsWrap(
+    writeExec(
+      join(TMP, "rreviewer-other.sh"),
+      `#!/bin/sh
+if [ "\${1:-}" = "--snapshot" ]; then
+  idx="$(mktemp)"; rm -f "$idx"
+  GIT_INDEX_FILE="$idx" git -C ${shq(RREPO)} read-tree HEAD
+  GIT_INDEX_FILE="$idx" git -C ${shq(RREPO)} add -A
+  GIT_INDEX_FILE="$idx" git -C ${shq(RREPO)} write-tree
+  rm -f "$idx"
+  exit 0
+fi
+if [ "\${1:-}" = "--since" ]; then echo "nothing changed since the last round" >&2; exit 4; fi
+printf '%s\\n' ${shq(json)} >"$CODE_REVIEW_RESULT_FILE"
+printf '%s\\n' ${shq(bug)}
+exit 0
+`,
+    ),
+  );
+  const first = full("r-other", stub);
+  assert.equal(first.rc, 1, first.all);
+  assert.ok(first.out.includes(bug), first.out);
+  assert.match(first.out, /^NEED_FIX=1$/m);
+  assert.doesNotMatch(first.out, /^NOTED:/m);
+  const snap = execFileSync("bash", [stub.replace(/\.ts$/, ".sh"), "--snapshot"], { encoding: "utf8" }).trim();
+  const next = rv("r-other", stub, [
+    "--phase",
+    "review",
+    "--base",
+    RBASE,
+    "--since",
+    snap,
+    "--scope",
+    ".agents/skills/demo",
+    "--report",
+    RREPORT,
+  ]);
+  assert.match(next.out, /the fix loop converged/, next.all);
+  assert.match(next.out, /^NEED_FIX=1$/m);
+  assert.equal(next.rc, 1, next.all);
+});
+
 // ── What does not hold the build reaches it, and the builder's evidence reaches the reviewer ──
 // audit-dedupe finish prints IDEA, NOTED, DISPROVED and STILL OPEN lines; the
 // build lists the first three in its report's § Not built, so the driver must
@@ -2070,8 +2270,348 @@ exit 0
   const reb = join(TMP, "rebuttal-ideas.txt");
   writeFileSync(reb, "Fabcdef: the fallback covers it\n");
   const next = rv("r-ideas", stub, [
-    "--phase", "review", "--base", RBASE, "--since", snap, "--scope", ".agents/skills/demo", "--report", RREPORT, "--rebuttal", reb,
+    "--phase",
+    "review",
+    "--base",
+    RBASE,
+    "--since",
+    snap,
+    "--scope",
+    ".agents/skills/demo",
+    "--report",
+    RREPORT,
+    "--rebuttal",
+    reb,
   ]);
   assert.equal(next.rc, 0, next.all);
   assert.match(readFileSync(log, "utf8"), new RegExp(`^rebuttal=${reb.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+});
+
+test("a review handed a merge baseline scopes its checks from the baseline, in the build bucket too, and passes it to the reviewer", () => {
+  // The reviewer diffs from the baseline
+  // (the last reviewed tree with only the trunk's import applied), so the checks
+  // must read the same scope. A local edit that puts a trunk hunk back to the
+  // bytes last reviewed is in that scope though nothing moved since the review.
+  const previousHead = git(REPO, "rev-parse", "HEAD").trim(),
+    oldSeed = readFileSync(join(REPO, "seed.txt"), "utf8");
+  const scripts = scriptsCopy("merge-baseline"),
+    seen = join(TMP, "merge-baseline-layers.json");
+  writeFileSync(
+    join(scripts, "layer-1.ts"),
+    `import{readFileSync,writeFileSync}from"node:fs";writeFileSync(${JSON.stringify(seen)},JSON.stringify(readFileSync(0,"utf8").split("\\0").filter(Boolean)));\n`,
+  );
+  try {
+    writeFileSync(join(REPO, "shared.ts"), "export const shared = 1;\n");
+    git(REPO, "add", "shared.ts");
+    git(REPO, "commit", "-qm", "the reviewed bytes");
+    const reviewed = git(REPO, "rev-parse", "HEAD^{tree}").trim();
+    writeFileSync(join(REPO, "shared.ts"), "export const shared = 2;\n");
+    git(REPO, "commit", "-qam", "the trunk's change, merged in");
+    const baselineTree = git(REPO, "rev-parse", "HEAD^{tree}").trim();
+    // The local revert: equal to what the last review read.
+    writeFileSync(join(REPO, "shared.ts"), "export const shared = 1;\n");
+    const baselineFile = join(TMP, "merge-baseline.json");
+    writeFileSync(baselineFile, JSON.stringify({ [realpathSync(REPO)]: { tree: baselineTree } }));
+    const run = (withBaseline: boolean, tag: string) => {
+      const audit = join(TMP, `merge-baseline-audit-${tag}.ts`);
+      writeFileSync(
+        audit,
+        `process.stdout.write(process.argv[2]==="begin"?"RECEIPT=review\\n${withBaseline ? `REVIEW_BASELINE_FILE=${baselineFile}\\n` : ""}":"APPROVED=1\\n");\n`,
+      );
+      const checkLog = join(TMP, `merge-baseline-checks-${tag}.jsonl`),
+        checks = join(TMP, `merge-baseline-checks-${tag}.ts`);
+      writeFileSync(
+        checks,
+        `import{appendFileSync}from"node:fs";appendFileSync(${JSON.stringify(checkLog)},JSON.stringify(process.argv.slice(2))+"\\n");\n`,
+      );
+      const reviewLog = join(TMP, `merge-baseline-review-${tag}.json`),
+        reviewer = join(TMP, `merge-baseline-reviewer-${tag}.ts`);
+      writeFileSync(
+        reviewer,
+        `import {writeFileSync} from "node:fs";\nif (process.argv[2] === "--snapshot") process.stdout.write("current-tree\\n");\nelse {writeFileSync(${JSON.stringify(reviewLog)}, JSON.stringify({baseline:process.env.CODE_REVIEW_BASELINE_FILE ?? null})); process.stdout.write("NO_FINDINGS\\n");}\n`,
+      );
+      rmSync(seen, { force: true });
+      const r = runNode(
+        join(scripts, "validate.ts"),
+        ["--repo", REPO, "--phase", "review", "--base", "HEAD", "--since", reviewed],
+        {
+          env: {
+            ...process.env,
+            VALIDATE_AUDIT_DEDUPE: audit,
+            VALIDATE_AUTOMATED_CHECKS: checks,
+            VALIDATE_CODE_REVIEW: reviewer,
+          },
+        },
+      );
+      return {
+        r,
+        layers: existsSync(seen) ? (JSON.parse(readFileSync(seen, "utf8")) as string[]) : [],
+        checks: existsSync(checkLog)
+          ? readFileSync(checkLog, "utf8")
+              .trim()
+              .split("\n")
+              .map((l) => JSON.parse(l) as string[])
+          : [],
+        review: existsSync(reviewLog) ? JSON.parse(readFileSync(reviewLog, "utf8")) : null,
+      };
+    };
+    const without = run(false, "without");
+    assert.equal(without.r.status, 0, without.r.stdout + without.r.stderr);
+    assert.ok(!without.layers.includes("shared.ts"), "measured from the last review, the revert is invisible");
+    const withIt = run(true, "with");
+    assert.equal(withIt.r.status, 0, withIt.r.stdout + withIt.r.stderr);
+    assert.ok(withIt.layers.includes("shared.ts"), `the revert is checked: ${withIt.layers}`);
+    assert.deepEqual(
+      withIt.checks[0]?.slice(0, 2),
+      ["--session-base", baselineTree],
+      "the checks read from the baseline",
+    );
+    assert.deepEqual(withIt.review, { baseline: baselineFile }, "the reviewer is handed the baseline");
+    // A baseline file that cannot be read stops the round before any review call.
+    writeFileSync(baselineFile, "{not json");
+    const broken = run(true, "broken");
+    assert.notEqual(broken.r.status, 0);
+    assert.match(broken.r.stderr, /baseline .* could not be read — no review call was made/);
+    assert.equal(broken.review, null);
+  } finally {
+    git(REPO, "reset", "--hard", previousHead);
+    writeFileSync(join(REPO, "seed.txt"), oldSeed);
+  }
+});
+
+test("with a baseline, a file git could not merge is checked against the last review, and a resolution to the trunk's side is checked", () => {
+  // The reviewer diffs a fallback file from the last
+  // reviewed tree, and reads every difference from the baseline as the build's
+  // own; the checks and layers must read the same files.
+  const previousHead = git(REPO, "rev-parse", "HEAD").trim(),
+    oldSeed = readFileSync(join(REPO, "seed.txt"), "utf8");
+  const scripts = scriptsCopy("merge-fallback"),
+    seen = join(TMP, "merge-fallback-layers.json");
+  writeFileSync(
+    join(scripts, "layer-1.ts"),
+    `import{readFileSync,writeFileSync}from"node:fs";writeFileSync(${JSON.stringify(seen)},JSON.stringify(readFileSync(0,"utf8").split("\\0").filter(Boolean)));\n`,
+  );
+  try {
+    // The last review read the build's deletion of kept.ts.
+    git(REPO, "rm", "-q", "--cached", "seed.txt");
+    const prevTree = git(REPO, "write-tree").trim();
+    git(REPO, "reset", "-q");
+    // The baseline: git left the trunk's kept.ts (modify/delete) and conflict markers in theirs.ts.
+    writeFileSync(join(REPO, "kept.ts"), "export const kept = 2;\n");
+    writeFileSync(
+      join(REPO, "theirs.ts"),
+      "<<<<<<< ours\nexport const t = 1;\n=======\nexport const t = 2;\n>>>>>>> theirs\n",
+    );
+    git(REPO, "add", "kept.ts", "theirs.ts");
+    const baselineTree = git(REPO, "write-tree").trim();
+    // Now: kept.ts kept as the trunk had it, theirs.ts resolved to the trunk's side, committed.
+    writeFileSync(join(REPO, "theirs.ts"), "export const t = 2;\n");
+    git(REPO, "add", "theirs.ts");
+    git(REPO, "commit", "-qm", "merge resolved");
+    const baselineFile = join(TMP, "merge-fallback.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ [realpathSync(REPO)]: { tree: baselineTree, prevTree, fallback: ["kept.ts"] } }),
+    );
+    const audit = join(TMP, "merge-fallback-audit.ts");
+    writeFileSync(
+      audit,
+      `process.stdout.write(process.argv[2]==="begin"?"RECEIPT=review\\nREVIEW_BASELINE_FILE=${baselineFile}\\n":"APPROVED=1\\n");\n`,
+    );
+    const checkLog = join(TMP, "merge-fallback-checks.jsonl"),
+      checks = join(TMP, "merge-fallback-checks.ts");
+    writeFileSync(
+      checks,
+      `import{appendFileSync,readFileSync}from"node:fs";const a=process.argv.slice(2);const i=a.indexOf("--paths-file");appendFileSync(${JSON.stringify(checkLog)},JSON.stringify({args:a,paths:i>=0?readFileSync(a[i+1],"utf8").split("\\0").filter(Boolean):null})+"\\n");\n`,
+    );
+    const reviewer = join(TMP, "merge-fallback-reviewer.ts");
+    writeFileSync(
+      reviewer,
+      `if (process.argv[2] === "--snapshot") process.stdout.write("current-tree\\n"); else process.stdout.write("NO_FINDINGS\\n");\n`,
+    );
+    const r = runNode(
+      join(scripts, "validate.ts"),
+      ["--repo", REPO, "--phase", "review", "--base", "HEAD", "--since", prevTree],
+      {
+        env: {
+          ...process.env,
+          VALIDATE_AUDIT_DEDUPE: audit,
+          VALIDATE_AUTOMATED_CHECKS: checks,
+          VALIDATE_CODE_REVIEW: reviewer,
+        },
+      },
+    );
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const layers = JSON.parse(readFileSync(seen, "utf8")) as string[];
+    assert.ok(layers.includes("kept.ts"), `the fallback file is checked against the last review: ${layers}`);
+    assert.ok(layers.includes("theirs.ts"), `the resolution to the trunk's side is checked: ${layers}`);
+    const runs = readFileSync(checkLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { args: string[]; paths: string[] | null });
+    assert.ok(
+      runs.some((x) => x.args[1] === prevTree && JSON.stringify(x.paths) === JSON.stringify(["kept.ts"])),
+      `a second check pass reads the fallback file from the last review: ${JSON.stringify(runs)}`,
+    );
+  } finally {
+    git(REPO, "reset", "--hard", previousHead);
+    writeFileSync(join(REPO, "seed.txt"), oldSeed);
+    rmSync(join(REPO, "kept.ts"), { force: true });
+    rmSync(join(REPO, "theirs.ts"), { force: true });
+  }
+});
+
+test("with a baseline, a round whose tree equals the last review's still runs the layers, and a fallback file unchanged since that review is not selected", () => {
+  // A resolution back to the reviewed bytes leaves the
+  // tree equal to --since, yet the reviewer reads it against the baseline.
+  const previousHead = git(REPO, "rev-parse", "HEAD").trim(),
+    oldSeed = readFileSync(join(REPO, "seed.txt"), "utf8");
+  const scripts = scriptsCopy("merge-same-tree"),
+    seen = join(TMP, "merge-same-tree-layers.json");
+  writeFileSync(
+    join(scripts, "layer-1.ts"),
+    `import{readFileSync,writeFileSync}from"node:fs";writeFileSync(${JSON.stringify(seen)},JSON.stringify(readFileSync(0,"utf8").split("\\0").filter(Boolean)));\n`,
+  );
+  try {
+    writeFileSync(join(REPO, "shared.ts"), "export const shared = 1;\n");
+    git(REPO, "add", "shared.ts");
+    git(REPO, "commit", "-qm", "the reviewed bytes");
+    const prevTree = git(REPO, "rev-parse", "HEAD^{tree}").trim();
+    // The baseline: the trunk's shared.ts, and gone.ts, which the review had deleted and git left in.
+    writeFileSync(join(REPO, "shared.ts"), "export const shared = 2;\n");
+    writeFileSync(join(REPO, "gone.ts"), "export const gone = 1;\n");
+    git(REPO, "add", "shared.ts", "gone.ts");
+    const baselineTree = git(REPO, "write-tree").trim();
+    git(REPO, "reset", "-q");
+    rmSync(join(REPO, "gone.ts"));
+    writeFileSync(join(REPO, "shared.ts"), "export const shared = 1;\n");
+    const baselineFile = join(TMP, "merge-same-tree.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ [realpathSync(REPO)]: { tree: baselineTree, prevTree, fallback: ["gone.ts"] } }),
+    );
+    const audit = join(TMP, "merge-same-tree-audit.ts");
+    writeFileSync(
+      audit,
+      `process.stdout.write(process.argv[2]==="begin"?"RECEIPT=review\\nREVIEW_BASELINE_FILE=${baselineFile}\\n":"APPROVED=1\\n");\n`,
+    );
+    const checks = join(TMP, "merge-same-tree-checks.ts");
+    writeFileSync(checks, "\n");
+    const reviewer = join(TMP, "merge-same-tree-reviewer.ts");
+    writeFileSync(
+      reviewer,
+      `if (process.argv[2] === "--snapshot") process.stdout.write(${JSON.stringify(`${prevTree}\n`)}); else process.stdout.write("NO_FINDINGS\\n");\n`,
+    );
+    const r = runNode(
+      join(scripts, "validate.ts"),
+      ["--repo", REPO, "--phase", "review", "--base", "HEAD", "--since", prevTree],
+      {
+        env: {
+          ...process.env,
+          VALIDATE_AUDIT_DEDUPE: audit,
+          VALIDATE_AUTOMATED_CHECKS: checks,
+          VALIDATE_CODE_REVIEW: reviewer,
+        },
+      },
+    );
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(existsSync(seen), `the layers ran: ${r.stdout}${r.stderr}`);
+    const layers = JSON.parse(readFileSync(seen, "utf8")) as string[];
+    assert.ok(layers.includes("shared.ts"), `${layers}`);
+    assert.ok(!layers.includes("gone.ts"), `a fallback file unchanged since the review is not selected: ${layers}`);
+    assert.match(r.stdout, /^NEED_E2E=1$/m);
+  } finally {
+    git(REPO, "reset", "--hard", previousHead);
+    writeFileSync(join(REPO, "seed.txt"), oldSeed);
+    rmSync(join(REPO, "gone.ts"), { force: true });
+  }
+});
+
+test("with a baseline, a fallback file the build moved elsewhere is still selected at its old path", () => {
+  // Git's rename detection reported only the new path.
+  const previousHead = git(REPO, "rev-parse", "HEAD").trim(),
+    oldSeed = readFileSync(join(REPO, "seed.txt"), "utf8");
+  const scripts = scriptsCopy("merge-rename"),
+    seen = join(TMP, "merge-rename-layers.json");
+  writeFileSync(
+    join(scripts, "layer-1.ts"),
+    `import{readFileSync,writeFileSync}from"node:fs";writeFileSync(${JSON.stringify(seen)},JSON.stringify(readFileSync(0,"utf8").split("\\0").filter(Boolean)));\n`,
+  );
+  const body = Array.from({ length: 20 }, (_, i) => `export const v${i} = ${i};\n`).join("");
+  try {
+    mkdirSync(join(REPO, "olddir"), { recursive: true });
+    writeFileSync(join(REPO, "olddir/dep.ts"), body);
+    git(REPO, "add", "olddir/dep.ts");
+    git(REPO, "commit", "-qm", "the reviewed file");
+    const prevTree = git(REPO, "rev-parse", "HEAD^{tree}").trim();
+    const baselineTree = prevTree;
+    // The build moves it to a new folder, committed, so git sees a rename.
+    mkdirSync(join(REPO, "newdir"), { recursive: true });
+    git(REPO, "mv", "olddir/dep.ts", "newdir/dep.ts");
+    git(REPO, "commit", "-qm", "moved");
+    const baselineFile = join(TMP, "merge-rename.json");
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({ [realpathSync(REPO)]: { tree: baselineTree, prevTree, fallback: ["olddir/dep.ts"] } }),
+    );
+    const audit = join(TMP, "merge-rename-audit.ts");
+    writeFileSync(
+      audit,
+      `process.stdout.write(process.argv[2]==="begin"?"RECEIPT=review\\nREVIEW_BASELINE_FILE=${baselineFile}\\n":"APPROVED=1\\n");\n`,
+    );
+    const checks = join(TMP, "merge-rename-checks.ts");
+    writeFileSync(checks, "\n");
+    const reviewer = join(TMP, "merge-rename-reviewer.ts");
+    writeFileSync(
+      reviewer,
+      `if (process.argv[2] === "--snapshot") process.stdout.write("current-tree\\n"); else process.stdout.write("NO_FINDINGS\\n");\n`,
+    );
+    const r = runNode(
+      join(scripts, "validate.ts"),
+      ["--repo", REPO, "--phase", "review", "--base", "HEAD", "--since", prevTree],
+      {
+        env: {
+          ...process.env,
+          VALIDATE_AUDIT_DEDUPE: audit,
+          VALIDATE_AUTOMATED_CHECKS: checks,
+          VALIDATE_CODE_REVIEW: reviewer,
+        },
+      },
+    );
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const layers = JSON.parse(readFileSync(seen, "utf8")) as string[];
+    assert.ok(layers.includes("olddir/dep.ts"), `the moved fallback file's old path is selected: ${layers}`);
+    assert.ok(layers.includes("newdir/dep.ts"), `${layers}`);
+  } finally {
+    git(REPO, "reset", "--hard", previousHead);
+    writeFileSync(join(REPO, "seed.txt"), oldSeed);
+    rmSync(join(REPO, "olddir"), { recursive: true, force: true });
+    rmSync(join(REPO, "newdir"), { recursive: true, force: true });
+  }
+});
+
+// Phase 4.6 listed the targets qa-targets.ts prints without email, and sent
+// every one of them to screenshots, though an email is checked on a delivered
+// copy.
+test("phase 4.6 names every target type qa-targets.ts prints, and email's own check", () => {
+  const source = readFileSync(join(SKILLS_DIR, "qa/scripts/qa-targets.ts"), "utf8");
+  const printed = [...(/WEB_TYPES = new Set\(\[([^\]]+)\]/.exec(source)?.[1] ?? "").matchAll(/"([a-z-]+)"/g)].map(
+    (m) => m[1] ?? "",
+  );
+  assert.ok(printed.includes("email") && printed.includes("astro"), `types read from qa-targets.ts: ${printed}`);
+  const skill = readFileSync(join(SKILLS_DIR, "implement/SKILL.md"), "utf8");
+  const phase = skill.slice(skill.indexOf("## Phase 4.6"), skill.indexOf("## Phase 4.7"));
+  const missing = printed.filter((t) => !phase.includes(`\`${t}\``));
+  assert.deepEqual(missing, [], "target types phase 4.6 leaves out");
+  assert.match(
+    phase,
+    /For an\s+`email` target that is \[\/qa § step-5c-email\]\(\.\.\/qa\/SKILL\.md#step-5c-email\):\s+the user checks a delivered test copy/,
+    "phase 4.6 sends an email to its own /qa step",
+  );
+  assert.match(
+    phase,
+    /For a web target, "fully"\s+means all of it: `\/qa`'s own `impeccable-detect\.ts`/,
+    "screenshots are for web targets only",
+  );
+  assert.doesNotMatch(skill, /found no web target|a web target has no/, "a gate over every target says so");
 });

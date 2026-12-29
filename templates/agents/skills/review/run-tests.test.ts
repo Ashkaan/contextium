@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
 
 const RUNNER = path.join(path.dirname(fileURLToPath(import.meta.url)), "run-tests.ts");
 const TMP = mkdtempSync(path.join(os.tmpdir(), "review-run-tests-"));
@@ -22,7 +23,7 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 function run(dir: string): { rc: number | null; out: string } {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", RUNNER, dir], {
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: r.stdout + r.stderr };
 }

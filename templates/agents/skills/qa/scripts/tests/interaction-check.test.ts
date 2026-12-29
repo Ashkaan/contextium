@@ -37,7 +37,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { qaPlaywrightNodeModules } from "../lib.ts";
+import { qaPlaywrightNodeModules, qaSightStampPath } from "../lib.ts";
+import { waitUntil } from "../../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT_DIR = join(HERE, "..");
@@ -46,11 +47,15 @@ const MARK = join(SCRIPT_DIR, "mark-qa-done.ts");
 const CODE_REVIEW = join(SCRIPT_DIR, "../../review/code-review.ts");
 const SITE = join(HERE, "fixtures", "interaction-site");
 
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
+const TMP = mkdtempSync(join(tmpdir(), "ic-test-"));
+process.env.TMPDIR = TMP;
+
 process.env.QA_NO_INSTALL = "1";
 const SKIP = qaPlaywrightNodeModules() === undefined ? "no Playwright with an installed chromium" : false;
 if (SKIP) process.stdout.write("interaction-check.test.ts: SKIP — no Playwright with an installed chromium\n");
 
-const TMP = mkdtempSync(join(tmpdir(), "interaction-check-test-"));
 const BIN = join(TMP, "bin");
 mkdirSync(BIN);
 writeFileSync(
@@ -125,10 +130,27 @@ test("no --url → 2 with usage", async () => {
 });
 test("blank --pages → 2", async () =>
   assert.equal((await run(SCRIPT, ["--url", "http://127.0.0.1:1", "--pages", "  "])).rc, 2));
+// A tab- or newline-only list is blank too: it used to pass, split to zero
+// routes, exit 0 and stamp the tree with no button pressed.
+test("tab-and-newline-only --pages → 2 with usage", async () => {
+  const r = await run(SCRIPT, ["--url", "http://127.0.0.1:1", "--pages", "\t\n"]);
+  assert.equal(r.rc, 2, r.out);
+  assert.match(r.out, /usage: interaction-check\.ts/);
+});
 test("unknown flag → 2", async () => {
   const r = await run(SCRIPT, ["--url", "http://127.0.0.1:1", "--pages", "/", "--bogus", "1"]);
   assert.equal(r.rc, 2);
   assert.match(r.out, /interaction-check: unknown flag: --bogus/);
+});
+test("a malformed --expect-status → 2, naming the entry", async () => {
+  const r = await run(SCRIPT, ["--url", "http://127.0.0.1:1", "--pages", "/", "--expect-status", "/x=301"]);
+  assert.equal(r.rc, 2);
+  assert.match(r.out, /interaction-check: --expect-status: \/x=301 is not <route>=<4xx or 5xx code>/);
+});
+test("a bare --expect-status at the end → 2, never an empty allowance", async () => {
+  const r = await run(SCRIPT, ["--url", "http://127.0.0.1:1", "--pages", "/", "--expect-status"]);
+  assert.equal(r.rc, 2);
+  assert.match(r.out, /interaction-check: --expect-status needs a value/);
 });
 test("--auth-op-item unresolved → 2", async () => {
   const r = await run(SCRIPT, ["--url", "http://127.0.0.1:1", "--pages", "/", "--auth-op-item", "item1"], {
@@ -224,14 +246,13 @@ describe("interaction-check.ts with a browser", { skip: SKIP }, () => {
       stdio: ["ignore", "ignore", log],
     });
     closeSync(log);
-    for (let i = 0; i < 50; i++) {
+    await waitUntil(async () => {
       try {
-        if ((await fetch(`${base()}/good/`)).ok) break;
+        return (await fetch(`${base()}/good/`)).ok;
       } catch {
-        // not up yet
+        return false; // not up yet
       }
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    }, "the fixture server");
   });
   after(() => server?.kill());
 
@@ -298,12 +319,47 @@ describe("interaction-check.ts with a browser", { skip: SKIP }, () => {
     test("refused before the check", async () =>
       assert.equal((await run(MARK, ["--tree", TREE, APP], { QA_DONE_DIR: DONE })).rc, 3));
     test("the check passed and stamped", async () => {
-      const r = await run(SCRIPT, ["--url", base(), "--pages", "/good/", "--repo", APP], { QA_DONE_DIR: DONE });
+      // An inherited CODEX_REVIEW_REPO naming another repo must not decide the
+      // tree: the stamp is keyed on APP's own tree.
+      const elsewhere = join(TMP, "elsewhere");
+      mkdirSync(elsewhere);
+      execFileSync("git", ["-C", elsewhere, "init", "-q"]);
+      execFileSync("git", [
+        "-C",
+        elsewhere,
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+      ]);
+      const r = await run(SCRIPT, ["--url", base(), "--pages", "/good/", "--repo", APP], {
+        QA_DONE_DIR: DONE,
+        CODEX_REVIEW_REPO: elsewhere,
+      });
       assert.equal(r.rc, 0, r.out);
       assert.match(r.out, new RegExp(`^interaction: stamped interaction-app-[0-9]+-${TREE}$`, "m"));
     });
-    test("marked after the check", async () =>
-      assert.equal((await run(MARK, ["--tree", TREE, APP], { QA_DONE_DIR: DONE })).rc, 0));
+    test("marked after the check", async () => {
+      // The marker also needs the sighted review,
+      // tested in sight-check.test.ts; this case lays its record down.
+      const saved = process.env.QA_DONE_DIR;
+      process.env.QA_DONE_DIR = DONE;
+      try {
+        writeFileSync(
+          qaSightStampPath(APP, TREE),
+          JSON.stringify({ tree: TREE, shots: ["good-1440.png"], manifest: "/runs/x/manifest.json", rows: [] }),
+        );
+      } finally {
+        if (saved === undefined) delete process.env.QA_DONE_DIR;
+        else process.env.QA_DONE_DIR = saved;
+      }
+      assert.equal((await run(MARK, ["--tree", TREE, APP], { QA_DONE_DIR: DONE })).rc, 0);
+    });
     test("an edit after the check needs the check again", async () => {
       appendFileSync(join(APP, "index.html"), "change\n");
       const tree2 = snapshot();

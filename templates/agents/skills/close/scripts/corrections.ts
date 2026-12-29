@@ -110,7 +110,7 @@ import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 import { redactSecrets } from "../../../packages/redact-secrets/redact-secrets.ts";
 import { currentThread, legacyViews, loadSqlite, mainTables, t3Database } from "./t3-db.ts";
 import { isFile } from "./trunk.ts";
-import { isCalendarDay } from "../../../packages/calendar-day/calendar-day.ts";
+import { isCalendarDay, isInstant } from "../../../packages/calendar-day/calendar-day.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const TRANSCRIPTS = join(SCRIPT_DIR, "transcripts.ts");
@@ -363,7 +363,7 @@ function windowMode(db: DatabaseSync, arg1: string, arg2: string): void {
   const threads = new Map<string, Thread>();
   for (const entry of said(db, null)) {
     const at = new Date(String(entry.created_at));
-    if (Number.isNaN(at.getTime())) continue;
+    if (!isInstant(String(entry.created_at))) continue;
     const iso = at.toISOString();
     if (iso < since || iso >= until) continue;
 

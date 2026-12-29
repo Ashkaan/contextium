@@ -28,18 +28,25 @@
 //        capable shape, so the README says why
 //
 // WHAT IT SCANS. With no path arguments: the integration READMEs changed in this
-// worktree, staged or not, plus untracked ones — land.ts calls it BEFORE its
-// `git add -A`. "Changed" is measured from HEAD, or with `--since <ref>` from
+// worktree, staged or not, plus untracked ones, and the README of every folder
+// whose top-level non-test .ts changed (an added, removed or renamed client
+// breaks (e) in a README nobody edited). land.ts calls it with `--since` the
+// trunk after its commit and trunk merge; /implement-audit's automated checks
+// call it with `--changed` before review. "Changed" is measured from HEAD, or with `--since <ref>` from
 // where this branch left <ref>: a README the session already COMMITTED differs
 // from nothing at HEAD. Paths no longer on disk are skipped — deleting an
 // integration arrives here as a deleted README. `--all` reads every
 // integrations/*/README.md; explicit paths read exactly those files.
+// `--changed <path>...` takes a change list the caller already made (a review
+// whose base may be a tree, not a ref) and checks the README each path owes,
+// by the same rule as the default scan.
 //
 // Usage:
 //   check-integration-manifest.ts                  READMEs changed since HEAD
 //   check-integration-manifest.ts --since <ref>    …since this branch left <ref>
 //   check-integration-manifest.ts --all            every integrations/*/README.md
 //   check-integration-manifest.ts <readme>...      those files
+//   check-integration-manifest.ts --changed <path>...  READMEs those changed paths owe
 //
 // Env (tests only):
 //   INTEGRATION_MANIFEST_CREDS  path to credentials.ts (default: the repo's)
@@ -54,6 +61,7 @@
 // peers:
 //   integrations/README.md § Manifest             (the schema this enforces)
 //   .agents/skills/close/scripts/land.ts          (the gate that calls it)
+//   .agents/skills/implement-audit/scripts/run-automated-checks.ts (calls it before review)
 //
 // Exit: 0 clean · 1 one or more violations, or credentials.ts unreadable when
 //       a manifest needs it · 2 caller error
@@ -117,6 +125,17 @@ function isManifestPath(p: string): boolean {
   return /(^|\/)integrations\/[^/]+\/README\.md$/.test(p);
 }
 
+/** The README a changed path owes a check: the path itself when it is one, or
+ *  its folder's README when it is a non-test `.ts` directly in an integration
+ *  folder — the files part (e) counts, so adding, removing or renaming one
+ *  can break a README nobody edited. Null for anything else. */
+function manifestFor(p: string): string | null {
+  if (isManifestPath(p)) return p;
+  const m = /^((?:.*\/)?integrations\/[^/]+)\/[^/]+\.ts$/.exec(p);
+  if (m === null || p.endsWith(".test.ts")) return null;
+  return `${m[1]}/README.md`;
+}
+
 function git(args: string[], inheritStderr = false) {
   return spawnSync("git", args, {
     encoding: "utf8",
@@ -152,7 +171,7 @@ interface Scan {
 }
 
 function collect(args: string[], scan: Scan): void {
-  let mode: "changed" | "all" | "paths" = "changed";
+  let mode: "changed" | "all" | "paths" | "list" = "changed";
   let since = "";
   const first = args[0] ?? "";
   if (first === "--all") {
@@ -162,6 +181,9 @@ function collect(args: string[], scan: Scan): void {
     if (!args[1]) throw new Exit(2, "check-integration-manifest: --since needs a ref");
     since = args[1];
     if (args.length !== 2) throw new Exit(2, "check-integration-manifest: --since takes no paths");
+  } else if (first === "--changed") {
+    if (args.length < 2) throw new Exit(2, "check-integration-manifest: --changed needs at least one path");
+    mode = "list";
   } else if (first.startsWith("-")) {
     throw new Exit(2, `check-integration-manifest: unknown option ${first}`);
   } else if (first !== "") {
@@ -171,6 +193,13 @@ function collect(args: string[], scan: Scan): void {
   if (mode === "paths") {
     scan.repoRoot = gitTop() ?? scriptRoot();
     scan.targets.push(...args);
+    return;
+  }
+  if (mode === "list") {
+    // The paths are repo-relative, as git lists them.
+    scan.repoRoot = gitTop() ?? scriptRoot();
+    process.chdir(scan.repoRoot);
+    addOwed(args.slice(1), scan);
     return;
   }
   if (mode === "all") {
@@ -209,11 +238,17 @@ function collect(args: string[], scan: Scan): void {
   if (others.status !== 0) {
     throw new Exit(2, `check-integration-manifest: git ls-files failed: ${others.stderr.replace(/\n+$/, "")}`);
   }
+  addOwed(`${diff.stdout}${others.stdout}`.split("\0"), scan);
+}
+
+/** Each README the changed paths owe, once, skipping one no longer on disk. */
+function addOwed(paths: string[], scan: Scan): void {
   const seen = new Set<string>();
-  for (const p of `${diff.stdout}${others.stdout}`.split("\0")) {
-    if (p === "" || !isManifestPath(p) || !isFile(p) || seen.has(p)) continue;
-    seen.add(p);
-    scan.targets.push(p);
+  for (const p of paths) {
+    const readme = p === "" ? null : manifestFor(p);
+    if (readme === null || !isFile(readme) || seen.has(readme)) continue;
+    seen.add(readme);
+    scan.targets.push(readme);
   }
 }
 

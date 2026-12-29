@@ -6,10 +6,10 @@
 //   1. STALE   — active/blocked/monitor project with no journal mention in the
 //                last N days (default 14). Optional; fire when the user asks
 //                "anything I'm forgetting?".
-//   2. EXPIRED — monitor project whose `monitoring-until:` date has already
+//   2. EXPIRED — verification window whose `monitoring-until:` date has already
 //                passed. Fires on every blank-mode /project via
 //                `step-0.5-render-index`.
-//   3. OVERDUE — a dated check on one row of an active or blocked project,
+//   3. OVERDUE — a dated check on one row of an Active or Blocked project,
 //                `blocked: <date> …` in its ROADMAP.md, whose date has passed.
 //                Runs with EXPIRED, under --expired-only too.
 //
@@ -26,8 +26,8 @@
 // its earliest watch. A dated check on a project that also has ready or
 // waiting rows is in no window at all: such a check can pass while its project
 // reads active, and what it was waiting for sits unseen until someone asks. So
-// triage shows every project's overdue checks, one line each. A monitor project's rows are
-// left to EXPIRED, which already lapses on the earliest of them.
+// triage shows every project's overdue checks, one line each. Verification-only projects
+// show their earliest window under EXPIRED.
 //
 // Deterministic — filesystem + frontmatter + ROADMAP tables + journal grep, no AI.
 //
@@ -72,7 +72,7 @@ import { type Dirent, readdirSync, readFileSync, realpathSync, statSync } from "
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
-import { listRows, watchDate } from "../../close/scripts/roadmap.ts";
+import { datedCheck, listRows, summarizeRows } from "../../close/scripts/roadmap.ts";
 import { isCalendarDay } from "../../../packages/calendar-day/calendar-day.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -186,38 +186,33 @@ function scanFrontmatter(): Row[] {
   return rows;
 }
 
-/**
- * OVERDUE lines for `dir`'s ROADMAP.md: each row whose Status is a dated check
- * (roadmap.ts watchDate, the one watch rule; `blocked: until` is a release, not
- * a check) dated before `today`. Rows come through listRows, the one table
- * parser, in-process. A table that does not parse is said on stderr and
- * skipped: the close refuses such a table, so none is expected.
- */
-function overdueChecks(dir: string, ref: string, today: string, todayEpoch: number): string[] {
+/** Read once for the project label and the row-level overdue checks. */
+function checkRows(dir: string, ref: string): ReturnType<typeof listRows> | undefined {
   const file = `${dir}/ROADMAP.md`;
   try {
     statSync(file);
   } catch {
-    return [];
+    return undefined;
   }
   const r = listRows(file, undefined, { projectsRoot: null });
   if (!r.ok) {
     process.stderr.write(`check-staleness: ${ref}: ROADMAP.md does not parse: ${r.messages.join("; ")}\n`);
-    return [];
+    return undefined;
   }
+  return r;
+}
+
+function overdueChecks(rows: string[][], ref: string, today: string, todayEpoch: number): string[] {
   const out: string[] = [];
-  for (const [id = "", status = ""] of r.rows) {
-    const due = watchDate(status);
-    if (due === "" || due >= today) continue;
-    const dueEpoch = dayEpoch(due);
+  // Rounded, as the window count below is: a day either side of a clock change is 23 or 25 hours.
+  for (const [id = "", status = ""] of rows) {
+    const check = datedCheck(status);
+    if (!check || check.date >= today) continue;
+    const dueEpoch = dayEpoch(check.date);
     if (dueEpoch === null) continue;
-    // The words after the date, without the dash or colon some rows put first.
-    const what = status
-      .replace(/^blocked:[ \t]*/i, "")
-      .slice(due.length)
-      .replace(/^[\s—–:-]+/, "")
-      .trim();
-    out.push(`OVERDUE:${ref}:${id}:watch=${due}:days-overdue=${Math.trunc((todayEpoch - dueEpoch) / 86400)}:${what}\n`);
+    out.push(
+      `OVERDUE:${ref}:${id}:watch=${check.date}:days-overdue=${Math.trunc((todayEpoch - dueEpoch + 43200) / 86400)}:${check.what}\n`,
+    );
   }
   return out;
 }
@@ -278,9 +273,12 @@ async function main(): Promise<void> {
     const slug = dir.slice(dir.lastIndexOf("/") + 1).replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2}_/, "");
     const parent = dir.slice(0, dir.lastIndexOf("/"));
     const domain = parent.slice(parent.lastIndexOf("/") + 1);
+    const ref = `${domain}/${slug}`;
+    const roadmap = checkRows(dir, ref);
+    const progress = roadmap && summarizeRows(roadmap);
 
-    // --- EXPIRED (monitor only) ---
-    if (status === "monitor") {
+    // Verification-only windows and legacy entries with no readable roadmap.
+    if (status === "monitor" && (progress === undefined || progress.verificationOnly)) {
       // Value shapes in the wild: a bare date; `2026-01-05 — trailing prose`; and
       // `"2026-01-27 — prose containing colons and quotes"`. Take the leading ISO
       // date and ignore the rest.
@@ -290,17 +288,14 @@ async function main(): Promise<void> {
       const untilEpoch = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(untilDate) ? dayEpoch(untilDate) : null;
 
       if (untilEpoch === null) {
-        process.stdout.write(`NOWINDOW:${domain}/${slug}\n`);
+        process.stdout.write(`NOWINDOW:${ref}\n`);
       } else if (untilDate < TODAY) {
         process.stdout.write(
-          `EXPIRED:${domain}/${slug}:monitoring-until=${untilDate}:days-overdue=${Math.trunc((TODAY_EPOCH - untilEpoch + 43200) / 86400)}\n`,
+          `EXPIRED:${ref}:monitoring-until=${untilDate}:days-overdue=${Math.trunc((TODAY_EPOCH - untilEpoch + 43200) / 86400)}\n`,
         );
       }
-    }
-
-    // --- OVERDUE (active/blocked) ---
-    if (status === "active" || status === "blocked") {
-      for (const line of overdueChecks(dir, `${domain}/${slug}`, TODAY, TODAY_EPOCH)) process.stdout.write(line);
+    } else if (roadmap) {
+      for (const line of overdueChecks(roadmap.rows, ref, TODAY, TODAY_EPOCH)) process.stdout.write(line);
     }
 
     if (!RUN_STALE) continue;

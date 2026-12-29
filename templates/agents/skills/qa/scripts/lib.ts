@@ -23,11 +23,12 @@
 // 1Password item the caller names (read with the `op` CLI), and are handed back
 // to the caller as values: never written to the environment, never put on argv.
 
-import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { type SpawnSyncOptions, spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -148,9 +149,16 @@ function isFile(p: string): boolean {
   }
 }
 
-/** A child's stdout, or "" when it could not be run. Stderr is discarded. */
-function capture(cmd: string, args: string[], input?: string): { out: string; ok: boolean } {
-  const r = spawnSync(cmd, args, { encoding: "utf8", input, stdio: ["pipe", "pipe", "ignore"] });
+/** How long one `op` call may take, sign-in prompt included; OP_CLI_TIMEOUT_MS overrides. */
+const OP_CLI_TIMEOUT_MS = Number(process.env.OP_CLI_TIMEOUT_MS) || 120_000;
+
+/** The options a `capture` caller may add: a time limit and the signal that ends it. */
+type OpLimit = Pick<SpawnSyncOptions, "timeout" | "killSignal">;
+
+/** A child's stdout, or "" when it could not be run (or was killed at a
+ *  `timeout` in `opts`). Stderr is discarded. */
+function capture(cmd: string, args: string[], opts: OpLimit = {}): { out: string; ok: boolean } {
+  const r = spawnSync(cmd, args, { encoding: "utf8", stdio: ["pipe", "pipe", "ignore"], ...opts });
   if (r.error) return { out: "", ok: false };
   return { out: r.stdout ?? "", ok: r.status === 0 };
 }
@@ -167,11 +175,12 @@ export function qaRepoSlug(repo: string): string {
 }
 
 /**
- * Map a route to a filesystem-safe, collision-free token. Strips the leading
+ * Map a route to a filesystem-safe, readable token. Strips the leading
  * slash, replaces every non [A-Za-z0-9-] char (including the query `?`, `=`,
  * `&`, and path `/`) with `_`, collapses repeats, trims edge `_`, caps at 60
- * chars, and maps the empty/root route to `index`. Distinct routes (incl.
- * distinct query strings) produce distinct names.
+ * chars, and maps the empty/root route to `index`. It is NOT collision-free:
+ * `/` and `/index` both give `index`, `/a/b` and `/a_b` both `a_b`. A file
+ * name is `qaShotSlug`, which adds a hash of the raw route.
  */
 export function qaSlugRoute(route: string): string {
   // Byte-wise, as `tr -c` was: a multi-byte character becomes one `_` per byte
@@ -185,14 +194,35 @@ export function qaSlugRoute(route: string): string {
 }
 
 /**
+ * The name every shot a run takes carries: a page still
+ * (`<this>-<width>.png`), a tall page's parts (`<this>-<width>-part<n>.png`),
+ * a motion frame (`motion/<this>-<width>-t<NNNN>.png`) and a deck slide
+ * (`deck-<this>-<WxH>-<NNN>.png`). It is `qaSlugRoute(route)`, a dash, and the
+ * first 12 hex digits of the SHA-256 of the raw route string. The slug alone
+ * maps `/` and `/index` (and `/a/b` and `/a_b`) to one name, so one page's
+ * shot would overwrite the other's and never be seen;
+ * the hash of the unslugged route keeps them apart. Two routes share a name
+ * only if their slugs match AND the first 48 bits of their hashes do, about
+ * one chance in 2.8 × 10^14 per pair. screenshot.ts and `deck-phone-fit.ts
+ * decks` name shots with it and `sight-check.ts stamp` looks for slides by it,
+ * so they can never disagree. Twelve digits, not six: six let two crafted
+ * routes (`/deck~a~b/c.d/e.f/g`, `/deck.a_b_c/d~e.f_g`) share a name.
+ */
+export function qaShotSlug(route: string): string {
+  return `${qaSlugRoute(route)}-${createHash("sha256").update(route).digest("hex").slice(0, 12)}`;
+}
+
+/**
  * Resolve the page list. Precedence: explicit CLI args > the discovered/default
  * set > the root `/`. Each argument is a single space-separated string; the
  * result is space-separated. Never resolves to empty ("0 pages → default,
  * never screenshot nothing").
  */
 export function qaResolvePages(explicit: string, fromDefault: string): string {
-  if (explicit.replaceAll(" ", "") !== "") return explicit;
-  if (fromDefault.replaceAll(" ", "") !== "") return fromDefault;
+  // Any whitespace, not only spaces: a tab- or newline-only list split to zero
+  // routes and shot nothing.
+  if (explicit.trim() !== "") return explicit;
+  if (fromDefault.trim() !== "") return fromDefault;
   return "/";
 }
 
@@ -414,13 +444,16 @@ export async function qaResolveCfAccess(
   // A 1Password service account must name the vault, so look up which vault
   // holds this item rather than naming one.
   let vault = "";
-  const list = readJsonText(capture("op", ["item", "list", "--format", "json"]).out);
+  // Each op call is time-limited, so a hung one reads as "no pair" instead of
+  // holding the run.
+  const limit: OpLimit = { timeout: OP_CLI_TIMEOUT_MS, killSignal: "SIGKILL" };
+  const list = readJsonText(capture("op", ["item", "list", "--format", "json"], limit).out);
   if (Array.isArray(list)) {
     const hit = list.find((x): x is Record<string, unknown> => isRecord(x) && (x.id === item || x.title === item));
     if (hit && isRecord(hit.vault) && hit.vault.id !== undefined && hit.vault.id !== null) vault = String(hit.vault.id);
   }
   const field = (f: string) =>
-    capture("op", ["item", "get", item, "--vault", vault, "--fields", f, "--reveal"]).out.replace(/\n+$/, "");
+    capture("op", ["item", "get", item, "--vault", vault, "--fields", f, "--reveal"], limit).out.replace(/\n+$/, "");
   const id = field(idField);
   const secret = field(secretField);
   return id !== "" && secret !== "" ? { id, secret } : undefined;
@@ -579,6 +612,68 @@ export async function qaSignAccess(
     await page
       .context()
       .addCookies([{ name: "CF_Authorization", value: jwt, url: origin, httpOnly: true, sameSite: "Lax" }]);
+}
+
+/**
+ * The routes a page answers an error status for by design, from
+ * `--expect-status "<route>=<code> ..."`: an app's not-found screen draws in
+ * its own frame at an address no page owns and answers 404, so the status
+ * gates of screenshot.ts and interaction-check.ts take that code from that
+ * route, and only from it. Codes are 400–599: a 2xx needs no word, and a 3xx is
+ * a redirect, not a page. A malformed entry throws, never ignored.
+ */
+export function qaExpectedStatuses(spec: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const entry of spec.split(/\s+/).filter(Boolean)) {
+    // A path on this site: one leading "/" and no backslash, since a URL reads "//" or "/\\" as another host.
+    const m = /^(\/(?![/\\])[^\s\\]*)=([45]\d\d)$/.exec(entry);
+    if (!m || new URL(m[1] as string, "http://qa.invalid/").origin !== "http://qa.invalid")
+      throw new Error(`--expect-status: ${entry} is not <route>=<4xx or 5xx code>`);
+    out.set(m[1] as string, Number(m[2]));
+  }
+  return out;
+}
+
+/**
+ * The URL /qa loads a route at, one rule for every script that loads pages, so
+ * screenshot.ts, a11y.ts and interaction-check.ts cannot each join them their own way: a whole or scheme-relative URL
+ * is resolved on the base as it is; any other route goes under the base's path, "/x" and "x" alike, keeping its own
+ * query and fragment and never the base's, so a base of "/qa/?preview=1" cannot absorb the route into its query.
+ */
+export function qaRouteUrl(base: string, route: string): string {
+  if (/^([a-z][a-z\d+.-]*:)?\/\//i.test(route)) return new URL(route, base).toString();
+  const at = new URL(base);
+  const full = route.startsWith("/") ? route : `/${route}`;
+  const own = new URL(full, "http://qa.invalid");
+  // The route's raw path is joined to the base's before ".." is resolved, so "/nested/../../qa/gone" under "/qa/"
+  // climbs out of "/qa/" as a string join would, rather than being resolved against "/" first.
+  const cut = full.search(/[?#]/);
+  at.pathname = at.pathname.replace(/\/$/, "") + (cut === -1 ? full : full.slice(0, cut));
+  at.search = own.search;
+  at.hash = own.hash;
+  return at.toString();
+}
+
+/**
+ * Whether the framework serves `file` (an absolute path) as a page by where it sits, whatever its name: Astro every
+ * page and endpoint under src/pages whose path holds no name starting with "_", Next every script under pages/ or
+ * src/pages. So `src/pages/demo.test.ts` is Astro's page /demo.test, while a test beside a page in an app that routes
+ * nothing by folder is a test. The app is the nearest package.json, and what it depends on names the framework.
+ */
+export function qaServedByPath(file: string): boolean {
+  if (!file.includes("/pages/")) return false;
+  let app = dirname(file);
+  while (!existsSync(join(app, "package.json")) && app !== dirname(app)) app = dirname(app);
+  let deps: Record<string, unknown>;
+  try {
+    const pkg = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
+    deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  } catch {
+    return false;
+  }
+  const at = file.slice(app.length + 1);
+  if ("next" in deps && /^(?:src\/)?pages\/.+\.[jt]sx?$/.test(at)) return true;
+  return "astro" in deps && /^src\/pages\/(?!(?:.*\/)?_).+\.(?:[jt]s|astro|mdx?|html)$/.test(at);
 }
 
 /**
@@ -791,7 +886,7 @@ function stripJsonc(src: string): string {
  * The repo's wrangler config as JSON text (wrangler.jsonc/json with comments
  * and trailing commas removed, as wrangler itself accepts them), or "". A
  * config that is not valid JSON(C) is reported on stderr and reads as "".
- * wrangler.toml is read by the callers below.
+ * wrangler.toml is read by the callers below, through wranglerToml.
  */
 export function qaWranglerConfig(repo: string): string {
   for (const f of ["wrangler.jsonc", "wrangler.json"]) {
@@ -807,10 +902,193 @@ export function qaWranglerConfig(repo: string): string {
   return "";
 }
 
+/** The repo's wrangler.toml when it is the config in force: beside a cloudflare.config.ts it is not. */
+function wranglerToml(repo: string): string | undefined {
+  const file = join(repo, "wrangler.toml");
+  return !qaCfServes(repo) && isFile(file) ? file : undefined;
+}
+
 function wranglerConfigObject(repo: string): Record<string, unknown> {
+  if (qaCfServes(repo)) return cfBuiltAsWrangler(repo) ?? cfSourceAsWrangler(repo);
   const text = qaWranglerConfig(repo);
   const v = text === "" ? undefined : readJsonText(text);
   return isRecord(v) ? v : {};
+}
+
+/**
+ * Is this a site on @astrojs/cloudflare 15 or later? Its Worker config is
+ * `cloudflare.config.ts`, the adapter reads no Wrangler config, and the build
+ * writes the Worker's settings to the Build Output's worker.config.json. Such a
+ * site is served with `astro preview`, which runs the build in workerd through Cloudflare's Vite plugin, its local
+ * state under `.cloudflare/state`; its bindings and vars are read from the
+ * build, never from a stale Wrangler config beside it.
+ */
+export function qaCfServes(repo: string): boolean {
+  return isFile(join(repo, "cloudflare.config.ts"));
+}
+
+/** Where `astro preview` keeps a cloudflare.config.ts site's local state: the
+ *  adapter's `persistState: { path }` when astro.config names one as a literal,
+ *  else its default `.cloudflare/state`. Commented-out code, line or block, is not read. */
+export function qaCfStateDir(repo: string): string {
+  for (const f of ["astro.config.ts", "astro.config.mjs", "astro.config.js"]) {
+    const file = join(repo, f);
+    if (!isFile(file)) continue;
+    const live = stripTsComments(readFileSync(file, "utf8"));
+    const m = /persistState\s*:\s*\{\s*path\s*:\s*["']([^"']+)["']\s*,?\s*\}/.exec(live);
+    if (m?.[1]) return resolve(repo, m[1]);
+    break;
+  }
+  return join(repo, ".cloudflare", "state");
+}
+
+/** TypeScript source with its `//` and block comments out, string literals (single, double and template quoted) kept whole. */
+function stripTsComments(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; ) {
+    const c = text[i] ?? "";
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+    } else if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end === -1 ? text.length : end + 2;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * The custom domains a `cloudflare.config.ts` declares: its one
+ * `domains: [ … ]` list, read as text, because the module imports `cf/config`
+ * and is not run here. Each entry is a quoted hostname or a
+ * `{ hostname: "…" }` object. Anything else — two lists, or one built from more
+ * than literals — reads as none, never as a guess.
+ */
+function cloudflareConfigDomains(code: string): string[] {
+  const lists = [...code.matchAll(/(?<![\w$.])domains\s*:\s*(?:\[([^\]]*)\]\s*(?=,|\}|$))?/g)];
+  let body = lists.length === 1 ? (lists[0]?.[1] ?? "") : "";
+  const entry =
+    /^\s*(?:"([^"\\]*)"|'([^'\\]*)'|\{\s*hostname\s*:\s*(?:"([^"\\]*)"|'([^'\\]*)')(?:\s*,\s*\w+\s*:\s*(?:true|false))*\s*,?\s*\})\s*(?:,|$)/;
+  const out: string[] = [];
+  while (body.trim() !== "") {
+    const m = entry.exec(body);
+    if (!m) return [];
+    const host = m[1] ?? m[2] ?? m[3] ?? m[4] ?? "";
+    if (host !== "") out.push(host);
+    body = body.slice(m[0].length);
+  }
+  return out;
+}
+
+/**
+ * The Worker name a `cloudflare.config.ts` gives as a literal: the `name` key
+ * at the top level of its `worker: { … }` object. A nested `name` (a D1
+ * binding's) is not it. "" when there is no such literal.
+ */
+function cloudflareConfigWorkerName(code: string): string {
+  const key = /(?<![\w$.])worker\s*:\s*\{/.exec(code);
+  if (!key) return "";
+  let depth = 1;
+  let prev = "{";
+  for (let i = key.index + key[0].length; i < code.length && depth > 0; ) {
+    const c = code[i] ?? "";
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < code.length && code[j] !== c) j += code[j] === "\\" ? 2 : 1;
+      i = j + 1;
+      prev = c;
+      continue;
+    }
+    if (c === "{" || c === "[" || c === "(") depth++;
+    else if (c === "}" || c === "]" || c === ")") depth--;
+    else if (depth === 1 && (prev === "{" || prev === ",")) {
+      const m = /^name\s*:\s*(?:"([^"\\]*)"|'([^'\\]*)')/.exec(code.slice(i));
+      if (m) return m[1] ?? m[2] ?? "";
+    }
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return "";
+}
+
+const cfBuiltConfigPath = (repo: string) =>
+  join(repo, ".cloudflare", "output", "v1", "workers", "default", "worker.config.json");
+
+/** A custom-domain list (`domains`) as Wrangler `routes`, in order. */
+const cfDomainRoutes = (domains: unknown): { pattern: string; custom_domain: true }[] =>
+  (Array.isArray(domains) ? domains : [])
+    .map((d) => (typeof d === "string" ? d : isRecord(d) && typeof d.hostname === "string" ? d.hostname : ""))
+    .filter((h) => h !== "")
+    .map((pattern) => ({ pattern, custom_domain: true }));
+
+/** Before a build: the Worker name and domains `cloudflare.config.ts` spells
+ *  as literals (its `worker: { name: "…" }` and its one `domains` list), for
+ *  `/qa --live`, which builds nothing. Its bindings and vars are the build's. */
+function cfSourceAsWrangler(repo: string): Record<string, unknown> {
+  const code = stripTsComments(readFileSync(join(repo, "cloudflare.config.ts"), "utf8"));
+  return { name: cloudflareConfigWorkerName(code), routes: cfDomainRoutes(cloudflareConfigDomains(code)) };
+}
+
+/** The built worker.config.json in Wrangler's shape (name, compatibility,
+ *  vars from text bindings, d1_databases, domains as routes), or undefined
+ *  before the build. */
+function cfBuiltAsWrangler(repo: string): Record<string, unknown> | undefined {
+  const file = cfBuiltConfigPath(repo);
+  if (!isFile(file)) return undefined;
+  const w = readJsonText(readFileSync(file, "utf8"));
+  if (!isRecord(w)) return undefined;
+  const env = isRecord(w.env) ? w.env : {};
+  const vars: Record<string, string> = {};
+  const d1: Record<string, string | boolean>[] = [];
+  for (const [name, b] of Object.entries(env)) {
+    if (!isRecord(b)) continue;
+    if (b.type === "text" && typeof b.value === "string") vars[name] = b.value;
+    if (b.type === "d1" && nonEmptyString(b.id))
+      d1.push({
+        binding: name,
+        database_name: typeof b.name === "string" ? b.name : "",
+        database_id: b.id,
+        ...(isRecord(b.dev) && b.dev.remote === true ? { remote: true } : {}),
+      });
+  }
+  return {
+    name: w.name,
+    compatibility_date: w.compatibilityDate,
+    compatibility_flags: Array.isArray(w.compatibilityFlags) ? w.compatibilityFlags : [],
+    vars,
+    d1_databases: d1,
+    routes: cfDomainRoutes(w.domains),
+  };
+}
+
+/** A wrangler.json in a new folder under `tmp` naming a cloudflare.config.ts
+ *  site's built D1 databases, for `wrangler d1 migrations apply --config`
+ *  (serve.ts), which reads only Wrangler configuration. Each database's
+ *  migrations are the site's own `migrations/`, named in full because Wrangler
+ *  resolves the folder beside the config. Throws before the build. */
+export function qaCfWranglerJson(repo: string, tmp: string): string {
+  const built = cfBuiltAsWrangler(repo);
+  if (built === undefined) throw new Error(`${cfBuiltConfigPath(repo)} is missing: run the build first`);
+  // Only what a local D1 command reads: no domains to bind.
+  const { routes: _routes, d1_databases, ...rest } = built;
+  const c = {
+    ...rest,
+    d1_databases: (d1_databases as Record<string, string | boolean>[]).map((d) => ({
+      ...d,
+      migrations_dir: join(resolve(repo), "migrations"),
+    })),
+  };
+  const path = join(mkdtempSync(join(tmp, "qa-cf-wrangler-")), "wrangler.json");
+  writeFileSync(path, JSON.stringify(c));
+  return path;
 }
 
 /**
@@ -841,8 +1119,8 @@ export function qaTomlValue(text: string): string {
  * "name"), or "".
  */
 export function qaWranglerName(repo: string): string {
-  const toml = join(repo, "wrangler.toml");
-  if (isFile(toml)) {
+  const toml = wranglerToml(repo);
+  if (toml !== undefined) {
     for (const l of readFileSync(toml, "utf8").split("\n")) {
       if (/^\s*\[/.test(l)) break;
       if (/^\s*name\s*=/.test(l)) return qaTomlValue(l);
@@ -855,8 +1133,8 @@ export function qaWranglerName(repo: string): string {
 
 /** The route patterns the config declares, in order (the canonical hostname first, when the repo lists several). */
 export function qaWranglerRoutes(repo: string): string[] {
-  const toml = join(repo, "wrangler.toml");
-  if (isFile(toml)) {
+  const toml = wranglerToml(repo);
+  if (toml !== undefined) {
     // `pattern = …` inside a route table, or a top-level `route = "…"` string.
     const out: string[] = [];
     for (const l of readFileSync(toml, "utf8").split("\n")) {
@@ -953,8 +1231,8 @@ export function qaProbeActsAs(repo: string): string {
  * table counts, so a commented-out value, an environment's, or another table's never does.
  */
 export function qaWranglerVar(repo: string, key: string): string {
-  const toml = join(repo, "wrangler.toml");
-  if (isFile(toml)) {
+  const toml = wranglerToml(repo);
+  if (toml !== undefined) {
     // Only inside the top-level `[vars]` table: an `[env.<name>.vars]` value is not the one a
     // local server runs with, and a same-named key in another table is not a var at all.
     // A line inside a multi-line string is never a header or a key; a header is `[vars]`,
@@ -1003,8 +1281,8 @@ export interface QaD1Migrations {
  */
 export function qaD1Migrations(repo: string): QaD1Migrations[] {
   const out: QaD1Migrations[] = [];
-  const toml = join(repo, "wrangler.toml");
-  if (isFile(toml)) {
+  const toml = wranglerToml(repo);
+  if (toml !== undefined) {
     let cur: Record<string, string> | undefined;
     const close = () => {
       if (cur?.binding)
@@ -1097,4 +1375,45 @@ export async function qaAccessIssuer(): Promise<string | undefined> {
  */
 export function qaInteractionStampPath(repo: string, tree: string): string {
   return `${process.env.QA_DONE_DIR || "/tmp/qa-done"}/interaction-${qaRepoSlug(repo)}-${tree}`;
+}
+
+/**
+ * The tree a QA record of <target> is keyed on: code-review.ts --snapshot of the
+ * target's own git root, named explicitly. Left to its environment the snapshot
+ * reads CODEX_REVIEW_REPO first, so an inherited value naming another repo would
+ * key the record on that repo's tree and miss an edit to this one. Null when the
+ * target is not in a git work tree or the snapshot fails.
+ */
+export function qaTargetTree(target: string): string | null {
+  const top = spawnSync("git", ["-C", target, "rev-parse", "--show-toplevel"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const root = top.status === 0 ? top.stdout.trim() : "";
+  if (!root) return null;
+  const snap = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      join(dirname(fileURLToPath(import.meta.url)), "../../review/code-review.ts"),
+      "--snapshot",
+    ],
+    {
+      cwd: target,
+      env: { ...process.env, CODEX_REVIEW_REPO: root },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+    },
+  );
+  if (snap.error || snap.status !== 0) return null;
+  return (snap.stdout ?? "").replace(/\n+$/, "") || null;
+}
+
+/**
+ * Where sight-check.ts verify --repo records a sighted review of a tree, and
+ * where mark-qa-done.ts --tree looks for it. One formula, beside the
+ * interaction stamp's, so the writer and the reader cannot disagree.
+ */
+export function qaSightStampPath(repo: string, tree: string): string {
+  return `${process.env.QA_DONE_DIR || "/tmp/qa-done"}/sighted-${qaRepoSlug(repo)}-${tree}`;
 }

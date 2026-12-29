@@ -45,7 +45,8 @@
 // `})`, `);`), are dropped before that match — they sit inside every symbol in
 // the file and would name all of them.
 //
-// PARSER RESOLUTION. `typescript` for .ts/.tsx, `web-tree-sitter` +
+// PARSER RESOLUTION. `@typescript/typescript6` for .ts/.tsx (with the legacy
+// `typescript` parser accepted), and `web-tree-sitter` +
 // `tree-sitter-bash`'s shipped .wasm for .sh, looked for under each root in
 // BLAST_RADIUS_PARSER_ROOTS (colon-separated), defaulting to
 // $BLAST_RADIUS_REPO_ROOT/node_modules, then `npm root -g`, then Node's own
@@ -63,6 +64,7 @@
 // Exit: 0 response written · 2 unreadable / unparseable request
 
 import { spawnSync } from "node:child_process";
+import { exit, runToExit } from "../../packages/cli-exit/cli-exit.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -112,7 +114,7 @@ interface TsExportDeclaration extends TsNode {
 interface TsNamedExports extends TsNode {
   readonly elements: readonly { readonly name: TsIdentifier }[];
 }
-/** The compiler API calls tsCollector makes — typescript@5's, structurally. */
+/** The parser API calls tsCollector makes, structurally. */
 interface TsApi {
   createSourceFile(fileName: string, text: string, target: number, setParentNodes: boolean, kind: number): TsSourceFile;
   readonly ScriptTarget: { readonly Latest: number };
@@ -268,11 +270,13 @@ async function tsCollector(): Promise<Collector | null> {
   // API; loaded blindly, it produced no symbols and no word about why. Such a
   // root is skipped for the next one, and with none left, the regex walk.
   if (tsModule === undefined) {
-    const loaded = await loadPackage("typescript", (mod) =>
-      isTsApi(mod)
-        ? null
-        : `is typescript ${field(mod, "version") ?? "(unknown version)"}, which has no createSourceFile (TypeScript 7 dropped the compiler API) — install typescript@5`,
-    );
+    const loaded =
+      (await loadPackage("@typescript/typescript6", (mod) => (isTsApi(mod) ? null : "has no createSourceFile"))) ??
+      (await loadPackage("typescript", (mod) =>
+        isTsApi(mod)
+          ? null
+          : `is typescript ${field(mod, "version") ?? "(unknown version)"}, which has no createSourceFile — install @typescript/typescript6`,
+      ));
     tsModule = isTsApi(loaded) ? loaded : null;
   }
   if (!tsModule) return null;
@@ -542,83 +546,88 @@ function readBytes(file: string | undefined, label: string): string | null {
   }
 }
 
-let stdinText = "";
-try {
-  stdinText = readFileSync(0, "utf8");
-} catch (err) {
-  process.stderr.write(`blast-radius-symbols: could not read the request: ${errMessage(err)}\n`);
-  process.exit(2);
-}
+await runToExit(
+  async () => {
+    let stdinText = "";
+    try {
+      stdinText = readFileSync(0, "utf8");
+    } catch (err) {
+      process.stderr.write(`blast-radius-symbols: could not read the request: ${errMessage(err)}\n`);
+      exit(2);
+    }
 
-const records = parseRequest(stdinText);
+    const records = parseRequest(stdinText);
 
-const collectors: Record<Lang, Collector | null> = { ts: null, sh: null };
-const collectorNames: Record<Lang, string> = { ts: "regex", sh: "regex" };
+    const collectors: Record<Lang, Collector | null> = { ts: null, sh: null };
+    const collectorNames: Record<Lang, string> = { ts: "regex", sh: "regex" };
 
-if (records.some((r) => r.lang === "ts")) {
-  const tsc = await tsCollector();
-  if (tsc) {
-    collectors.ts = tsc;
-    collectorNames.ts = "typescript";
-  } else {
-    warnings.push(
-      "the typescript package did not load — falling back to regex; " +
-        "`export const foo = () =>` and class methods will be named imprecisely",
-    );
-  }
-}
+    if (records.some((r) => r.lang === "ts")) {
+      const tsc = await tsCollector();
+      if (tsc) {
+        collectors.ts = tsc;
+        collectorNames.ts = "typescript";
+      } else {
+        warnings.push(
+          "the typescript package did not load — falling back to regex; " +
+            "`export const foo = () =>` and class methods will be named imprecisely",
+        );
+      }
+    }
 
-if (records.some((r) => r.lang === "sh")) {
-  const shc = await shCollector();
-  if (shc) {
-    collectors.sh = shc;
-    collectorNames.sh = "tree-sitter-bash";
-  } else {
-    warnings.push("the bash parser did not load — falling back to regex");
-  }
-}
+    if (records.some((r) => r.lang === "sh")) {
+      const shc = await shCollector();
+      if (shc) {
+        collectors.sh = shc;
+        collectorNames.sh = "tree-sitter-bash";
+      } else {
+        warnings.push("the bash parser did not load — falling back to regex");
+      }
+    }
 
-// Contextium: a fallback says where the parsers were looked for and how to get
-// them — the installer does not install them, so the warning is the install path.
-if (collectorNames.ts === "regex" || collectorNames.sh === "regex") {
-  if (warnings.some((w) => w.includes("falling back to regex"))) {
-    const roots = parserRoots();
-    warnings.push(
-      `parsers looked in: ${roots.length ? roots.join(", ") : "(no roots: BLAST_RADIUS_PARSER_ROOTS is empty)"}; ` +
-        "install them with `npm i -g typescript@5 web-tree-sitter tree-sitter-bash` " +
-        "(npm's global root), or into the workbench's own node_modules",
-    );
-  }
-}
+    // Contextium: a fallback says where the parsers were looked for and how to get
+    // them — the installer does not install them, so the warning is the install path.
+    if (collectorNames.ts === "regex" || collectorNames.sh === "regex") {
+      if (warnings.some((w) => w.includes("falling back to regex"))) {
+        const roots = parserRoots();
+        warnings.push(
+          `parsers looked in: ${roots.length ? roots.join(", ") : "(no roots: BLAST_RADIUS_PARSER_ROOTS is empty)"}; ` +
+            "install them with `npm i -g typescript@5 web-tree-sitter tree-sitter-bash` " +
+            "(npm's global root), or into the workbench's own node_modules",
+        );
+      }
+    }
 
-const out: string[] = [];
-for (const record of records) {
-  const lang = record.lang;
-  const collect = collectors[lang] || regexCollector(lang);
-  const file: FileSides = {
-    path: record.path,
-    new: record.newFile
-      ? {
-          text: readBytes(record.newFile, "new bytes"),
-          lines: record.newLines ?? null,
-        }
-      : null,
-    old: record.oldFile
-      ? {
-          text: readBytes(record.oldFile, "old bytes"),
-          removed: (readBytes(record.removedFile, "removed lines") ?? "").split("\n"),
-        }
-      : null,
-  };
-  let symbols: string[] = [];
-  try {
-    symbols = symbolsForFile(file, collect);
-  } catch (err) {
-    warnings.push(`${record.path}: ${errMessage(err)}`);
-  }
-  out.push(`PARSER ${record.path} ${collectors[lang] ? collectorNames[lang] : "regex"}`);
-  for (const name of symbols) out.push(`SYMBOL ${record.path} ${name}`);
-}
+    const out: string[] = [];
+    for (const record of records) {
+      const lang = record.lang;
+      const collect = collectors[lang] || regexCollector(lang);
+      const file: FileSides = {
+        path: record.path,
+        new: record.newFile
+          ? {
+              text: readBytes(record.newFile, "new bytes"),
+              lines: record.newLines ?? null,
+            }
+          : null,
+        old: record.oldFile
+          ? {
+              text: readBytes(record.oldFile, "old bytes"),
+              removed: (readBytes(record.removedFile, "removed lines") ?? "").split("\n"),
+            }
+          : null,
+      };
+      let symbols: string[] = [];
+      try {
+        symbols = symbolsForFile(file, collect);
+      } catch (err) {
+        warnings.push(`${record.path}: ${errMessage(err)}`);
+      }
+      out.push(`PARSER ${record.path} ${collectors[lang] ? collectorNames[lang] : "regex"}`);
+      for (const name of symbols) out.push(`SYMBOL ${record.path} ${name}`);
+    }
 
-for (const w of warnings) out.push(`WARN ${w}`);
-process.stdout.write(out.length ? `${out.join("\n")}\n` : "");
+    for (const w of warnings) out.push(`WARN ${w}`);
+    process.stdout.write(out.length ? `${out.join("\n")}\n` : "");
+  },
+  { drainOnReturn: false },
+);

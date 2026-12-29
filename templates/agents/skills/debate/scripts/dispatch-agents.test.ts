@@ -36,6 +36,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "dispatch-agents.ts");
@@ -205,7 +206,7 @@ function runScript(stubs: string, args: string[], o: RunOpts = {}): Run {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", o.script ?? SCRIPT, ...args], {
     encoding: "utf8",
     cwd: o.cwd,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
     env: {
       PATH: stubs,
       HOME: "/tmp",

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "open-clarifications.ts");
 const tmp = mkdtempSync(join(tmpdir(), "open-clarifications-test-"));
@@ -16,7 +17,7 @@ after(() => rmSync(tmp, { recursive: true, force: true }));
 function sut(...args: string[]): { rc: number | null; out: string } {
   const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", SUT, ...args], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: `${r.stdout}${r.stderr}`.replace(/\n+$/, "") };
 }

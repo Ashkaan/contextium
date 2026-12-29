@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { after, test } from "node:test";
 import { importerClosure, sharedUnit, unitOf } from "./importers.ts";
 
@@ -179,4 +179,126 @@ test("unitOf names an app's apps/<domain>/<app>, else the shared unit", () => {
   assert.equal(unitOf("apps/a/README.md"), null);
   assert.equal(unitOf("packages/p/p.ts"), "packages/p");
   assert.equal(unitOf("journal/2026-11-07/x.md"), null);
+});
+
+// ── The wide walk ──
+// verify's carry asks which passed units a change since the last run reaches:
+// skills and projects import integrations and each other, and the change is
+// any path, not only shared code. The default walk, which land.ts's merged-tree
+// check reads, stays as it is (the cases above). Each specifier is computed
+// from the two paths, so a copy that keeps its skills in another folder still
+// builds a tree whose imports resolve.
+const WIDE = { wide: true } as const;
+/** `import "<from's path to to>";` */
+const imp = (from: string, to: string): string => {
+  const rel = posix.relative(posix.dirname(from), to);
+  return `import "${rel.startsWith(".") ? rel : `./${rel}`}";\n`;
+};
+const SA = ".agents/skills/a/scripts/s.ts";
+const SB = ".agents/skills/b/scripts/t.ts";
+const PQ = "projects/d/p/tests/q.test.ts";
+
+test("wide: a skill script importing a changed integration is found", () => {
+  const root = tree("wide-skill", {
+    "integrations/x/x.ts": "export const x = 1;\n",
+    [SA]: imp(SA, "integrations/x/x.ts"),
+    ".agents/skills/a/SKILL.md": "# a\n",
+  });
+  assert.deepEqual(importerClosure(root, ["integrations/x/x.ts"], undefined, WIDE), [SA]);
+  assert.deepEqual(importerClosure(root, ["integrations/x/x.ts"]), [], "the default walk reads no skill folder");
+});
+
+test("wide: a skill importing that skill script is found in turn", () => {
+  const root = tree("wide-chain", {
+    "integrations/x/x.ts": "export const x = 1;\n",
+    [SA]: imp(SA, "integrations/x/x.ts"),
+    [SB]: imp(SB, SA),
+  });
+  assert.deepEqual(importerClosure(root, ["integrations/x/x.ts"], undefined, WIDE), [SA, SB]);
+});
+
+test("wide: a project's test importing a skill script is found", () => {
+  const root = tree("wide-project", {
+    [SA]: "export const s = 1;\n",
+    [PQ]: imp(PQ, SA),
+  });
+  assert.deepEqual(importerClosure(root, [SA], undefined, WIDE), [PQ]);
+});
+
+test("wide: a seed that is not shared code finds its importers, and an app's importer is followed", () => {
+  const root = tree("wide-seed", {
+    [SA]: "export const s = 1;\n",
+    [SB]: imp(SB, SA),
+    "apps/a/b/src/a.ts": "export const a = 1;\n",
+    "apps/a/b/src/b.ts": 'import "./a.ts";\n',
+    "apps/a/c/src/c.ts": 'import "../../b/src/b.ts";\n',
+  });
+  assert.deepEqual(importerClosure(root, [SA], undefined, WIDE), [SB]);
+  assert.deepEqual(importerClosure(root, ["apps/a/b/src/a.ts"], undefined, WIDE), [
+    "apps/a/b/src/b.ts",
+    "apps/a/c/src/c.ts",
+  ]);
+});
+
+test("wide: a file naming a non-code seed's repo path outright is found", () => {
+  const root = tree("wide-named", {
+    ".agents/skills/close/SKILL.md": "# close\n",
+    ".agents/skills/close/scripts/skill.test.ts": 'const p = ".agents/skills/close/SKILL.md";\n',
+    ".agents/skills/other/scripts/o.ts": 'const p = ".agents/skills/close/SKILL.mdx";\nconst q = ".agents/skills/close/SKILL";\n',
+  });
+  assert.deepEqual(importerClosure(root, [".agents/skills/close/SKILL.md"], undefined, WIDE), [
+    ".agents/skills/close/scripts/skill.test.ts",
+    ".agents/skills/other/scripts/o.ts",
+  ]);
+  assert.deepEqual(importerClosure(root, ["decisions/0001-x.md"], undefined, WIDE), []);
+});
+
+test("wide: past the bound it throws, naming the wide folders", () => {
+  const root = tree("wide-bound", {
+    ".agents/skills/a/a.ts": "1;\n",
+    "projects/d/p/b.ts": "1;\n",
+  });
+  assert.throws(
+    () => importerClosure(root, [".agents/skills/a/a.ts"], 1, WIDE),
+    /more than 1 code files under apps, integrations, packages, \S*skills, \S*checks, \S*generators, \S*packages, projects/,
+  );
+});
+
+test("wide: a file naming a seed by a relative path in any string is found", () => {
+  const root = tree("wide-relative", {
+    ".agents/skills/spec/references/templates/spec.md": "# spec\n",
+    ".agents/skills/spec-audit/scripts/reads.test.ts":
+      'const t = join(dirname(SCRIPT), "../../spec/references/templates/spec.md");\n',
+    ".agents/skills/other/scripts/elsewhere.ts": 'const t = "../references/templates/spec.md";\n',
+  });
+  assert.deepEqual(importerClosure(root, [".agents/skills/spec/references/templates/spec.md"], undefined, WIDE), [
+    ".agents/skills/spec-audit/scripts/reads.test.ts",
+  ]);
+  assert.deepEqual(
+    importerClosure(root, [".agents/skills/spec/references/templates/spec.md"]),
+    [],
+    "the default walk reads no relative strings",
+  );
+});
+
+test("wide: a quoted relative path with a space in it is read whole", () => {
+  const root = tree("wide-space", {
+    ".agents/skills/a/doc with space.md": "# doc\n",
+    ".agents/skills/a/scripts/reads.test.ts": 'const u = new URL("../doc with space.md", import.meta.url);\n',
+  });
+  assert.deepEqual(importerClosure(root, [".agents/skills/a/doc with space.md"], undefined, WIDE), [
+    ".agents/skills/a/scripts/reads.test.ts",
+  ]);
+});
+
+test("wide: a quoted relative URL with a query or fragment names the file before it", () => {
+  const root = tree("wide-fragment", {
+    ".agents/skills/a/doc.md": "# doc\n",
+    ".agents/skills/b/scripts/frag.test.ts": 'const u = new URL("../../a/doc.md#section", import.meta.url);\n',
+    ".agents/skills/b/scripts/query.test.ts": 'const u = new URL("../../a/doc.md?raw", import.meta.url);\n',
+  });
+  assert.deepEqual(importerClosure(root, [".agents/skills/a/doc.md"], undefined, WIDE), [
+    ".agents/skills/b/scripts/frag.test.ts",
+    ".agents/skills/b/scripts/query.test.ts",
+  ]);
 });

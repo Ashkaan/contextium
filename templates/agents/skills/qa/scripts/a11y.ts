@@ -19,6 +19,9 @@
 //                 [--auth-op-item <id> --auth-id-field F --auth-secret-field F]
 //                 [--auth-act-as <email>]   # the same auth screenshot.ts sends
 //                 [--auth-jwt-file <path>]  # local Access token (serve.ts QA_AUTH_JWT_FILE)
+// A page whose files were cut off by a change to this machine's network is
+// loaded again, up to three times; cut on every try, it is "not graded"
+// (packages/network-cut).
 // Exit:   0 ran (advisory — never fails on violations); 2 usage;
 //         3 no page could be graded (every route errored or answered 4xx/5xx);
 //         8 axe deps unavailable / install failed / QA_NO_INSTALL=1 with none installed.
@@ -30,6 +33,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "playwright";
 import {
+  qaRouteUrl,
   qaAccessHeaders,
   qaSignAccess,
   qaBrowsers,
@@ -41,7 +45,7 @@ import {
   qaResolvePages,
 } from "./lib.ts";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
-import { gotoSurvivingNetworkChange } from "./nav.ts";
+import { cutOnEveryTry, retakeWhenCut, retakingAfterCut } from "../../../packages/network-cut/network-cut.ts";
 
 async function main(): Promise<void> {
   const CACHE_DIR = `${process.env.HOME || homedir()}/.local/lib/qa-a11y`;
@@ -192,27 +196,32 @@ async function main(): Promise<void> {
   let graded = 0;
   for (const route of pages) {
     for (const width of widths) {
-      const ctx = await (await browsers.forWidth(width)).newContext({ ...qaContextOptions(width) });
-      const page = await ctx.newPage();
-      await qaSignAccess(page, base, accessHeaders);
-      const url = base.replace(/\/$/, "") + (route.startsWith("/") ? route : `/${route}`);
-      try {
-        const resp = await gotoSurvivingNetworkChange(page, url, { waitUntil: "networkidle", timeout: 30000 });
-        const status = resp ? resp.status() : 0;
-        if (status >= 400) {
-          process.stdout.write(`a11y ${route} @${width}: error — HTTP ${status}, not the page; not graded\n`);
-          await ctx.close();
-          continue;
-        }
-        const results = await new AxeBuilder({ page }).analyze();
-        graded++;
-        const n = results.violations.length;
-        const ids = results.violations.map((v) => v.id).join(", ");
-        process.stdout.write(`a11y ${route} @${width}: ${n} violation(s)${ids ? ` [${ids}]` : ""}\n`);
-      } catch (e) {
-        process.stdout.write(`a11y ${route} @${width}: error — ${e instanceof Error ? e.message : String(e)}\n`);
-      }
-      await ctx.close();
+      const at = `a11y ${route} @${width}`;
+      const r = await retakeWhenCut<{ line: string; graded: boolean }>(
+        async (watch) => {
+          const ctx = await (await browsers.forWidth(width)).newContext({ ...qaContextOptions(width) });
+          try {
+            const page = await ctx.newPage();
+            watch.page(page);
+            await qaSignAccess(page, base, accessHeaders);
+            const resp = await page.goto(qaRouteUrl(base, route), { waitUntil: "networkidle", timeout: 30000 });
+            const status = resp ? resp.status() : 0;
+            if (status >= 400) return { line: `error — HTTP ${status}, not the page; not graded`, graded: false };
+            const results = await new AxeBuilder({ page }).analyze();
+            const n = results.violations.length;
+            const ids = results.violations.map((v) => v.id).join(", ");
+            return { line: `${n} violation(s)${ids ? ` [${ids}]` : ""}`, graded: true };
+          } catch (e) {
+            watch.error(e);
+            return { line: `error — ${e instanceof Error ? e.message : String(e)}`, graded: false };
+          } finally {
+            await ctx.close();
+          }
+        },
+        { onRetake: (cut, waitMs) => qaErr(`${at}: ${retakingAfterCut(cut, waitMs)}`) },
+      );
+      if (r.whole && r.value.graded) graded++;
+      process.stdout.write(`${at}: ${r.whole ? r.value.line : `error — ${cutOnEveryTry(r)}; not graded`}\n`);
     }
   }
   await browsers.close();

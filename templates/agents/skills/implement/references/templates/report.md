@@ -7,7 +7,6 @@ spec-status: complete
 
 **SPEC**: `specs/{NNN-name}/` (spec.md, plan.md, tasks.md)
 **Branch**: `{branch-name}`
-**Status**: COMPLETE
 
 ## Summary
 {Brief description of what was implemented}
@@ -66,9 +65,9 @@ unchecked; every other item must be checked for the receipt to approve.
 | 2. Tests | ✅ ({N} passed) |
 | 3. Quality | ✅ ({N} checks) |
 | 4. implement-audit | ✅ ({N} findings, all addressed; {rounds} round(s)) |
-| 5. E2E | ✅ ({N} test tasks from tasks.md; re-run {N} time(s) on NEED_E2E=1) |
+| 5. E2E | ✅ ({N} e2e-walk steps recorded on {tree}; re-run {N} time(s) on NEED_E2E=1) |
 | 6. Mechanism-match | ✅ ({agreed-mechanism-one-liner}) |
-| 7. QA | ✅ ({N} targets, impeccable ran) — or `skipped-not-web` |
+| 7. QA | ✅ ({N} targets: impeccable ran on web, the user checked a delivered copy of each email) — or `skipped-not-web` |
 
 **implement-audit:** `{the line phase-4.7 printed — copy verbatim; this is its record}`
 

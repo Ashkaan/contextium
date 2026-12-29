@@ -91,10 +91,15 @@ export function parkedOnUser(text: string, opts: { act?: boolean } = {}): string
   return null;
 }
 
-/** Code spans and URLs are not read: a link's `?` is not a question. */
+/** Code spans, URLs and site paths are not read: a link's `?` is not a
+ *  question, and a page's address is not a choice (`/blog/how-to-choose-…/`
+ *  would read as one). */
 export function plainText(text: string): string {
   // Code spans first: a URL inside one must not take its closing backtick.
-  return text.replace(/`[^`]*`/g, "").replace(/https?:\/\/\S+/g, "");
+  return text
+    .replace(/`[^`]*`/g, "")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/(?<![\w/])\/[\w.-]+(?:\/[\w.-]*)*\/?/g, "");
 }
 
 /** Whether `text`, read without code spans and URLs, holds a calendar day

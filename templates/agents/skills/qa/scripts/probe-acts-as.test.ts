@@ -32,7 +32,10 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
 const tmp = mkdtempSync(join(tmpdir(), "qa-act-as-"));
+process.env.TMPDIR = tmp;
 mkdirSync(join(tmp, "bin"));
 mkdirSync(join(tmp, "home"));
 // The stub `op`: every read fails, except the item the capture scripts'
@@ -495,4 +498,76 @@ test("registry: no credentials → nothing, even from a good cache", async (t) =
   await t.test("pages: no CLOUDFLARE_API_TOKEN → nothing", async () =>
     assert.equal(await unset("CLOUDFLARE_API_TOKEN", () => qaDeriveLiveUrlFromCf("x")), undefined),
   );
+});
+
+// A site on @astrojs/cloudflare 15 has cloudflare.config.ts
+// and no Wrangler config: its Worker name and domains come from the build when
+// there is one, else from the config's own literals, so `--live` (no build)
+// still finds the Worker and picks the domain the config lists first.
+const CF_SRC = `import { defineConfig } from "cf/config";
+export default defineConfig(({ mode }) => ({
+\tworker: {
+\t\tname: "cf-site",
+\t\t// www redirects to the apex
+\t\tdomains: ["cf-site.example", "www.cf-site.example"],
+\t\tenv: { DB: bindings.d1({ name: "not-the-worker", id: "x" }) },
+\t},
+}));
+`;
+test("cloudflare.config.ts before a build: the Worker name and domains from its literals", () => {
+  const d = fixture("cf-src", "cloudflare.config.ts", CF_SRC);
+  assert.equal(qaWranglerName(d), "cf-site");
+  assert.deepEqual(qaWranglerRoutes(d), ["cf-site.example", "www.cf-site.example"]);
+});
+test("cloudflare.config.ts after a build: the built name and domains", () => {
+  const d = fixture("cf-built", "cloudflare.config.ts", CF_SRC);
+  const out = join(d, ".cloudflare", "output", "v1", "workers", "default");
+  mkdirSync(out, { recursive: true });
+  writeFileSync(
+    join(out, "worker.config.json"),
+    JSON.stringify({ name: "cf-built", domains: ["built.example", { hostname: "www.built.example" }], env: {} }),
+  );
+  assert.equal(qaWranglerName(d), "cf-built");
+  assert.deepEqual(qaWranglerRoutes(d), ["built.example", "www.built.example"]);
+});
+test("workers: a cloudflare.config.ts site's live URL is the domain it lists first", async () => {
+  const d = fixture("cf-live", "cloudflare.config.ts", CF_SRC);
+  writeFileSync(
+    DOMAINS,
+    `{"success":true,"result":[
+ {"hostname":"www.cf-site.example","service":"cf-site","environment":"production"},
+ {"hostname":"cf-site.example","service":"cf-site","environment":"production"}]}
+`,
+  );
+  assert.equal(await qaDeriveLiveUrlFromWorkers(d), "https://cf-site.example");
+});
+test("cloudflare.config.ts: a commented-out worker name is not read, and name need not come first", () => {
+  const d = fixture(
+    "cf-src-2",
+    "cloudflare.config.ts",
+    `// export default defineConfig({ worker: { name: "old" } });
+/* worker: { name: "older" } */
+export default defineConfig({
+\tworker: {
+\t\tdomains: ["two.example"],
+\t\tenv: { DB: bindings.d1({ name: "db-name", id: "x" }), S: bindings.text("{ name: 'no' }") },
+\t\tname: "actual",
+\t},
+});
+`,
+  );
+  assert.equal(qaWranglerName(d), "actual");
+  assert.deepEqual(qaWranglerRoutes(d), ["two.example"]);
+});
+test("cloudflare.config.ts: a domain list that is not all literals declares none, rather than a guess", () => {
+  for (const [i, domains] of [
+    '["a.example", ...MORE]',
+    '["a.example"].concat(MORE)',
+    "DOMAINS",
+    '["a.example"], preview: { domains: ["b.example"] }',
+  ].entries()) {
+    const d = fixture(`cf-lit-${i}`, "cloudflare.config.ts", `export default { worker: { name: "w", domains: ${domains} } };\n`);
+    assert.deepEqual(qaWranglerRoutes(d), [], domains);
+    assert.equal(qaWranglerName(d), "w", domains);
+  }
 });

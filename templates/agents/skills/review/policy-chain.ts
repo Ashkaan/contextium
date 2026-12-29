@@ -9,9 +9,9 @@
 // with nothing to fall back to. The three callers — code-review.ts,
 // policy-review.ts, spec-audit.ts — import it.
 //
-// THE AUTHOR LEAVES THE ADVERSARIAL-REVIEW CHAIN. A reviewer of the same model
-// as the author shares the blind spots that produced the mistake, so for the
-// `adversarial-review` row the caller names every ORIGINAL author in
+// THE AUTHOR LEAVES THE REVIEW CHAINS. A reviewer of the same model as the
+// author shares the blind spots that produced the mistake, so for the
+// `adversarial-review` and `judgment` rows the caller names every ORIGINAL author in
 // POLICY_CHAIN_AUTHOR_VENDORS and each slot whose vendor is one of them is
 // excluded. The executor running the review is not necessarily the author, so
 // nothing here guesses it: missing or unknown provenance is a caller error
@@ -31,7 +31,8 @@
 //           or to stdout when no `out` is given.
 //   stderr: every diagnostic — one line per slot tried, with vendor + reason.
 //   return 0:   a slot answered
-//   return 1:   chain exhausted (every slot absent or failed)
+//   return 1:   chain exhausted (every slot absent or failed; a slot whose
+//               scratch files vanished mid-run is a failed slot)
 //   return 2:   caller error (unknown row, policy.json missing, empty prompt,
 //               unrunnable validator)
 //   return 3:   a non-adversarial row reached a Claude slot for caller dispatch
@@ -68,11 +69,11 @@
 //                                no model catalog here, so a `{v}` family cannot
 //                                resolve; an empty `tracks` runs the CLI's own
 //                                default model); a test seam
-//   POLICY_CHAIN_SLOT_TIMEOUT_S  per-slot wall clock (default 900)
+//   POLICY_CHAIN_SLOT_TIMEOUT_S  per-slot wall clock override
 //   POLICY_CHAIN_VALIDATOR       optional shape test, as a command — see below
-//   POLICY_CHAIN_AUTHOR_VENDORS  required for adversarial-review: comma-separated
+//   POLICY_CHAIN_AUTHOR_VENDORS  required for adversarial-review and judgment: comma-separated
 //                                ORIGINAL artifact authors (claude, codex, grok,
-//                                gemini, human), verified by the caller from its
+//                                gemini, qwen, human), verified by the caller from its
 //                                writing session or delegation trace. These
 //                                vendors are excluded from the policy chain.
 //                                The reviewer executor is not the author.
@@ -90,7 +91,14 @@
 // real callers use, or a command name — or set POLICY_CHAIN_VALIDATOR to a
 // command, and the walk runs it on the slot's output file before banking.
 // Non-zero = this slot did not answer, and the walk keeps going exactly as it
-// does for a timeout. Neither set → today's behavior.
+// does for a timeout. Neither set → today's behavior. The test reads the file
+// and never changes it: the walk reads the answer once, before the test, and
+// banks those bytes. A slot whose scratch files (its prompt copy, its answer)
+// vanished mid-run — the shared temp folder emptied under it — is neither a
+// pass nor a wrong shape: it is a failed slot, and the next one is asked. The
+// walk tells by checking its own files after a missing-file error, not by the
+// error's path; a missing file while all of them are still in place, or any
+// other throw, still propagates.
 //
 //   const wantsFinding = (f: string) => ({ rc: /^FINDING/m.test(readFileSync(f, "utf8")) ? 0 : 1, stderr: "" });
 //   const rc = policyRunChain("adversarial-review", promptFile, { out, validator: wantsFinding });
@@ -120,17 +128,17 @@
 // Per-slot timeout, not a total one. A timed-out slot FALLS THROUGH to the next:
 // a hang is the failure class this file exists to survive, and the old hard
 // `exit 124` with no fallthrough left the most common outage uncovered.
-// Worst-case wall clock is therefore slots x slot-timeout. A caller bounds that
-// by LOWERING POLICY_CHAIN_SLOT_TIMEOUT_S — never by wrapping the whole call in
-// its own `timeout`, which becomes a total-chain cap that kills the walk
-// mid-fallthrough, the exact behavior this design removes. Each slot runs under
+// Worst-case wall clock is therefore slots x slot-timeout. See "Review
+// deadlines" under "Where things are found" in SKILL.md. Each slot runs under
 // spawnCapped (below), which KILLs a slot that ignores TERM and whatever it
 // started; a slot it stops reports 124, the coreutils convention, so a slot's
 // 124 means the same thing on every host.
 //
 // The prompt arrives as a FILE and is piped on stdin, never on argv. A large
 // diff on argv dies `Argument list too long` (exit 126) on exactly the changes
-// that most need reviewing.
+// that most need reviewing. The walk reads that file once and runs each slot on
+// its own copy in the scratch folder, so a backup still has the prompt when the
+// caller's file has been removed.
 //
 // Diagnostics are stderr-ONLY. code-review.ts's stdout is a triage-line stream
 // that /implement-audit's fix loop parses, so a banner there corrupts it.
@@ -147,6 +155,7 @@ import {
   closeSync,
   constants,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -162,7 +171,7 @@ import { fileURLToPath } from "node:url";
 
 import { recordedReviewAuthors } from "../close/scripts/t3-db.ts";
 
-const POLICY_CHAIN_DEFAULT_SLOT_TIMEOUT_S = "900";
+export const DEFAULT_REVIEW_SLOT_TIMEOUT_S = "2700";
 
 // Read-only is the tightest sandbox that still lets Codex read the repo. Every
 // script caller of this helper reviews an artifact:
@@ -268,6 +277,8 @@ export interface ChainOptions {
   out?: string;
   /** The shape test. Unset → POLICY_CHAIN_VALIDATOR from the environment, if any. */
   validator?: Validator;
+  /** Run only this eligible vendor on an adversarial review. */
+  reviewer?: string;
   /** Override where the streams go (tests). */
   sink?: Partial<ChainSink>;
 }
@@ -375,14 +386,17 @@ function nonEmpty(file: string): boolean {
   }
 }
 
-// Emit a slot's captured output, guaranteeing a trailing newline. A vendor that
-// ends without one would otherwise have its LAST line silently dropped by every
-// caller's line-by-line parse — losing the final finding of a review rather
-// than failing loudly.
-function emit(file: string, sink: ChainSink): void {
-  const b = readFileSync(file);
-  sink.out(b);
-  if (b.length > 0 && b[b.length - 1] !== 0x0a) sink.out("\n");
+// A slot's captured answer, with a trailing newline guaranteed on a nonempty
+// one. A vendor that ends without one would otherwise have its LAST line
+// silently dropped by every caller's line-by-line parse — losing the final
+// finding of a review rather than failing loudly. An empty answer stays empty.
+function terminated(b: Buffer): Buffer {
+  return b.length > 0 && b[b.length - 1] !== 0x0a ? Buffer.concat([b, Buffer.from("\n")]) : b;
+}
+
+function isMissing(x: unknown): boolean {
+  const c = (x as NodeJS.ErrnoException | undefined)?.code;
+  return c === "ENOENT" || c === "ENOTDIR";
 }
 
 // ── The per-command wall clock ─────────────────────────────────────────
@@ -412,16 +426,17 @@ function emit(file: string, sink: ChainSink): void {
 const CAP_KILL_GRACE_MS = 3000;
 const CAP_BACKSTOP_MS = 2000;
 const CAP_WATCHDOG = `
-const { spawn } = require("node:child_process");
-const { constants } = require("node:os");
-const [capMs, graceMs, bin, ...args] = process.argv.slice(1);
+import { spawn } from "node:child_process";
+import { constants } from "node:os";
+const [exitModule, capMs, graceMs, stopBy, bin, ...args] = process.argv.slice(1);
+const { drainThenExit } = await import(exitModule);
 // The command's output comes through pipes of the watchdog's own and is relayed
 // to the caller's, so the caller's end closes when THIS process exits: a
 // descendant that left the group can hold only the watchdog's pipe.
 const child = spawn(bin, args, { stdio: ["inherit", "pipe", "pipe"], detached: true });
 let open = 2;
 for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
-  from.on("data", (d) => to.write(d));
+  from.on("data", (d) => { if (!leaving) to.write(d); });
   from.on("error", () => {});
   from.on("close", () => {
     open--;
@@ -438,10 +453,15 @@ const group = (sig) => {
     return false;
   }
 };
-// Leave with a status once what was relayed has been flushed.
+let leaving = false;
+// Quiesce the watchdog once its status is decided. Its caller still uses the
+// same stop time even when the watchdog's own reader falls behind.
 const leave = (status) => {
-  process.exitCode = status;
-  process.stdout.write("", () => process.stderr.write("", () => process.exit()));
+  if (leaving) return;
+  leaving = true;
+  clearInterval(drain);
+  clearTimeout(cap);
+  drainThenExit(status, Math.max(0, Number(stopBy) - Date.now()));
 };
 for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => group(sig));
 let timedOut = false;
@@ -454,9 +474,7 @@ child.on("error", (e) => {
 // its output has closed — or at the cap, whichever is first.
 const drain = setInterval(() => settle(), 20);
 function settle() {
-  if (timedOut || status === null || open > 0 || group(0)) return;
-  clearInterval(drain);
-  clearTimeout(cap);
+  if (leaving || timedOut || status === null || open > 0 || group(0)) return;
   leave(status);
 }
 child.on("exit", (code, signal) => {
@@ -483,10 +501,25 @@ export function spawnCapped(
   args: string[],
   opts: SpawnSyncOptions = {},
 ): SpawnSyncReturns<string | Buffer> {
+  const timeout = capMs + CAP_KILL_GRACE_MS + CAP_BACKSTOP_MS;
+  const exitModule = new URL("../../packages/cli-exit/cli-exit.ts", import.meta.url).href;
   const r = spawnSync(
     process.execPath,
-    ["-e", CAP_WATCHDOG, "--", String(capMs), String(CAP_KILL_GRACE_MS), bin, ...args],
-    { timeout: capMs + CAP_KILL_GRACE_MS + CAP_BACKSTOP_MS, ...opts },
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      CAP_WATCHDOG,
+      "--",
+      exitModule,
+      String(capMs),
+      String(CAP_KILL_GRACE_MS),
+      String(Date.now() + timeout),
+      bin,
+      ...args,
+    ],
+    { timeout, ...opts },
   );
   const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
   return code === "ETIMEDOUT" ? { ...r, status: 124, signal: null, error: undefined } : r;
@@ -522,7 +555,7 @@ function runTimed(
 
 function slotTimeoutMs(secs: string): number {
   const ms = Math.round(Number(secs) * 1000);
-  return Number.isFinite(ms) && ms > 0 ? ms : Number(POLICY_CHAIN_DEFAULT_SLOT_TIMEOUT_S) * 1000;
+  return Number.isFinite(ms) && ms > 0 ? ms : Number(DEFAULT_REVIEW_SLOT_TIMEOUT_S) * 1000;
 }
 
 function runCodex(bin: string, promptFile: string, out: string, secs: string, pin: string, tmp: string): number {
@@ -790,10 +823,10 @@ function readSlots(
 /** Shared preflight: code-review checks this before spending its round budget. */
 export function reviewAuthorVendors(): { authors: string[] } | { error: string } {
   const authors = (process.env.POLICY_CHAIN_AUTHOR_VENDORS ?? "").split(",").map((author) => author.trim());
-  if (authors.some((author) => !["claude", "codex", "grok", "gemini", "human"].includes(author))) {
+  if (authors.some((author) => !["claude", "codex", "grok", "gemini", "qwen", "human"].includes(author))) {
     return {
       error:
-        "POLICY_CHAIN_AUTHOR_VENDORS must name original artifact authors (claude,codex,grok,gemini,human); refusing without original-author provenance",
+        "POLICY_CHAIN_AUTHOR_VENDORS must name original artifact authors (claude,codex,grok,gemini,qwen,human); refusing without original-author provenance",
     };
   }
   const recorded = recordedReviewAuthors(process.env.POLICY_CHAIN_AUTHOR_THREAD_ID || undefined);
@@ -810,6 +843,7 @@ function walk(
   outPath: string,
   tmp: string,
   sink: ChainSink,
+  reviewer: string | undefined,
 ): number {
   const e = (msg: string) => sink.err(`policy-chain: ${msg}`);
   let lastWasTimeout = false;
@@ -827,13 +861,22 @@ function walk(
     return 2;
   }
 
-  if (!existsSync(promptFile) || !statSync(promptFile).isFile()) {
+  // The prompt is read ONCE, here, and every slot runs on its own copy in the
+  // scratch folder: the caller's file sits in the shared temp folder, and a
+  // backup that opened it after a wipe of that folder would crash too. Checked
+  // as a regular file first, so a named pipe is never opened.
+  let promptBytes: Buffer;
+  try {
+    if (!statSync(promptFile).isFile()) throw Object.assign(new Error("not a file"), { code: "ENOENT" });
+    promptBytes = readFileSync(promptFile);
+  } catch (x) {
+    if (!isMissing(x)) throw x;
     e(`prompt file not found: ${promptFile}`);
     return 2;
   }
   // Never burn an agent run on an empty prompt: the vendor would answer
   // something, and that answer would be indistinguishable from a real one.
-  if (statSync(promptFile).size === 0) {
+  if (promptBytes.length === 0) {
     e(`prompt file is empty: ${promptFile} — refusing to invoke any vendor`);
     return 2;
   }
@@ -868,7 +911,8 @@ function walk(
     if (isAgentVendor(slot.vendor)) slots.push({ ...slot, vendor: slot.vendor });
     else e(`unsupported vendor '${slot.vendor}' in the '${taskKind}' chain`);
   }
-  if (taskKind === "adversarial-review") {
+  // Both rows judge someone's artifact: neither runs on its writer's vendor.
+  if (taskKind === "adversarial-review" || taskKind === "judgment") {
     const provenance = reviewAuthorVendors();
     if ("error" in provenance) {
       e(provenance.error);
@@ -891,8 +935,18 @@ function walk(
     }
   }
 
-  const secs = process.env.POLICY_CHAIN_SLOT_TIMEOUT_S || POLICY_CHAIN_DEFAULT_SLOT_TIMEOUT_S;
+  if (reviewer !== undefined) {
+    const requested = taskKind === "adversarial-review" ? slots.filter((slot) => slot.vendor === reviewer) : [];
+    if (requested.length === 0) {
+      e(`requested reviewer ${JSON.stringify(reviewer)} is not eligible for '${taskKind}'`);
+      return 2;
+    }
+    slots = requested;
+  }
+
+  const secs = process.env.POLICY_CHAIN_SLOT_TIMEOUT_S || DEFAULT_REVIEW_SLOT_TIMEOUT_S;
   const out = `${tmp}/slot.out`;
+  const slotPrompt = `${tmp}/prompt`;
 
   // The whole chain is read up front rather than streamed. The walk has to know
   // whether a NEXT slot exists before it names a failure: promising "trying next
@@ -923,91 +977,140 @@ function walk(
       continue;
     }
 
-    const res = tracks === "" ? { ok: true, pin: "", stderr: "" } : resolveModel(vendor, tracks, bin);
-    writeFileSync(`${tmp}/resolve.err`, res.stderr);
-    if (tracks !== "" && (!res.ok || res.pin === "")) {
-      const why = tailBytes(`${tmp}/resolve.err`, 300).toString("utf8").replace(/\n+$/, "");
-      e(`${vendor} slot (${model}) could not resolve ${tracks}: ${why} — refusing to run the CLI default${next}`);
-      lastWasTimeout = false;
-      continue;
-    }
-    const pin = res.pin;
-
-    writeFileSync(out, "");
-    writeFileSync(`${tmp}/slot.err`, "");
-    // The vendor CLI runs its harness's end-of-turn hooks in the caller's
-    // worktree; this marker tells .agents/skills/close/scripts/end-of-turn.ts the turn
-    // is a reviewer's, not the session's (otherwise a SPEC audit's answer
-    // comes back as "run /close"). Set for the slot only, restored after it.
-    const priorSlot = process.env.WORKBENCH_REVIEW_SLOT;
-    process.env.WORKBENCH_REVIEW_SLOT = vendor;
-    let rc: number;
+    // One guarded region per slot, from its scratch setup through banking. The
+    // scratch folder, the slot's prompt copy and its answer all sit in the
+    // shared temp folder, which another process can empty mid-run (a test that
+    // removes its temp folder's parent takes every sibling with it). A
+    // missing-file error raised while any of the walk's own files for this
+    // slot is gone is a lost slot — a failed slot, and the next reviewer is
+    // asked. The walk asks the filesystem about the files it made, never the
+    // error's path, since a path can be spelled many ways (`..`, a symlink,
+    // `./`, a relative TMPDIR). A missing file while every one of them is
+    // still in place is someone else's, and propagates, as any other error.
+    const own: string[] = [tmp, slotPrompt];
+    let banked: Buffer | undefined;
     try {
-      if (vendor === "codex") rc = runCodex(bin, promptFile, out, secs, pin, tmp);
-      else if (vendor === "grok") rc = runGrok(bin, promptFile, out, secs, pin, tmp, sink);
-      else rc = runClaudeReview(promptFile, out, { bin, model: pin, timeoutS: secs }, { err: e });
-    } finally {
-      if (priorSlot === undefined) delete process.env.WORKBENCH_REVIEW_SLOT;
-      else process.env.WORKBENCH_REVIEW_SLOT = priorSlot;
-    }
+      mkdirSync(tmp, { recursive: true });
+      writeFileSync(slotPrompt, promptBytes);
 
-    if (rc === 0) {
-      // The shape test, between "the CLI exited 0" and "this slot answered" —
-      // the only place a rejection still has a backup to fall through to.
-      if (validator !== undefined) {
-        let vrc: number;
-        if (typeof validator === "function") {
-          const v = validator(out);
-          vrc = v.rc;
-          writeFileSync(`${tmp}/validator.err`, v.stderr);
-        } else {
-          // stdout to /dev/null: this walk's answer stream is what the caller
-          // parses, and a chatty validator would be read as findings.
-          const errFd = openSync(`${tmp}/validator.err`, "w");
+      const res = tracks === "" ? { ok: true, pin: "", stderr: "" } : resolveModel(vendor, tracks, bin);
+      if (tracks !== "" && (!res.ok || res.pin === "")) {
+        const why = Buffer.from(res.stderr).subarray(-300).toString("utf8").replace(/\n+$/, "");
+        e(`${vendor} slot (${model}) could not resolve ${tracks}: ${why} — refusing to run the CLI default${next}`);
+        lastWasTimeout = false;
+        continue;
+      }
+      const pin = res.pin;
+
+      writeFileSync(out, "");
+      writeFileSync(`${tmp}/slot.err`, "");
+      own.push(out, `${tmp}/slot.err`);
+      // The vendor CLI runs its harness's end-of-turn hooks in the caller's
+      // worktree; this marker tells .agents/skills/close/scripts/end-of-turn.ts the turn
+      // is a reviewer's, not the session's (otherwise a SPEC audit's answer
+      // comes back as "run /close"). Set for the slot only, restored after it.
+      const priorSlot = process.env.WORKBENCH_REVIEW_SLOT;
+      process.env.WORKBENCH_REVIEW_SLOT = vendor;
+      let rc: number;
+      try {
+        if (vendor === "codex") rc = runCodex(bin, slotPrompt, out, secs, pin, tmp);
+        else if (vendor === "grok") {
+          // Grok's raw output is the walk's own file while runGrok reads it;
+          // runGrok renames or removes it before it returns.
+          own.push(`${out}.grok-raw`);
+          rc = runGrok(bin, slotPrompt, out, secs, pin, tmp, sink);
+          own.pop();
+        } else rc = runClaudeReview(slotPrompt, out, { bin, model: pin, timeoutS: secs }, { err: e });
+      } finally {
+        if (priorSlot === undefined) delete process.env.WORKBENCH_REVIEW_SLOT;
+        else process.env.WORKBENCH_REVIEW_SLOT = priorSlot;
+      }
+      // Once the vendor has run, only the folder and the answer still matter.
+      own.splice(0, own.length, tmp, out);
+
+      if (rc === 0) {
+        // Read once: the bytes the shape test passes are the bytes banked.
+        const answer = readFileSync(out);
+        // The shape test, between "the CLI exited 0" and "this slot answered" —
+        // the only place a rejection still has a backup to fall through to.
+        if (validator !== undefined) {
+          const shapeTest = (): number => {
+            if (typeof validator === "function") {
+              const v = validator(out);
+              writeFileSync(`${tmp}/validator.err`, v.stderr);
+              return v.rc;
+            }
+            // stdout to /dev/null: this walk's answer stream is what the caller
+            // parses, and a chatty validator would be read as findings.
+            const errFd = openSync(`${tmp}/validator.err`, "w");
+            try {
+              const r = spawnSync(validator, [out], { stdio: ["inherit", "ignore", errFd] });
+              return r.error ? 127 : (r.status ?? 128 + (r.signal === "SIGKILL" ? 9 : 15));
+            } finally {
+              closeSync(errFd);
+            }
+          };
+          let vrc: number;
           try {
-            const r = spawnSync(validator, [out], { stdio: ["inherit", "ignore", errFd] });
-            vrc = r.status ?? 128 + (r.signal === "SIGKILL" ? 9 : 15);
-            if (r.error) vrc = 127;
-          } finally {
-            closeSync(errFd);
+            vrc = shapeTest();
+          } catch (x) {
+            // A missing file under the shape test while the answer file is
+            // gone may be the answer, or the test's own. The bytes were read
+            // above, so put them back and run the test once more, only to tell
+            // which: a missing file with the answer in place is the test's own,
+            // and propagates; a test that now runs means the answer vanished
+            // under it, a lost slot, and the next reviewer is asked.
+            if ((x as NodeJS.ErrnoException)?.code !== "ENOENT" || existsSync(out)) throw x;
+            mkdirSync(tmp, { recursive: true });
+            writeFileSync(out, answer);
+            shapeTest();
+            e(`${vendor}'s working files were removed mid-run (${(x as NodeJS.ErrnoException).path})${next}`);
+            lastWasTimeout = false;
+            continue;
+          }
+          if (vrc !== 0) {
+            let vreason = "";
+            if (nonEmpty(`${tmp}/validator.err`)) {
+              vreason = `: ${tailBytes(`${tmp}/validator.err`, 500).toString("utf8").replace(/\n/g, " ")}`;
+            }
+            e(`${vendor} answered in the wrong shape (validator exit ${vrc})${vreason}${next}`);
+            lastWasTimeout = false;
+            anySchemaReject = true;
+            continue;
           }
         }
-        if (vrc !== 0) {
-          let vreason = "";
-          if (nonEmpty(`${tmp}/validator.err`)) {
-            vreason = `: ${tailBytes(`${tmp}/validator.err`, 500).toString("utf8").replace(/\n/g, " ")}`;
-          }
-          e(`${vendor} answered in the wrong shape (validator exit ${vrc})${vreason}${next}`);
+        banked = terminated(answer);
+      } else {
+        if (rc === 124) {
+          e(`${vendor} timed out after ${secs}s${next}`);
+          lastWasTimeout = true;
+        } else {
+          e(`${vendor} failed (exit ${rc})${next}`);
           lastWasTimeout = false;
-          anySchemaReject = true;
-          continue;
+        }
+        // The vendor's own last words. Without this a quota lockout, an expired
+        // auth, or a bad flag all read as a bare exit code, which takes a session
+        // to diagnose.
+        if (nonEmpty(`${tmp}/slot.err`)) {
+          e(`${vendor} stderr (last 500B): ${tailBytes(`${tmp}/slot.err`, 500).toString("utf8").replace(/\n/g, " ")}`);
         }
       }
-      process.env.POLICY_CHAIN_VENDOR = vendor;
-      process.env.POLICY_CHAIN_MODEL = model;
-      e(`answered: ${vendor}/${model} (row '${taskKind}')`);
-      if (outPath === "") emit(out, sink);
-      else {
-        const b = readFileSync(out);
-        appendFileSync(outPath, b);
-        if (b.length > 0 && b[b.length - 1] !== 0x0a) appendFileSync(outPath, "\n");
-      }
-      return 0;
-    }
-
-    if (rc === 124) {
-      e(`${vendor} timed out after ${secs}s${next}`);
-      lastWasTimeout = true;
-    } else {
-      e(`${vendor} failed (exit ${rc})${next}`);
+    } catch (x) {
+      const lost = x as NodeJS.ErrnoException;
+      if (lost?.code !== "ENOENT" || own.every((p) => existsSync(p))) throw x;
+      e(`${vendor}'s working files were removed mid-run (${lost.path})${next}`);
       lastWasTimeout = false;
     }
-    // The vendor's own last words. Without this a quota lockout, an expired
-    // auth, or a bad flag all read as a bare exit code, which takes a session
-    // to diagnose.
-    if (nonEmpty(`${tmp}/slot.err`)) {
-      e(`${vendor} stderr (last 500B): ${tailBytes(`${tmp}/slot.err`, 500).toString("utf8").replace(/\n/g, " ")}`);
-    }
+    if (banked === undefined) continue;
+    // Delivered outside the guard, and first, then claimed: the caller's output
+    // is not the walk's file, so a failed delivery is never a lost slot, and it
+    // must not leave an "answered:" line or POLICY_CHAIN_VENDOR behind it.
+    if (outPath === "") sink.out(banked);
+    else appendFileSync(outPath, banked);
+    process.env.POLICY_CHAIN_VENDOR = vendor;
+    process.env.POLICY_CHAIN_MODEL = model;
+    e(`answered: ${vendor}/${model} (row '${taskKind}')`);
+    return 0;
   }
 
   // A one-slot row prints no "trying next slot" line above, so this sentence is
@@ -1020,7 +1123,7 @@ function walk(
   // 3, the code callers already treat as "dispatch your own fresh-context agent".
   // Vendors that were ALIVE but answered in the wrong shape (125, below) are not
   // unavailable, so they keep the re-ask path instead.
-  if (!anySchemaReject && fallback === "fresh-context") {
+  if (!lastWasTimeout && !anySchemaReject && fallback === "fresh-context") {
     e(
       `no independent vendor for '${taskKind}' — fall back to a fresh-context review, NOT independent (the row's fallback)`,
     );
@@ -1061,7 +1164,15 @@ export function policyRunChain(taskKind: string, promptFile: string, opts: Chain
     return 2;
   }
   try {
-    return walk(taskKind, promptFile, validator, outPath, tmp, sink);
+    const rc = walk(taskKind, promptFile, validator, outPath, tmp, sink, opts.reviewer);
+    // The caller's output file, emptied above, sits in the same temp folder a
+    // wipe empties; a caller reads it on a failed walk too (spec-audit.ts's 125
+    // diagnostic), so it is put back, empty, rather than left to crash that read.
+    if (rc !== 0 && outPath !== "" && !existsSync(outPath)) {
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, "");
+    }
+    return rc;
   } finally {
     rmSync(tmp, { recursive: true, force: true });
     // One gate's shape test must not survive into the next gate's run in the

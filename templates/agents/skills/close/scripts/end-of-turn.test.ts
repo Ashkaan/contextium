@@ -11,8 +11,8 @@
 // Run: node --test --experimental-strip-types .agents/skills/close/scripts/end-of-turn.test.ts
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -21,12 +21,16 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { newNote, writeNote } from "../../implement/scripts/handoff-note.ts";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
+import { CHILD_LIMIT_MS, waitUntil } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "end-of-turn.ts");
@@ -525,6 +529,69 @@ test("a new --pause clears the earlier question's asked mark until its own reply
   assert.ok(existsSync(t.file("asked")));
 });
 
+// A question asked without --pause first was refused after the client had shown
+// it, and the user saw it twice. A reply that asks in the numbered form is its
+// own record.
+test("a reply asking a numbered question with lettered choices, with no --pause, is recorded as asked and passes", () => {
+  const ask =
+    "Row 4 of 4\n\nThe claim is true.\n\n1. Should I fix this?\n\n   a. Fix it now (recommended)\n\n   b. Close it as rejected\n";
+  // Report not delivered (rule 6): the same pass --pause would have given.
+  const t = thread();
+  closed(t);
+  const r = t.end(payload("claude", ask));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(existsSync(t.file("asked")), "asked is written");
+  assert.ok(existsSync(t.file("reopened")), "the close is paused for the answer");
+  assert.ok(!existsSync(t.file("paused")));
+  assert.equal(t.end(payload("claude", "The answer handled.")).code, 2, "a later turn without a new close is refused");
+  // Already paused for an earlier answer (rule 5): the next question passes too.
+  const u = thread();
+  closed(u);
+  u.put("report-delivered");
+  u.put("reopened");
+  const next = u.end(payload("claude", ask));
+  assert.equal(next.code, 0, next.stderr);
+  assert.ok(existsSync(u.file("asked")));
+  // An earlier --pause asked in other words: the numbered question settles it.
+  const v = thread();
+  closed(v);
+  v.pause(Q);
+  assert.equal(v.end(payload("claude", ask)).code, 0);
+  assert.ok(!existsSync(v.file("paused")), "the recorded question is consumed");
+  assert.ok(existsSync(v.file("asked")));
+  // Prose with no lettered choices is not a question in the form.
+  const w = thread();
+  closed(w);
+  w.put("report-delivered");
+  w.put("reopened");
+  for (const list of [
+    "1. Fixed the guide.\n2. Ruled the issue.",
+    "1. Tests passed\n   a. Unit tests passed\n   b. End to end passed",
+    "Ready?\n\n1. Tests passed\n\n   a. Unit tests passed",
+    "1. Is it live? Yes.\n\n2. Tests passed\n\n   a. Unit tests passed",
+    "1. Tests passed\n\nThe FAQ now says What changed?\n\na. Unit tests passed",
+    "1. Is it live? Yes.\n\nTests passed\n\na. Unit tests passed",
+    "1. Is it live? Yes.\n\nTests passed\n\na. Unit tests passed\n\nb. End to end passed",
+    "1. Is it live? It is.\n\nTests passed\n\na. Unit tests passed",
+  ])
+    assert.equal(w.end(payload("claude", list)).code, 2, list);
+  assert.ok(!existsSync(w.file("asked")));
+  // What explains a question stands between it and its choices.
+  for (const explained of [
+    "1. **Publish now?**\n\nThe tests passed and the review is done.\n\na. Publish\n\nb. Wait",
+    "1. Publish now? The tests passed.\n\na. Publish\n\nb. Wait",
+    "1. Publish now? No rush.\n\n   The tests passed.\n\n   a. Publish\n\n   b. Wait",
+    "1. Publish now?\n   a. Publish\n   b. Wait",
+    "1. Publish now? No, really, it’s your call.\n\na. Publish\n\nb. Wait",
+    "1. Publish now? No rush.\n\nThe tests passed and the review is done.\n\na. Publish\n\nb. Wait",
+  ]) {
+    const x = thread();
+    closed(x);
+    assert.equal(x.end(payload("claude", explained)).code, 0, explained);
+    assert.ok(existsSync(x.file("asked")), explained);
+  }
+});
+
 test("the asking turn passes when the reply carries the question; every later turn is refused until a new close", () => {
   const t = thread();
   closed(t);
@@ -540,6 +607,409 @@ test("the asking turn passes when the reply carries the question; every later tu
   assert.equal(t.end(payload("claude", "ok", true)).code, 0, "its second stop passes");
   rmSync(t.file("reopened")); // what land.ts does when a new close completes (land-cases Case 8)
   assert.equal(t.end(payload("claude", "Closed again.")).code, 0);
+});
+
+// The remote advances in its own clone. The build cannot see that
+// change through origin/main until the command actually fetches.
+const CHOICES = "1. Which plan?\n\na. A\n\nb. B";
+const RULE = ".agents/skills/implement-audit/SKILL.md";
+const BEFORE = "The unattended loop stops here.\n";
+const AFTER = "After the final review: closing rounds, up to three, and nobody is asked.\n";
+const ACCOUNT = '{"round":3,"final":true,"closing":0}';
+
+function build() {
+  const t = thread();
+  const wt = worktree();
+  const prod = worktree();
+  const edit = (repo: string, file: string, body: string) => {
+    mkdirSync(dirname(join(repo, file)), { recursive: true });
+    writeFileSync(join(repo, file), body);
+  };
+  edit(wt, ".agents/skills/close/scripts/land.ts", "// Workbench");
+  edit(wt, RULE, BEFORE);
+  land(wt);
+  const head = git(wt, "rev-parse", "HEAD").trim();
+  const upstream = join(dirname(wt), "publisher");
+  git(wt, "clone", "-q", join(dirname(wt), "origin.git"), upstream);
+  const publish = (file = RULE, body = AFTER) => {
+    edit(upstream, file, body);
+    land(upstream);
+    return git(upstream, "rev-parse", "HEAD").trim();
+  };
+  t.put("review.json", ACCOUNT);
+  ledger(t, prod, wt);
+  const t3 = t3Home({ native: t.tid, helper: HELPER });
+  const db = new DatabaseSync(join(t3, "userdata/statev2.sqlite"));
+  db.exec("create table orchestration_v2_projection_runs (thread_id text, run_id text, status text)");
+  db.prepare("insert into orchestration_v2_projection_runs values (?,?,?)").run(t.tid, "first", "running");
+  db.close();
+  const env = {
+    ...process.env,
+    HOME,
+    T3CODE_HOME: t3,
+    WORKBENCH_THREAD_ID: t.tid,
+    WORKBENCH_REVIEW_SLOT: "",
+    GIT_TRACE: t.file("git.log"),
+  };
+  const cli = (args: string[], cwd = wt, extra: NodeJS.ProcessEnv = {}, script = SCRIPT, input = ""): Run => {
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", script, ...args], {
+      encoding: "utf8",
+      cwd,
+      env: { ...env, ...extra },
+      input,
+    });
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+  };
+  const before = (cwd = wt, extra: NodeJS.ProcessEnv = {}, script = SCRIPT) =>
+    cli(["--before-ask"], cwd, extra, script);
+  const stop = (reply = CHOICES, second = false, session = "native") =>
+    t.end(payload("claude", reply, second, { cwd: prod, session_id: session }), { t3 });
+  const receipt = t.file("before-ask.json");
+  const fetches = () => readFileSync(t.file("git.log"), "utf8").match(/built-in: git fetch /g)?.length ?? 0;
+  return { t, wt, prod, head, publish, edit, t3, cli, before, stop, receipt, fetches };
+}
+
+function result(r: Run, code: number, line: string) {
+  assert.deepEqual(r, { code, stdout: line + "\n", stderr: "" });
+}
+
+test("preflight skips nonbuilds and helpers, refuses wrong roots, and a silent old CLI supplies no proof", () => {
+  const b = build();
+  const { t, wt, prod, before, cli, receipt } = b;
+  result(before(wt, { WORKBENCH_REVIEW_SLOT: "codex" }), 0, "SKIPPED helper");
+  result(before(wt, { WORKBENCH_THREAD_ID: HELPER }), 0, "SKIPPED helper");
+  const old = join(wt, "old.ts");
+  writeFileSync(old, "// --before-ask was unknown\n");
+  assert.deepEqual(before(wt, {}, old), { code: 0, stdout: "", stderr: "" });
+  assert.equal(cli(["--check-ask"]).code, 1);
+  assert.equal(cli(["--pause", Q]).code, 2);
+  assert.ok(!existsSync(t.file("paused")));
+  result(before(prod), 1, "UNAVAILABLE run from the ledger's Workbench root");
+  result(before(CWD), 1, "UNAVAILABLE run from the ledger's Workbench root");
+  rmSync(t.file("review.json"));
+  result(before(), 0, "SKIPPED no review");
+  assert.ok(!existsSync(receipt));
+  assert.equal(b.stop().code, 0);
+});
+
+test("a predecessor with a transferred ledger can use the question CLI without the successor's build proof", () => {
+  const b = build();
+  const note = newNote({ worktree: b.wt, branch: "main", owner: b.t.tid, project: "p", row: "R1", now: "now" });
+  b.t.put("worktrees");
+  writeNote(b.wt, note);
+  result(b.before(), 1, "UNAVAILABLE missing worktree ledger for handoff");
+  note.owner = "successor";
+  writeNote(b.wt, note);
+  result(b.before(), 1, "UNAVAILABLE missing worktree ledger for handoff");
+  note.lineage = [b.t.tid];
+  writeNote(b.wt, note);
+  result(b.before(), 0, "SKIPPED no review");
+  result(b.cli(["--check-ask", "--user-only"]), 0, "SKIPPED no review");
+  assert.equal(b.cli(["--pause", Q]).code, 0);
+  assert.ok(!existsSync(b.receipt));
+  assert.equal(b.fetches(), 0);
+  rmSync(b.t.file("worktrees"));
+  result(b.before(), 1, "UNAVAILABLE missing worktree ledger for handoff");
+});
+
+test("the Stop hook records a predecessor's question without requiring build proof", () => {
+  const b = build();
+  const note = newNote({ worktree: b.wt, branch: "main", owner: b.t.tid, project: "p", row: "R1", now: "now" });
+  writeNote(b.wt, { ...note, owner: "successor", lineage: [b.t.tid] });
+  b.t.put("worktrees");
+  const stopped = b.t.end(payload("claude", CHOICES, false, { cwd: join(b.wt, ".agents/skills"), session_id: "native" }), {
+    t3: b.t3,
+  });
+  assert.deepEqual(stopped, { code: 0, stdout: "", stderr: "" });
+  assert.ok(existsSync(b.t.file("asked")));
+});
+
+test("the Stop hook accepts a predecessor's follow-up after a question reopened the close", () => {
+  const b = build();
+  const note = newNote({ worktree: b.wt, branch: "main", owner: b.t.tid, project: "p", row: "R1", now: "now" });
+  b.t.put("worktrees");
+  b.t.put("reopened");
+  const stop = () =>
+    b.t.end(payload("claude", "The build continues in the successor.", false, { cwd: b.wt, session_id: "native" }), {
+      t3: b.t3,
+    });
+  writeNote(b.wt, { ...note, owner: "successor" });
+  assert.match(stop().stderr, /close is paused/);
+  writeNote(b.wt, { ...note, owner: "next-successor", lineage: [b.t.tid, "successor"] });
+  assert.deepEqual(stop(), { code: 0, stdout: "", stderr: "" });
+  closed(b.t);
+  assert.match(stop().stderr, PASTE, "an undelivered report still needs to be carried");
+});
+
+test("a predecessor can follow up when Git reports a symlink to the handoff worktree", () => {
+  const b = build();
+  const note = newNote({ worktree: b.wt, branch: "main", owner: b.t.tid, project: "p", row: "R1", now: "now" });
+
+  const alias = join(dirname(b.wt), "worktree-alias");
+  symlinkSync(b.wt, alias, "dir");
+  const bin = join(dirname(b.wt), "bin");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "git"),
+    `#!${process.execPath}
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args.join(" ") === "rev-parse --show-toplevel") console.log(${JSON.stringify(alias)});
+else process.exitCode = spawnSync("git", args, {
+  stdio: "inherit",
+  env: { ...process.env, PATH: ${JSON.stringify(process.env.PATH)} },
+}).status ?? 1;
+`,
+    { mode: 0o755 },
+  );
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  writeNote(b.wt, note);
+  result(b.before(alias, env), 0, `CURRENT ${b.head}`);
+
+  writeNote(b.wt, { ...note, owner: "successor", lineage: [b.t.tid] });
+  b.t.put("worktrees");
+  b.t.put("reopened");
+  result(b.before(alias, env), 0, "SKIPPED no review");
+});
+
+test("a reopened close stays paused when the ledger is missing or unreadable", () => {
+  const b = build();
+  const note = newNote({ worktree: b.wt, branch: "main", owner: b.t.tid, project: "p", row: "R1", now: "now" });
+  writeNote(b.wt, { ...note, owner: "successor", lineage: [b.t.tid] });
+  b.t.put("reopened");
+  rmSync(b.t.file("worktrees"));
+  const stop = () => b.t.end(payload("claude", "Follow-up.", false, { cwd: b.wt, session_id: "native" }), { t3: b.t3 });
+  assert.match(stop().stderr, /close is paused/);
+  ledger(b.t, b.wt);
+  chmodSync(b.t.file("worktrees"), 0);
+  assert.match(stop().stderr, /close is paused/);
+});
+
+for (const skill of ["review", "implement", "implement-audit", "close"]) {
+  test(`preflight detects a remote change in .agents/skills/${skill} before the local tracking ref moves`, () => {
+    const b = build();
+    const path = `.agents/skills/${skill}/rule with spaces.md`;
+    const pin = b.publish(path);
+    assert.equal(git(b.wt, "rev-parse", "origin/main").trim(), b.head);
+    result(b.before(), 3, `CHANGED ${pin}`);
+    assert.deepEqual(JSON.parse(readFileSync(b.receipt, "utf8")).paths, [path]);
+    assert.equal(b.fetches(), 1);
+    assert.equal(git(b.wt, "rev-parse", "HEAD").trim(), b.head);
+  });
+}
+
+test("preflight compares net content, preserving product and unrelated dirty edits", () => {
+  const b = build();
+  b.edit(b.wt, "a.txt", "dirty");
+  b.edit(b.prod, "a.txt", "dirty product");
+  result(b.before(), 0, `CURRENT ${b.head}`);
+  b.publish();
+  b.publish(RULE, BEFORE);
+  const pin = b.publish("journal/entry.md");
+  result(b.before(), 0, `CURRENT ${pin}`);
+  assert.equal(readFileSync(join(b.wt, "a.txt"), "utf8"), "dirty");
+  assert.equal(readFileSync(join(b.prod, "a.txt"), "utf8"), "dirty product");
+  const newer = b.publish();
+  b.edit(b.wt, RULE, AFTER);
+  result(b.before(), 0, `CURRENT ${newer}`);
+  assert.equal(b.fetches(), 3);
+});
+
+test("a successor reevaluates a review limit from the pinned file, without replaying completed work", () => {
+  const b = build();
+  const owner = thread();
+  owner.put("review.json", ACCOUNT);
+  rmSync(b.t.file("review.json"));
+  const note = newNote({ worktree: b.wt, branch: "main", owner: owner.tid, project: "p", row: "R1", now: "now" });
+  writeNote(b.wt, { ...note, owner: b.t.tid, lineage: [owner.tid] });
+  const pin = b.publish();
+  const sent = b.t.file("sent");
+  writeFileSync(sent, "once");
+  const visible: string[] = [];
+  const blocked = (rules: string) => !rules.includes("closing rounds");
+  assert.ok(blocked(readFileSync(join(b.wt, RULE), "utf8")));
+  const check = b.before();
+  result(check, 3, `CHANGED ${pin}`);
+  const receipt = JSON.parse(readFileSync(b.receipt, "utf8"));
+  assert.deepEqual(
+    [receipt.thread, receipt.owner, receipt.turn, receipt.head, receipt.pin, receipt.result],
+    [b.t.tid, owner.tid, "first", b.head, pin, "CHANGED"],
+  );
+  assert.ok(!existsSync(owner.file("before-ask.json")));
+  const rules = git(b.wt, "show", `${receipt.pin}:${receipt.paths[0]}`);
+  if (blocked(rules)) visible.push("One more review?");
+  assert.deepEqual(visible, []);
+  assert.ok(!existsSync(b.t.file("paused")));
+  assert.equal(b.cli(["--pause", Q]).code, 2, "changed guidance needs acknowledgement");
+  assert.equal(b.cli(["--check-ask", "--reevaluated", b.head]).code, 1);
+  result(b.cli(["--check-ask", "--reevaluated", pin]), 0, `READY ${pin}`);
+  assert.equal(b.cli(["--pause", Q]).code, 0);
+  visible.push(Q);
+  assert.equal(b.stop(Q).code, 0);
+  assert.deepEqual(visible, [Q]);
+  assert.ok(!existsSync(b.receipt));
+  assert.ok(existsSync(b.t.file("asked")));
+  assert.equal(b.stop().code, 2, "the successor still needs proof for another question");
+  assert.equal(readFileSync(owner.file("review.json"), "utf8"), ACCOUNT);
+  assert.equal(readFileSync(sent, "utf8"), "once");
+  assert.equal(readFileSync(join(b.wt, RULE), "utf8"), BEFORE);
+  assert.equal(b.fetches(), 1);
+});
+
+test("preflight stops on a second relevant update, without retrying the fetch", () => {
+  const b = build();
+  const pin = b.publish();
+  result(b.before(), 3, `CHANGED ${pin}`);
+  b.publish(RULE, "again");
+  git(b.wt, "fetch", "-q", "origin");
+  result(b.cli(["--check-ask", "--reevaluated", pin]), 1, "UNAVAILABLE upstream build rules changed again");
+  assert.equal(b.fetches(), 1);
+  assert.equal(b.stop().code, 2);
+  assert.ok(existsSync(b.t.file("asked")));
+});
+
+test("preflight names overlapping edits, an unfinished merge and invalid or conflicting handoffs", () => {
+  const b = build();
+  b.publish();
+  b.edit(b.wt, RULE, "local");
+  result(b.before(), 1, `UNAVAILABLE reconcile local edits to ${RULE}`);
+  assert.equal(readFileSync(join(b.wt, RULE), "utf8"), "local");
+  b.edit(b.wt, ".git/MERGE_HEAD", b.head + "\n");
+  result(b.before(), 1, "UNAVAILABLE merge in progress");
+  rmSync(join(b.wt, ".git/MERGE_HEAD"));
+  b.edit(b.wt, ".git/workbench-handoff.json", "bad");
+  assert.match(b.before().stdout, /^UNAVAILABLE .*handoff note is not JSON/);
+  const note = newNote({ worktree: b.wt, branch: "main", owner: b.t.tid, project: "p", row: "R1", now: "now" });
+  writeNote(b.wt, { ...note, owner: "different" });
+  result(b.before(), 1, "UNAVAILABLE conflicting handoff owner");
+  writeNote(b.wt, { ...note, auditOwner: "../unsafe" });
+  result(b.before(), 1, "UNAVAILABLE conflicting handoff owner");
+  writeNote(b.wt, note);
+  writeNote(b.prod, { ...note, worktree: b.prod, auditOwner: "other", lineage: ["other"] });
+  result(b.before(), 1, "UNAVAILABLE conflicting handoff owner");
+});
+
+test("a vanished or malformed ledger and an unreadable review marker never count as no review", () => {
+  const b = build();
+  rmSync(b.t.file("review.json"));
+  mkdirSync(b.t.file("review.json"));
+  assert.match(b.before().stdout, /^UNAVAILABLE .*review.json/);
+  rmSync(b.t.file("review.json"), { recursive: true });
+  const owner = thread();
+  owner.put("review.json", ACCOUNT);
+  const note = newNote({ worktree: b.wt, branch: "main", owner: owner.tid, project: "p", row: "R1", now: "now" });
+  writeNote(b.wt, { ...note, owner: b.t.tid, lineage: [owner.tid] });
+  b.t.put("worktrees", "malformed");
+  assert.match(b.before().stdout, /^UNAVAILABLE .*ledger/);
+  rmSync(b.t.file("worktrees"));
+  assert.match(b.before().stdout, /^UNAVAILABLE .*ledger/);
+});
+
+test("a second rule change leaves the independent question visible without asking twice", () => {
+  const b = build();
+  result(b.before(), 0, `CURRENT ${b.head}`);
+  b.publish();
+  git(b.wt, "fetch", "-q", "origin");
+  assert.equal(b.cli(["--check-ask"]).code, 1);
+  result(b.cli(["--check-ask", "--user-only"]), 0, "READY user-only");
+  assert.equal(b.stop().code, 0);
+  assert.equal(b.fetches(), 1);
+});
+
+test("untracked additions with identical bytes are current, different bytes block", () => {
+  const b = build();
+  const file = ".agents/skills/close/new rule.md";
+  const pin = b.publish(file, AFTER);
+  b.edit(b.wt, file, AFTER);
+  result(b.before(), 0, `CURRENT ${pin}`);
+  b.edit(b.wt, file, "local");
+  result(b.before(), 1, `UNAVAILABLE reconcile local edits to ${file}`);
+});
+
+test("a failed fetch cannot waive policy but a user-only decision still passes once", () => {
+  const b = build();
+  git(b.wt, "remote", "remove", "origin");
+  result(b.before(), 1, "UNAVAILABLE git fetch origin/main failed");
+  assert.equal(b.cli(["--check-ask"]).code, 1);
+  assert.equal(b.cli(["--pause", Q]).code, 2);
+  result(b.cli(["--check-ask", "--user-only"]), 0, "READY user-only");
+  assert.equal(b.stop().code, 0);
+  assert.ok(!existsSync(b.receipt));
+  assert.equal(b.stop().code, 2);
+});
+
+test("preflight distinguishes timeouts, missing upstream and unrelated histories from current", () => {
+  const b = build();
+  const stub = join(b.wt, "git");
+  const real = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(
+    stub,
+    `#!/usr/bin/env node
+const args=process.argv.slice(2);
+if (args.includes("fetch")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,60000);
+process.exit(require("node:child_process").spawnSync(${JSON.stringify(real)},args,{stdio:"inherit"}).status);
+`,
+    { mode: 0o755 },
+  );
+  result(
+    b.before(b.wt, { PATH: b.wt + ":" + process.env.PATH, END_OF_TURN_TEST_FETCH_MS: "150" }),
+    1,
+    "UNAVAILABLE git fetch origin/main timed out",
+  );
+  git(b.wt, "remote", "set-url", "origin", join(ROOT, "absent"));
+  result(b.before(), 1, "UNAVAILABLE git fetch origin/main failed");
+  const foreign = worktree();
+  git(foreign, "checkout", "--orphan", "other");
+  git(foreign, "commit", "-qm", "other");
+  git(b.wt, "remote", "set-url", "origin", foreign);
+  git(foreign, "branch", "-f", "main", "HEAD");
+  result(b.before(), 1, "UNAVAILABLE git merge-base failed");
+});
+
+test("normal numbered question consumes the proof once, helpers leave it alone, a new turn needs its own", () => {
+  const b = build();
+  result(b.before(), 0, `CURRENT ${b.head}`);
+  result(b.cli(["--check-ask"]), 0, `READY ${b.head}`);
+  assert.equal(b.stop(CHOICES, false, "helper").code, 0);
+  assert.ok(existsSync(b.receipt));
+  assert.ok(!existsSync(b.t.file("asked")));
+  assert.equal(b.stop().code, 0);
+  assert.ok(!existsSync(b.receipt));
+  assert.equal(b.stop("Done.").code, 2, "the visible question reopened the work");
+  assert.equal(b.stop().code, 2);
+  assert.equal(b.stop(CHOICES, true).code, 0);
+  result(b.before(), 0, `CURRENT ${b.head}`);
+  const db = new DatabaseSync(join(b.t3, "userdata/statev2.sqlite"));
+  db.exec("update orchestration_v2_projection_runs set run_id='second'");
+  db.close();
+  assert.equal(b.stop().code, 2, "a receipt cannot cross turns");
+  result(b.before(), 0, `CURRENT ${b.head}`);
+  assert.equal(b.stop().code, 0);
+  assert.equal(b.fetches(), 3);
+});
+
+test("the local hook detects post-check drift and a missing or corrupted receipt for either question form", () => {
+  const b = build();
+  result(b.before(), 0, `CURRENT ${b.head}`);
+  assert.equal(b.cli(["--pause", Q]).code, 0);
+  b.publish();
+  git(b.wt, "fetch", "-q", "origin");
+  const stale = b.stop(Q);
+  assert.equal(stale.code, 2);
+  assert.match(stale.stderr, /--before-ask/);
+  assert.ok(existsSync(b.t.file("asked")));
+  assert.ok(!existsSync(b.t.file("paused")));
+  assert.equal(b.stop("Checking.", true).code, 0);
+  for (const field of ["thread", "owner", "head", "result"]) {
+    result(b.before(), 3, `CHANGED ${git(b.wt, "rev-parse", "origin/main").trim()}`);
+    const data = JSON.parse(readFileSync(b.receipt, "utf8"));
+    b.t.put("before-ask.json", JSON.stringify({ ...data, [field]: "wrong" }));
+    assert.equal(b.stop().code, 2, field);
+    assert.ok(!existsSync(b.receipt));
+  }
+  b.t.put("before-ask.json", "bad");
+  assert.equal(b.stop().code, 2);
+  assert.equal(b.fetches(), 5, "the hook never fetches");
 });
 
 test("a question recorded as a numbered list passes when the reply prints it as that list", () => {
@@ -583,7 +1053,7 @@ test("the second stop of an asking turn passes and consumes the pause; an interr
   // The asking turn was interrupted: no turn end ran. The next one consumes it.
   assert.equal(u.end(payload("claude", `Asking again: ${Q}`)).code, 0);
   assert.ok(!existsSync(u.file("paused")));
-  assert.equal(u.end(payload("claude", "His answer handled.")).code, 2);
+  assert.equal(u.end(payload("claude", "The answer handled.")).code, 2);
 });
 
 test("a refused second close (closed cleared, closed-once kept) still refuses work not landed", () => {
@@ -815,4 +1285,120 @@ test("a session lookup that stalls gives up in time for today's check, through t
   assert.doesNotMatch(r.stderr, /stopped after/, "the wrapper did not have to stop it");
   assert.match(stateLog(t), /session id not looked up: .*no answer within 2000 ms/);
   assert.ok(Date.now() - started < 9_000, "it did not wait for the stalled lookup");
+});
+
+// ── Rule 0c: a turn does not end while its landing runs ───────────────────
+// land.ts holds `landing.lock` for its whole life; a holder here stands in
+// for it (the real landing is land-cases.ts Case 33).
+
+/** A process holding the thread's landing lock until stop(). */
+async function landing(t: Thread, signal: NodeJS.Signals = "SIGTERM"): Promise<{ stop: () => Promise<void> }> {
+  const child = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--experimental-strip-types",
+      "-e",
+      `import { holdLock } from ${JSON.stringify(join(HERE, "../../../packages/file-lock/file-lock.ts"))};
+       holdLock(process.argv[1]); process.stdout.write("held"); setInterval(() => {}, 1000);`,
+      t.file("landing.lock"),
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  const gone = new Promise<void>((done) => child.on("exit", () => done()));
+  let said = "";
+  child.stdout.on("data", (b: Buffer) => {
+    said += b.toString();
+  });
+  await waitUntil(() => said === "held", "the stand-in landing holds the lock");
+  return {
+    stop: async () => {
+      child.kill(signal);
+      await gone;
+    },
+  };
+}
+const RUNNING = /landing is still running/;
+
+test("0c: while the thread's landing runs no stop ends the turn, first or second, on every covered harness", async () => {
+  const t = thread();
+  const l = await landing(t);
+  try {
+    for (const h of ["claude", "codex", "grok"] as const)
+      for (const second of [false, true]) {
+        const r = t.end(payload(h, "I will pick up when it finishes.", second), { harness: h });
+        assert.equal(r.code, 2, `${h}, second=${second}: ${r.stderr}`);
+        assert.match(r.stderr, RUNNING);
+        assert.match(r.stderr, /--wait-landing/);
+      }
+  } finally {
+    await l.stop();
+  }
+  assert.equal(t.end(payload("claude", "Done.")).code, 0, "once it has ended the turn ends");
+});
+
+test("0c: a landing killed outright holds nothing", async () => {
+  const t = thread();
+  const l = await landing(t, "SIGKILL");
+  await l.stop();
+  assert.ok(existsSync(t.file("landing.lock")), "its lock file is left behind");
+  assert.equal(t.end(payload("claude", "Done.")).code, 0);
+});
+
+test("0c: a reply refused for a running landing records nothing: no question asked, no report delivered, the pause kept", async () => {
+  const t = thread();
+  closed(t);
+  t.put("paused", "Which one?\n");
+  const l = await landing(t);
+  try {
+    assert.equal(t.end(payload("claude", `1. Which one?\n\na. This\n\n${PROOF}`)).code, 2);
+  } finally {
+    await l.stop();
+  }
+  for (const f of ["asked", "report-delivered"]) assert.ok(!existsSync(t.file(f)), `${f} was written`);
+  assert.ok(existsSync(t.file("paused")));
+});
+
+test("0c: a helper's turn is not held by its parent's landing", async () => {
+  const t = thread();
+  const t3 = t3Home({ "sess-helper": HELPER });
+  const l = await landing(t);
+  try {
+    const r = t.end(payload("claude", "My answer.", false, { session_id: "sess-helper" }), { t3 });
+    assert.equal(r.code, 0, r.stderr);
+  } finally {
+    await l.stop();
+  }
+});
+
+test("0c: a lock file that cannot be tried allows the reply and logs why", () => {
+  const t = thread();
+  mkdirSync(t.file("landing.lock"));
+  assert.equal(t.end(payload("claude", "Done.")).code, 0);
+  assert.match(stateLog(t), /landing\.lock/);
+});
+
+test("--wait-landing: nothing running answers at once; a running one is waited for, then exits 3 at the limit", async () => {
+  const t = thread();
+  const wait = (...args: string[]) =>
+    spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, "--wait-landing", ...args], {
+      cwd: CWD,
+      encoding: "utf8",
+      env: { ...process.env, HOME, T3CODE_HOME: join(ROOT, "no-t3"), WORKBENCH_THREAD_ID: t.tid },
+      timeout: CHILD_LIMIT_MS,
+    });
+  let r = wait();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /no landing is running/);
+  const l = await landing(t);
+  try {
+    r = wait("1");
+    assert.equal(r.status, 3, r.stdout + r.stderr);
+    assert.match(r.stdout, /still running/);
+  } finally {
+    await l.stop();
+  }
+  r = wait("1");
+  assert.equal(r.status, 0, r.stderr);
+  for (const bad of ["0", "x", "-1", "9999"]) assert.equal(wait(bad).status, 2, bad);
 });

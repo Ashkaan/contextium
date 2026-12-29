@@ -114,9 +114,80 @@ export type LiveCheck = { id: string; target: string; kind: "command" | "evidenc
 export type Parsed = { checks: LiveCheck[]; warnings: string[]; errors: string[] };
 export type Revision = { deploymentId: string; sourceCommit: string | null };
 
-/** A pipe (not `||`) into `grep` with -q/-m/--quiet/--silent/--max-count, or into `head`. */
+/** A pipe (`|` or `|&`, not `||`) into `grep` with -q/-m/--quiet/--silent/--max-count, or into `head`.
+ *  Read over shellCode's output, where a character the shell takes as data is
+ *  U+0001 (one no command holds): a flag ends at a space or at that mark
+ *  (`"-m 1"` is -m with its value), but only a real space starts one
+ *  (`'flag -q text'` is a pattern). */
 const EARLY_EXIT_READER =
-  /(?<!\|)\|(?!\|)\s*(?:!\s*)?(?:grep\b[^|;&]*?\s(?:-[a-zA-Z]*[qm][a-zA-Z0-9]*|--quiet|--silent|--max-count(?:=\S*)?)(?=\s|$)|head\b)/;
+  /(?<!\|)\|&?(?!\|)\s*(?:!\s*)?(?:grep\b[^|;&]*?\s(?:-[a-zA-Z]*[qm][a-zA-Z0-9]*|--quiet|--silent|--max-count(?:=\S*)?)(?=[\s\u0001]|$)|head(?![\w\u0001]))/;
+
+/** Does a command body pipe into a reader that stops early? The one rule, shared
+ *  by this parser and .agents/skills/implement/scripts/e2e-record.ts. */
+export function stopsEarly(body: string): boolean {
+  return EARLY_EXIT_READER.test(shellCode(body));
+}
+
+/** One quoted or escaped character: a separator, a quote mark or a space there is
+ *  data and splits no words, so it becomes U+0001; any other is itself. */
+const literal = (c: string): string => (/[\s|&;()'"`$\\]/.test(c) ? "\u0001" : c);
+
+/**
+ * <body> as the words bash makes of it: quote marks go, so `gr"ep" -"q"` reads
+ * `grep -q`, and every separator the shell takes as data (inside single quotes,
+ * inside double quotes outside a `$(…)` or backtick in them, or escaped) becomes
+ * U+0001. So `printf "a | head"` holds no pipe while `yes | "head"` and
+ * `"$(yes | head)"` still do.
+ */
+export function shellCode(input: string): string {
+  // A literal U+0001 in the command is data: it becomes "?" first, so every
+  // U+0001 in the result is one this scan marked.
+  const body = input.replaceAll("\u0001", "?");
+  type Frame = "cmd" | "sub" | "sq" | "dq" | "bt";
+  const stack: Frame[] = ["cmd"];
+  const parens: number[] = [];
+  let out = "";
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i] ?? "";
+    const top = stack[stack.length - 1];
+    if (top === "sq") {
+      if (c === "'") stack.pop();
+      else out += literal(c);
+    } else if (c === "\\") {
+      // In double quotes a backslash escapes only $ ` " \ and a newline.
+      const next = body[++i] ?? "";
+      if (top === "dq" && !/[$`"\\\n]/.test(next)) out += literal(c);
+      if (next !== "\n") out += literal(next);
+    } else if (c === "$" && body[i + 1] === "(") {
+      stack.push("sub");
+      parens.push(0);
+      out += "$(";
+      i++;
+    } else if (c === "`") {
+      if (top === "bt") stack.pop();
+      else stack.push("bt");
+      out += c;
+    } else if (c === '"') {
+      if (top === "dq") stack.pop();
+      else stack.push("dq");
+    } else if (top === "dq") {
+      out += literal(c);
+    } else if (c === "'") {
+      stack.push("sq");
+    } else {
+      if (top === "sub" && c === "(") parens[parens.length - 1] = (parens[parens.length - 1] ?? 0) + 1;
+      else if (top === "sub" && c === ")") {
+        const d = parens[parens.length - 1] ?? 0;
+        if (d === 0) {
+          stack.pop();
+          parens.pop();
+        } else parens[parens.length - 1] = d - 1;
+      }
+      out += c;
+    }
+  }
+  return out;
+}
 
 const ID = /^[a-z0-9-]+$/;
 /** How far back the deployment history is read: 10 pages of 100. */
@@ -201,7 +272,7 @@ export function parseLiveChecks(text: string): Parsed {
       out.errors.push(`${n}: unknown kind "${kind}" — command or evidence`);
       continue;
     }
-    if (kind === "command" && EARLY_EXIT_READER.test(body)) {
+    if (kind === "command" && stopsEarly(body)) {
       out.errors.push(
         `${n}: id "${id}" pipes into a reader that stops early (grep -q, grep -m, head), which fails under pipefail when the writer is still writing — capture first: P=$(…) && grep -q … <<<"$P"`,
       );

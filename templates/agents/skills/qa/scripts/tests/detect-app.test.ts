@@ -41,6 +41,11 @@ test("astro-cf via dep", () =>
   assert.equal(run(mkrepo('{"dependencies":{"astro":"5","wrangler":"3"}}')), "astro-cf|0"));
 test("astro-cf via wrangler.toml", () =>
   assert.equal(run(mkrepo('{"dependencies":{"astro":"5"}}', ["wrangler.toml"])), "astro-cf|0"));
+test("astro-cf via cloudflare.config.ts (adapter 15, no Wrangler file or dep)", () =>
+  assert.equal(
+    run(mkrepo('{"dependencies":{"astro":"7","@astrojs/cloudflare":"15"}}', ["cloudflare.config.ts"])),
+    "astro-cf|0",
+  ));
 test("astro plain", () => assert.equal(run(mkrepo('{"dependencies":{"astro":"5"}}')), "astro|0"));
 test("vite", () => assert.equal(run(mkrepo('{"devDependencies":{"vite":"5"}}')), "vite|0"));
 test("static dist", () => assert.equal(run(mkrepo(undefined, [], ["dist"])), "static|0"));

@@ -9,7 +9,7 @@
 // Needs a Playwright with an installed chromium (the same one screenshot.ts
 // uses); without it every case reports SKIP rather than a pass.
 //
-// Run: node --experimental-strip-types .agents/skills/run.ts qa/scripts/tests/sign-access.browser.test.ts
+// Run: node --test --experimental-strip-types .agents/skills/qa/scripts/tests/sign-access.browser.test.ts
 //
 // peers:
 //   .agents/skills/qa/scripts/lib.ts (qaSignAccess, qaSignedHeaders)
@@ -20,10 +20,19 @@ import { createHash } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { createRequire } from "node:module";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { Browser, Route } from "playwright";
 import { qaPlaywrightNodeModules, qaSignAccess } from "../lib.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { waitUntil } from "../../../../packages/test-limits/test-limits.ts";
+
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
+const SCRATCH = mkdtempSync(join(tmpdir(), "sign-access-"));
+process.env.TMPDIR = SCRATCH;
+after(() => rmSync(SCRATCH, { recursive: true, force: true }));
 
 const NODE_MODULES = qaPlaywrightNodeModules();
 const SKIP = NODE_MODULES === undefined ? "no Playwright with an installed chromium" : false;
@@ -234,6 +243,7 @@ describe("qaSignAccess in Chromium", { skip: SKIP }, () => {
     const { ctx, page, socketsSeen } = await open("/sockets");
     try {
       await page.waitForFunction(() => (window as unknown as { got: string[] }).got.length >= 2, null, {
+        // not a hang limit: a browser deadline
         timeout: 5000,
       });
       const got = await page.evaluate(() => (window as unknown as { got: string[] }).got);
@@ -260,6 +270,7 @@ describe("qaSignAccess in Chromium", { skip: SKIP }, () => {
       await page.waitForFunction(
         () => (window as unknown as { events: string[] }).events.includes("closed /refused"),
         null,
+        // not a hang limit: a browser deadline
         { timeout: 5000 },
       );
       const events = await page.evaluate(() => (window as unknown as { events: string[] }).events);
@@ -274,12 +285,12 @@ describe("qaSignAccess in Chromium", { skip: SKIP }, () => {
     const { ctx, page } = await open("/sockets");
     try {
       await page.waitForFunction(() => (window as unknown as { got: string[] }).got.length >= 2, null, {
+        // not a hang limit: a browser deadline
         timeout: 5000,
       });
       const before = socketsEnded.filter((e) => e === "site /live").length;
       await page.evaluate(() => (window as unknown as { own: WebSocket }).own.close(1000, "done"));
-      for (let i = 0; i < 50 && socketsEnded.filter((e) => e === "site /live").length === before; i++)
-        await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => socketsEnded.filter((e) => e === "site /live").length > before, "the site socket's end");
       assert.equal(socketsEnded.filter((e) => e === "site /live").length, before + 1);
     } finally {
       await ctx.close();
@@ -368,6 +379,7 @@ describe("qaSignAccess on a local run", { skip: SKIP }, () => {
       const res = await page.goto(`${base}/`, { waitUntil: "networkidle" });
       assert.equal(res?.status(), 200);
       await page.waitForFunction(() => (window as unknown as { events: string[] }).events.length > 0, null, {
+        // not a hang limit: a browser deadline
         timeout: 5000,
       });
       assert.deepEqual(await page.evaluate(() => (window as unknown as { events: string[] }).events), ["open"]);

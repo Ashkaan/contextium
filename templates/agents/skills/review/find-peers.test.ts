@@ -22,6 +22,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
 
 const SCRIPT_UNDER_TEST = path.join(path.dirname(fileURLToPath(import.meta.url)), "find-peers.ts");
 const WORK = mkdtempSync(path.join(os.tmpdir(), "find-peers-test-"));
@@ -40,7 +41,7 @@ function run(cwd: string, args: string[], env: Record<string, string> = {}): Run
     cwd,
     encoding: "utf8",
     env: { ...process.env, ...env },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: r.stdout, err: r.stderr };
 }

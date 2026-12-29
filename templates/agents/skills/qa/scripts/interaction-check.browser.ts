@@ -45,6 +45,14 @@
 // keeps the page on screen. NOT held: GET navigations and GET page resources,
 // which are reads by contract. Pressing Delete here deletes nothing.
 //
+// A page is judged only once it has finished loading: nothing it draws with
+// still on its way, and its buttons and text still (`settle`). One that has not
+// finished 90 s after its load began is one `unloadable` line naming the file
+// it waited for; one that has loaded and by then answers no check gets the same
+// line, naming the check. A page that shows no button to press is loaded and
+// listed once more before that is believed: on a busy machine a loading screen
+// reads as a page with no buttons, and passed.
+//
 // An element marked `data-qa-feedback="<reason>"` is skipped and listed, for
 // the rare control whose correct response is off screen; the reason is the
 // reviewer's to accept.
@@ -56,7 +64,7 @@
 // Run by interaction-check.ts as its own process. Argv: <base-url> <pages,
 // space-separated> [<checks>: all (the default) | cut-off, which runs that
 // check alone and presses nothing]. Env: QA_PW_PARENT (the dir whose node_modules holds the
-// Playwright to use). Stdin, optional: one JSON object
+// Playwright to use); for tests only, QA_LOADING_MS replaces the 90 s. Stdin, optional: one JSON object
 // `{"access": {"id": …, "secret": …} | null, "actAs": "<email>", "jwt": "<token>"}`
 // — the CF-Access pair, the person the probe acts as, and a local run's Access
 // token. They travel on stdin because they are secrets: argv is in every
@@ -65,21 +73,27 @@
 // Output: `INTERACTION <route> <kind> <detail>` per finding (kinds:
 // blank-while-loading, no-feedback, unpressed, covered, cut-off, unloadable), `SKIPPED <route>
 // "<label>" <reason>` per opt-out, one `interaction: …` summary line.
-// Exit 0 clean, 9 findings, 1 a route did not load, 2 an unknown <checks>.
+// Exit 0 clean, 9 findings, 1 a route did not load or never finished loading, 2 an unknown <checks>.
 //
 // peers:
 //   .agents/skills/qa/scripts/interaction-check.ts
 //   .agents/skills/qa/scripts/tests/interaction-check.browser.test.ts
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { readStdinText } from "../../../packages/stdin-text/stdin-text.ts";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import type { BrowserContext, Page, Request, Route } from "playwright";
-import { type CfAccessPair, qaAccessHeaders, qaSignAccess } from "./lib.ts";
+import { type CfAccessPair, qaAccessHeaders, qaRouteUrl, qaSignAccess } from "./lib.ts";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
-import { gotoSurvivingNetworkChange } from "./nav.ts";
+import {
+  type CutWatch,
+  cutOnEveryTry,
+  retakeWhenCut,
+  retakingAfterCut,
+} from "../../../packages/network-cut/network-cut.ts";
 
 async function main(): Promise<void> {
   const require = createRequire(`${process.env.QA_PW_PARENT}/`);
@@ -94,13 +108,13 @@ async function main(): Promise<void> {
   const BLANK_AFTER_MS = 1000;
   const FEEDBACK_MS = 150;
   const HOVER_SETTLE_MS = 60;
-  const QUIET_CAP_MS = 2000;
   const STABLE_MS = 1200;
   const STABLE_POLL_MS = 200;
   const STABLE_CAP_MS = 8000;
+  /** How long one load may take to finish, from when its page is made. A sound page can take 39 s on a busy machine. */
+  const LOADING_CAP_MS = Number(process.env.QA_LOADING_MS) || 90_000;
   const MAX_BUTTONS = 25;
   const ROUTE_POOL = 4;
-  const NAV_TIMEOUT_MS = 30_000;
   const BUTTONS = "button, [role=button], input[type=submit], input[type=button]";
   /** Everything a tap can land on, for the covered check: links and tabs as well as buttons. */
   const CONTROLS = "a[href], button, [role=button], [role=tab], summary, select, input:not([type=hidden])";
@@ -113,9 +127,14 @@ async function main(): Promise<void> {
   const TOUCH_WIDTH = 390;
 
   /** The auth options on stdin; none when stdin is a terminal or empty. */
-  function readAuth(): { access: CfAccessPair | undefined; actAs: string; jwt: string } {
-    const text = process.stdin.isTTY ? "" : readFileSync(0, "utf8").trim();
-    if (text === "") return { access: undefined, actAs: "", jwt: "" };
+  function readAuth(): {
+    access: CfAccessPair | undefined;
+    actAs: string;
+    jwt: string;
+    expect: Record<string, number>;
+  } {
+    const text = process.stdin.isTTY ? "" : readStdinText().trim();
+    if (text === "") return { access: undefined, actAs: "", jwt: "", expect: {} };
     const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
     const v: unknown = JSON.parse(text);
     const o = isObj(v) ? v : {};
@@ -128,12 +147,21 @@ async function main(): Promise<void> {
       access,
       actAs: typeof o.actAs === "string" ? o.actAs : "",
       jwt: typeof o.jwt === "string" ? o.jwt : "",
+      // The routes that answer an error status by design (--expect-status), each with its one code.
+      expect: isObj(o.expect)
+        ? Object.fromEntries(Object.entries(o.expect).filter((e): e is [string, number] => typeof e[1] === "number"))
+        : {},
     };
   }
   // The person the token acts as on an app that declares PROBE_ACTS_AS; only with the token.
   const auth = readAuth();
   // Sent to the site only, never to a CDN it loads from (qaSignAccess).
   const accessHeaders = qaAccessHeaders(auth.access, auth.actAs, auth.jwt);
+  /** The one error code an --expect-status route answers by design, found by the route as named (its leading "/"
+   *  added, as screenshot.ts reads it), never by the URL it resolves to: "/nested/../gone" is not "/gone". */
+  const expectedFor = (route: string): number | undefined => auth.expect[route.startsWith("/") ? route : `/${route}`];
+  /** The URL a route is loaded at: the one rule screenshot.ts and a11y.ts use too (`qaRouteUrl`). */
+  const urlFor = (route: string): string => qaRouteUrl(base, route);
 
   const isData = (req: Request): boolean => ["fetch", "xhr"].includes(req.resourceType());
 
@@ -203,7 +231,7 @@ async function main(): Promise<void> {
    *  are, the <html> element's attributes, and every ARIA state. Classes and
    *  inline styles are left out on purpose, so a button that only greys out or
    *  fades reads as unchanged. */
-  const pageState = (): string => {
+  function pageState(): string {
     const boxes: string[] = [];
     for (const el of document.body ? document.body.querySelectorAll("*") : []) {
       const r = el.getBoundingClientRect();
@@ -219,7 +247,7 @@ async function main(): Promise<void> {
       .join(";");
     const html = [...document.documentElement.attributes].map((a) => `${a.name}=${a.value}`).join(" ");
     return [location.href, html, aria, document.body ? document.body.innerText : "", boxes.join("|")].join("\n");
-  };
+  }
 
   // Playwright starts Chromium with --disable-dev-shm-usage, so Chromium backs
   // its shared memory with `.org.chromium.Chromium.*` files in TMPDIR, each
@@ -228,15 +256,148 @@ async function main(): Promise<void> {
   // them into /tmp. The browser gets a TMPDIR of its own, removed once it closes.
   const browserTmp = mkdtempSync(join(tmpdir(), "interaction-browser-"));
   const browser = await chromium.launch({ env: { ...process.env, TMPDIR: browserTmp } });
-  const findings: string[] = [];
-  const skipped: string[] = [];
-  let pressed = 0;
-  let candidates = 0;
+  /** What one page load was judged to show; it reaches the run's totals only when the load is kept. */
+  interface Tally {
+    findings: string[];
+    skipped: string[];
+    pressed: number;
+    candidates: number;
+  }
+  const noTally = (): Tally => ({ findings: [], skipped: [], pressed: 0, candidates: 0 });
+  const total = noTally();
   let unloadable = 0;
 
   type Screen = { viewport: { width: number; height: number }; isMobile?: boolean; hasTouch?: boolean };
   const DESKTOP: Screen = { viewport: { width: 1440, height: 900 } };
   const PHONE: Screen = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
+
+  /** What a page has asked for since it was made, and when its load has to be finished by. */
+  interface Loading {
+    deadline: number;
+    /** The addresses of the requests its drawing waits on, still on their way, oldest first. */
+    open: () => string[];
+    /** How many of those have started or ended, when the last one did, and its address. */
+    events: number;
+    lastAt: number;
+    lastUrl: string;
+    /** Whether the buttons, and no request, were what last kept `settle` waiting. */
+    buttonsMoved: boolean;
+    /** What the document on screen answered; undefined when the browser has not said. */
+    status: () => number | undefined;
+  }
+  const loadings = new WeakMap<Page, Loading>();
+  /** What a page draws with, as Chrome names it. An image, a font, a video or a beacon draws no button. */
+  const DRAWS_WITH = ["Document", "Script", "Stylesheet", "Fetch", "XHR"];
+
+  /**
+   * Keeps `page`'s Loading from now on. Call before its first navigation.
+   *
+   * It reads Chrome's own events, not Playwright's, because only they say which
+   * document asked for a file. When a page sends itself elsewhere, Chrome never
+   * says how the old document's requests ended, and one can still start while
+   * the new page is on its way; neither is the new page's to wait for. Chrome
+   * also tells a new document (`Page.frameNavigated`) from an address changed in
+   * place, which ends nothing.
+   */
+  async function trackLoading(page: Page): Promise<void> {
+    const now = Date.now();
+    const asked = new Map<string, { url: string; document: string; page: boolean }>();
+    const answered = new Map<string, number>();
+    let top = "";
+    let current = "";
+    /** Whether the drawing waits on it: the document on screen asked for it, or it is the next page itself. */
+    const counts = (r: { document: string; page: boolean }): boolean => r.page || r.document === current;
+    const l: Loading = {
+      deadline: now + LOADING_CAP_MS,
+      open: () => [...asked.values()].filter(counts).map((r) => r.url),
+      events: 0,
+      lastAt: now,
+      lastUrl: "",
+      buttonsMoved: false,
+      status: () => answered.get(current),
+    };
+    loadings.set(page, l);
+    const moved = (url: string): void => {
+      l.events++;
+      l.lastAt = Date.now();
+      l.lastUrl = url;
+    };
+    const cdp = await page.context().newCDPSession(page);
+    cdp.on("Network.requestWillBeSent", (e) => {
+      // A frame inside the page has an id of its own, and its files are not waited for.
+      if (e.frameId !== top || !DRAWS_WITH.includes(e.type ?? "")) return;
+      const r = { url: e.request.url, document: e.loaderId, page: e.type === "Document" };
+      asked.set(e.requestId, r);
+      if (counts(r)) moved(r.url);
+    });
+    cdp.on("Network.responseReceived", (e) => {
+      if (e.frameId === top && e.type === "Document") answered.set(e.loaderId, e.response.status);
+    });
+    const ended = (e: { requestId: string }): void => {
+      const r = asked.get(e.requestId);
+      asked.delete(e.requestId);
+      if (r !== undefined && counts(r)) moved(r.url);
+    };
+    cdp.on("Network.loadingFinished", ended);
+    cdp.on("Network.loadingFailed", ended);
+    cdp.on("Page.frameNavigated", (e) => {
+      if (e.frame.id !== top) return;
+      current = e.frame.loaderId;
+      moved(e.frame.url);
+    });
+    const { frame } = (await cdp.send("Page.getFrameTree")).frameTree;
+    top = frame.id;
+    current = frame.loaderId;
+    await cdp.send("Page.enable");
+    await cdp.send("Network.enable");
+  }
+  function loadingOf(page: Page): Loading {
+    const l = loadings.get(page);
+    if (l === undefined) throw new Error("this page was not made by newPage");
+    return l;
+  }
+
+  /** A load that did not finish in LOADING_CAP_MS, or a finished page that by then had not answered `check`: it was not judged, and its route is judged no further. */
+  class StillLoading extends Error {
+    constructor(l: Loading, check?: string) {
+      if (check !== undefined) {
+        super(
+          `the page had not answered ${check} ${LOADING_CAP_MS / 1000} s after its load began, so it was not checked`,
+        );
+        return;
+      }
+      const [waiting] = l.open();
+      const reason =
+        waiting !== undefined
+          ? `waiting for ${waiting.slice(0, 300)}`
+          : l.buttonsMoved
+            ? "its buttons kept changing"
+            : `the last file it asked for was ${l.lastUrl.slice(0, 300)}`;
+      super(`the page was still loading after ${LOADING_CAP_MS / 1000} s, so it was not checked: ${reason}`);
+    }
+  }
+
+  /**
+   * What `work` answers inside the load's limit, else StillLoading: a page whose
+   * own script never lets go answers nothing. Everything asked of the page's own
+   * script goes through here; `check` names what a loaded page was asked for.
+   */
+  async function byDeadline<T>(page: Page, work: () => Promise<T>, check?: string): Promise<T> {
+    const l = loadingOf(page);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const answer = await Promise.race([
+        work(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new StillLoading(l, check)), Math.max(0, l.deadline - Date.now()));
+        }),
+      ]);
+      if (Date.now() >= l.deadline) throw new StillLoading(l, check); // answered, but too late
+      return answer;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   /**
    * Every check's page, with the write guard in place before its first
@@ -247,7 +408,7 @@ async function main(): Promise<void> {
    * it: the full run's button-finding page, and each press's page until the
    * press, loaded with no route at all, and a page that saves on load sent it.
    */
-  async function newPage(screen: Screen = DESKTOP): Promise<{ ctx: BrowserContext; page: Page }> {
+  async function newPage(watch: CutWatch, screen: Screen = DESKTOP): Promise<{ ctx: BrowserContext; page: Page }> {
     const ctx = await browser.newContext({
       ...screen,
       serviceWorkers: "block",
@@ -258,6 +419,8 @@ async function main(): Promise<void> {
       r.request().method() === "GET" ? r.continue() : r.fulfill({ status: 204, body: "" }),
     );
     const page = await ctx.newPage();
+    watch.page(page);
+    await trackLoading(page);
     await qaSignAccess(page, base, accessHeaders);
     return { ctx, page };
   }
@@ -265,13 +428,23 @@ async function main(): Promise<void> {
   // A page that answered 4xx/5xx, or landed on another origin (a sign-in wall),
   // is not the page: its text would pass every check below and stamp a clean
   // run. screenshot.ts's STATUS and OFF-ORIGIN gates refuse the same two cases.
-  async function gotoChecked(page: Page, url: string) {
-    const resp = await gotoSurvivingNetworkChange(page, url, {
-      waitUntil: "domcontentloaded",
-      timeout: NAV_TIMEOUT_MS,
-    });
+  async function gotoChecked(page: Page, url: string, route: string) {
+    const l = loadingOf(page);
+    const resp = await page
+      .goto(url, { waitUntil: "domcontentloaded", timeout: Math.max(1, l.deadline - Date.now()) })
+      .catch((err: unknown) => {
+        throw err instanceof Error && err.name === "TimeoutError" ? new StillLoading(l) : err;
+      });
     const status = resp ? resp.status() : 0;
-    if (status === 0 || status >= 400) throw new Error(`HTTP ${status || "no response"} from ${url}`);
+    // A page that answers its error by design (--expect-status) answers exactly that code,
+    // from itself: a 200 shell, or a redirect to some other error page, is not that page.
+    const want = expectedFor(route);
+    if (want !== undefined) {
+      if (status !== want)
+        throw new Error(`HTTP ${status || "no response"} from ${url}, expected ${want} (--expect-status)`);
+      if (resp?.request().redirectedFrom())
+        throw new Error(`HTTP ${status} from ${url} through a redirect (--expect-status names the page itself)`);
+    } else if (status === 0 || status >= 400) throw new Error(`HTTP ${status || "no response"} from ${url}`);
     const landed = new URL(page.url()).origin;
     if (landed !== new URL(url).origin) throw new Error(`redirected off-origin to ${landed}`);
     return resp;
@@ -279,10 +452,19 @@ async function main(): Promise<void> {
 
   // Where the page ended up once it had time to move: a script redirect to a
   // sign-in page on another origin runs after DOMContentLoaded, so the check in
-  // gotoChecked alone would pass it. Called again after the page settles.
-  function assertLanded(page: Page, url: string): void {
-    const landed = new URL(page.url()).origin;
-    if (landed !== new URL(url).origin) throw new Error(`redirected off-origin to ${landed}`);
+  // gotoChecked alone would pass it. Called again after the page settles. An
+  // --expect-status route must also still be the page that answered its code: one
+  // that has moved to another address, or loaded again with another code, is not.
+  function assertLanded(page: Page, url: string, route: string): void {
+    const now = new URL(page.url());
+    if (now.origin !== new URL(url).origin) throw new Error(`redirected off-origin to ${now.origin}`);
+    const want = expectedFor(route);
+    if (want === undefined) return;
+    const status = loadingOf(page).status();
+    if (now.pathname !== new URL(url).pathname || (status !== undefined && status !== want))
+      throw new Error(
+        `the page went on to ${page.url()} after answering ${want} (--expect-status names the page itself)`,
+      );
   }
 
   /** Arms HOLD_IN_PAGE in every frame of the page, not only the top one: an
@@ -314,70 +496,121 @@ async function main(): Promise<void> {
       .split("\n")[0]
       ?.slice(0, 160) ?? "";
 
-  async function blankWhileLoading(route: string, url: string): Promise<boolean> {
-    const { ctx, page } = await newPage();
+  /**
+   * One page load with its judgement, done again when this machine's network
+   * changed and cut any of its files (packages/network-cut): a page that lost a
+   * script has dead buttons, or none, and would give a false finding or a false
+   * pass. Only the kept load's tally counts. A load that
+   * failed, one cut on every try and one that never finished loading is one
+   * `unloadable` line. Answers what `work` did, or why there is nothing to
+   * answer: "stopped" is a page that never came whole, so its route is judged
+   * no further.
+   */
+  async function load<T>(
+    route: string,
+    work: (watch: CutWatch, tally: Tally) => Promise<T>,
+  ): Promise<{ value: T } | "failed" | "stopped"> {
+    let tally = noTally();
+    const keep = (): void => {
+      total.findings.push(...tally.findings);
+      total.skipped.push(...tally.skipped);
+      total.pressed += tally.pressed;
+      total.candidates += tally.candidates;
+    };
+    const unloaded = (why: string): void => {
+      unloadable++;
+      total.findings.push(`INTERACTION ${route} unloadable ${why}`);
+    };
+    try {
+      const r = await retakeWhenCut(
+        (watch) => {
+          tally = noTally();
+          return work(watch, tally);
+        },
+        {
+          onRetake: (cut, waitMs) =>
+            void process.stderr.write(`interaction-check: ${route} — ${retakingAfterCut(cut, waitMs)}\n`),
+        },
+      );
+      if (!r.whole) {
+        unloaded(`${cutOnEveryTry(r)}, so the page was not checked`);
+        return "stopped";
+      }
+      keep();
+      return { value: r.value };
+    } catch (err) {
+      if (err instanceof StillLoading) {
+        unloaded(err.message);
+        return "stopped";
+      }
+      keep();
+      unloaded(firstLine(err));
+      return "failed";
+    }
+  }
+
+  async function blankWhileLoading(route: string, url: string, watch: CutWatch, tally: Tally): Promise<void> {
+    const { ctx, page } = await newPage(watch);
     try {
       await page.route("**/*", (r: Route) => (isData(r.request()) ? undefined : r.fallback()));
-      await gotoChecked(page, url);
-      await page.waitForTimeout(BLANK_AFTER_MS);
-      assertLanded(page, url);
-      const shown = await page.evaluate(() => {
-        const visible = (el: Element) => {
-          const r = el.getBoundingClientRect();
-          const s = getComputedStyle(el);
-          return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
-        };
-        const region: HTMLElement | null = document.querySelector("main") ?? document.body;
-        const text = (region?.innerText ?? "").trim().length;
-        const marks = [
-          ...(region?.querySelectorAll("img, svg, canvas, video, [role=progressbar], [aria-busy=true], progress") ??
-            []),
-        ].filter(visible).length;
-        const frames = [...document.querySelectorAll("iframe")]
-          .filter(visible)
-          .filter((f) => {
-            const r = f.getBoundingClientRect();
-            return r.width >= 200 && r.height >= 200;
-          })
-          .map((f) => f.src || "(inline)");
-        return { text, marks, frames };
+      await gotoChecked(page, url, route);
+      const { shown, loaded } = await byDeadline(page, async () => {
+        await page.waitForTimeout(BLANK_AFTER_MS);
+        assertLanded(page, url, route);
+        const shown = await page.evaluate(() => {
+          const visible = (el: Element) => {
+            const r = el.getBoundingClientRect();
+            const s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+          };
+          const region: HTMLElement | null = document.querySelector("main") ?? document.body;
+          const text = (region?.innerText ?? "").trim().length;
+          const marks = [
+            ...(region?.querySelectorAll("img, svg, canvas, video, [role=progressbar], [aria-busy=true], progress") ??
+              []),
+          ].filter(visible).length;
+          const frames = [...document.querySelectorAll("iframe")]
+            .filter(visible)
+            .filter((f) => {
+              const r = f.getBoundingClientRect();
+              return r.width >= 200 && r.height >= 200;
+            })
+            .map((f) => f.src || "(inline)");
+          return { text, marks, frames };
+        });
+        const loaded: string[] = [];
+        for (const frame of page.frames()) {
+          if (frame === page.mainFrame()) continue;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let state: string;
+          try {
+            state = await Promise.race([
+              frame.evaluate(() => document.readyState).catch(() => "unknown"),
+              new Promise<string>((r) => {
+                timer = setTimeout(() => r("pending"), 300);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (state === "complete" && frame.url() !== "about:blank") loaded.push(frame.url());
+        }
+        return { shown, loaded };
       });
       if (shown.text === 0 && shown.marks === 0) {
-        findings.push(
+        tally.findings.push(
           `INTERACTION ${route} blank-while-loading the main region showed nothing ${BLANK_AFTER_MS} ms after the HTML loaded, with its data requests still pending`,
         );
       }
       // A large iframe still loading at the same moment is the same blank: the
       // page around it rendered, the part the visitor came for did not.
-      const loaded: string[] = [];
-      for (const frame of page.frames()) {
-        if (frame === page.mainFrame()) continue;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let state: string;
-        try {
-          state = await Promise.race([
-            frame.evaluate(() => document.readyState).catch(() => "unknown"),
-            new Promise<string>((r) => {
-              timer = setTimeout(() => r("pending"), 300);
-            }),
-          ]);
-        } finally {
-          clearTimeout(timer);
-        }
-        if (state === "complete" && frame.url() !== "about:blank") loaded.push(frame.url());
-      }
       for (const src of shown.frames) {
         if (!loaded.some((u) => u === src || u.startsWith(src))) {
-          findings.push(
+          tally.findings.push(
             `INTERACTION ${route} blank-while-loading an iframe (${src.slice(0, 80)}) was still loading ${BLANK_AFTER_MS} ms after the HTML, with no placeholder around it`,
           );
         }
       }
-      return true;
-    } catch (err) {
-      unloadable++;
-      findings.push(`INTERACTION ${route} unloadable ${firstLine(err)}`);
-      return false;
     } finally {
       await armHold(page);
       await ctx.close();
@@ -385,53 +618,81 @@ async function main(): Promise<void> {
   }
 
   /**
-   * A quiet network is not a rendered page: a client app can fetch, go quiet, and
-   * only then draw its buttons (a review page that drew all of them ~1.5 s
-   * after load). Counted at network-idle, that page had one button and
-   * the run pressed nothing — or, on the next load, pressed by an index the page
-   * had not reached yet. So settle also waits until the buttons and the text stop
-   * changing for STABLE_MS, bounded by STABLE_CAP_MS for a page that never stops.
+   * Waits until the page has finished loading: for STABLE_MS of looks in a row,
+   * nothing it draws with (DRAWS_WITH) was on its way, came or went, and its
+   * buttons and what they and the page say held still, each button the same one
+   * as before: a loading screen can swap one placeholder for another. Neither
+   * half is enough alone. A loading screen holds still while its scripts are on
+   * their way, on a busy machine for many seconds, and a client app can fetch,
+   * go quiet, and only then draw its buttons (one page drew all of them ~1.5 s
+   * after load).
+   *
+   * Looks are counted, never time: on a starved browser one look can outlast
+   * STABLE_MS. Text that alone never stops, a clock, a ticker or a button's own
+   * countdown, is accepted STABLE_CAP_MS after the last request came or went; a
+   * number of buttons that never stops is not. A load not finished by its
+   * deadline is StillLoading, before either.
    */
   async function settle(page: Page): Promise<void> {
-    await page.waitForLoadState("networkidle", { timeout: QUIET_CAP_MS }).catch(() => {});
-    const signature = () =>
-      page
-        .evaluate(
-          (sel: string) => `${document.querySelectorAll(sel).length}:${document.body?.innerText.length ?? 0}`,
-          BUTTONS,
-        )
-        .catch(() => "");
-    const deadline = Date.now() + STABLE_CAP_MS;
-    let last = await signature();
-    let since = Date.now();
-    while (Date.now() < deadline && Date.now() - since < STABLE_MS) {
+    const l = loadingOf(page);
+    const look = async () => {
+      const seen = await byDeadline(page, () =>
+        page
+          .evaluate((sel: string) => {
+            // Each button's number, given when a look first sees it: a new one in the same place has another.
+            const w = window as Window & { __qaSeen?: { ids: WeakMap<Element, number>; next: number } };
+            const seen = (w.__qaSeen ??= { ids: new WeakMap(), next: 0 });
+            const buttons = [...document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(sel)];
+            const each = buttons.map((b) => {
+              if (!seen.ids.has(b)) seen.ids.set(b, seen.next++);
+              return `${seen.ids.get(b)} ${b.disabled} ${b.value}`;
+            });
+            return { buttons: buttons.length, says: [...each, document.body?.innerText ?? ""].join("\n") };
+          }, BUTTONS)
+          // The page was replaced under the look (a script redirect), so nothing was seen to hold.
+          .catch(() => ({ buttons: Number.NaN, says: "" })),
+      );
+      return { ...seen, events: l.events };
+    };
+    const enough = STABLE_MS / STABLE_POLL_MS;
+    let last = await look();
+    let still = 0; // looks in a row in which nothing moved
+    let stillButText = 0; // the same, whatever the buttons and the page said
+    for (;;) {
+      if (Date.now() >= l.deadline) throw new StillLoading(l);
+      if (still >= enough) return;
+      if (stillButText >= enough && Date.now() - l.lastAt >= STABLE_CAP_MS) return;
       await page.waitForTimeout(STABLE_POLL_MS);
-      const now = await signature();
-      if (now !== last) {
-        last = now;
-        since = Date.now();
+      const now = await look();
+      const quiet = l.open().length === 0 && now.events === last.events;
+      if (quiet && now.buttons === last.buttons) stillButText++;
+      else {
+        stillButText = 0;
+        l.buttonsMoved = quiet;
       }
+      still = stillButText > 0 && now.says === last.says ? still + 1 : 0;
+      last = now;
     }
   }
 
-  async function noFeedback(route: string, url: string): Promise<void> {
-    const { ctx, page } = await newPage();
-    // A held request is never answered while the press is judged, and ABORTED
-    // (still never sent) before the page reloads or closes. A form that POSTs as
-    // a page NAVIGATION is the exception: held open, Chromium tore the page's
-    // target down at once, so the feedback read failed and the run never exited
-    // (an unsubscribe button did exactly this). It is answered
-    // here with a local 204 — still never sent, and a 204 leaves the browser on
-    // the page, so what the click put on screen stays readable.
-    const held: Route[] = [];
-    const release = async () => {
-      for (const r of held.splice(0)) await r.abort().catch(() => {});
-    };
+  interface Button {
+    label: string;
+    /** Its place among the page's buttons (BUTTONS). */
+    index: number;
+  }
+
+  /** Routes whose buttons only the second, later look found: the covered check waits as long for them. */
+  const drawsLate = new Set<string>();
+
+  /** The buttons a visitor could press, up to MAX_BUTTONS, `waitMs` after the page answered. */
+  async function listButtons(route: string, url: string, watch: CutWatch, tally: Tally, waitMs = 0): Promise<Button[]> {
+    const { ctx, page } = await newPage(watch);
     try {
-      await gotoChecked(page, url);
+      await gotoChecked(page, url, route);
+      await page.waitForTimeout(waitMs);
       await settle(page);
-      assertLanded(page, url);
-      const all = await page.locator(BUTTONS).evaluateAll(
+      assertLanded(page, url, route);
+      const read = page.locator(BUTTONS).evaluateAll(
         (els, modal) =>
           els.map((el) => {
             const r = el.getBoundingClientRect();
@@ -497,99 +758,152 @@ async function main(): Promise<void> {
           }),
         MODAL,
       );
-      const eligible: { label: string; index: number }[] = [];
+      const all = await byDeadline(page, () => read, "the list of its buttons");
+      const eligible: Button[] = [];
       all.forEach((b, index) => {
         if (!b.shown) return;
-        if (b.optOut) skipped.push(`SKIPPED ${route} "${b.label}" ${b.optOut}`);
-        else eligible.push({ ...b, index });
+        if (b.optOut) tally.skipped.push(`SKIPPED ${route} "${b.label}" ${b.optOut}`);
+        else eligible.push({ label: b.label, index });
       });
-      candidates += eligible.length;
+      tally.candidates += eligible.length;
       if (eligible.length > MAX_BUTTONS) {
-        skipped.push(`SKIPPED ${route} ${eligible.length - MAX_BUTTONS} button(s) past the cap of ${MAX_BUTTONS}`);
+        tally.skipped.push(
+          `SKIPPED ${route} ${eligible.length - MAX_BUTTONS} button(s) past the cap of ${MAX_BUTTONS}`,
+        );
       }
 
-      // A FRESH page per press, closed with its hold still in place. The hold is
-      // never lifted: lifting it to reload is how an editor that saves on its way
-      // out (pagehide, beforeunload, a beacon) wrote to production between
-      // presses — one review record was rewritten on every press.
-      // Whatever the page sends while it closes is held, and dies with it.
-      const hold = (r: Route) => {
-        const req = r.request();
-        if (req.method() !== "GET" && req.isNavigationRequest()) return r.fulfill({ status: 204 }); // never sent
-        if (req.method() !== "GET" || isData(req)) {
-          held.push(r); // held: never sent
-          return;
-        }
-        return r.continue();
-      };
-      await armHold(page);
-      await page.close({ runBeforeUnload: false });
-
-      // And a fresh CONTEXT per press: storage is per context, and a press the
-      // page remembers (collapsible headers that save a collapsed category to
-      // localStorage) otherwise hides the buttons every
-      // later press was counted against.
-      for (const { label, index } of eligible.slice(0, MAX_BUTTONS)) {
-        const { ctx: pressCtx, page: press } = await newPage();
-        let dialogOpened = false;
-        let navigated = false;
-        press.on("dialog", (d) => {
-          dialogOpened = true;
-          d.dismiss().catch(() => {});
-        });
-        try {
-          await gotoChecked(press, url);
-          await settle(press);
-          assertLanded(press, url);
-          // The page draws its buttons on its own schedule: wait until the one
-          // counted at this index exists before reaching for it.
-          await press
-            .waitForFunction(
-              ([sel, n]: [string, number]) => document.querySelectorAll(sel).length > n,
-              [BUTTONS, index] as [string, number],
-              { timeout: STABLE_CAP_MS },
-            )
-            .catch(() => {});
-          const button = press.locator(BUTTONS).nth(index);
-          await button.hover({ timeout: 2_000 });
-          await press.waitForTimeout(HOVER_SETTLE_MS);
-          await press.route("**/*", hold);
-          await armHold(press);
-          press.on("framenavigated", (f) => {
-            if (f === press.mainFrame()) navigated = true;
-          });
-          const before = await press.evaluate(pageState);
-          await button.click({ timeout: 2_000, noWaitAfter: true });
-          pressed++;
-          await press.waitForTimeout(FEEDBACK_MS);
-          if (dialogOpened || navigated) continue;
-          const after = await press.evaluate(pageState).catch(() => null);
-          if (after !== null && after === before) {
-            findings.push(
-              `INTERACTION ${route} no-feedback "${label}" changed nothing on screen within ${FEEDBACK_MS} ms of the click`,
-            );
-          }
-        } catch (err) {
-          findings.push(`INTERACTION ${route} unpressed "${label}" ${firstLine(err)}`);
-        } finally {
-          await release();
-          await armHold(press);
-          await press.close({ runBeforeUnload: false }).catch(() => {});
-          await pressCtx.close().catch(() => {});
-        }
-      }
-    } catch (err) {
-      unloadable++;
-      findings.push(`INTERACTION ${route} unloadable ${firstLine(err)}`);
+      return eligible.slice(0, MAX_BUTTONS);
     } finally {
-      await release();
-      // Armed on every way out, as the other checks' pages are: a load that
-      // fails jumps here before the arming above. Measured 2026-11-04, a
-      // context close ran no unload handler (12 of 12), so this holds a save
-      // only if a browser ever does run one there.
-      if (!page.isClosed()) await armHold(page);
+      // Armed on every way out, as the other checks' pages are. A context
+      // close runs no unload handler (measured, 12 of 12), so this holds a
+      // save only if a browser ever does run one there.
+      await armHold(page);
       await ctx.close();
     }
+  }
+
+  /**
+   * A FRESH page per press, closed with its hold still in place. The hold is
+   * never lifted: lifting it to reload is how an editor that saves on its way
+   * out (pagehide, beforeunload, a beacon) wrote to production between
+   * presses — one review record was rewritten on every press.
+   * Whatever the page sends while it closes is held, and dies with it.
+   *
+   * It is a fresh CONTEXT too: storage is per context, and a press the
+   * page remembers (collapsible headers that save a collapsed category to
+   * localStorage) otherwise hides the buttons every later press was counted
+   * against.
+   */
+  async function pressButton(
+    route: string,
+    url: string,
+    { label, index }: Button,
+    watch: CutWatch,
+    tally: Tally,
+  ): Promise<void> {
+    // A held request is never answered while the press is judged, and ABORTED
+    // (still never sent) before the page reloads or closes. A form that POSTs as
+    // a page NAVIGATION is the exception: held open, Chromium tore the page's
+    // target down at once, so the feedback read failed and the run never exited
+    // (an unsubscribe button did exactly this). It is answered
+    // here with a local 204 — still never sent, and a 204 leaves the browser on
+    // the page, so what the click put on screen stays readable.
+    const held: Route[] = [];
+    const release = async () => {
+      for (const r of held.splice(0)) await r.abort().catch(() => {});
+    };
+    const hold = (r: Route) => {
+      const req = r.request();
+      if (req.method() !== "GET" && req.isNavigationRequest()) return r.fulfill({ status: 204 }); // never sent
+      if (req.method() !== "GET" || isData(req)) {
+        held.push(r); // held: never sent
+        return;
+      }
+      return r.continue();
+    };
+    const { ctx: pressCtx, page: press } = await newPage(watch);
+    let dialogOpened = false;
+    let navigated = false;
+    press.on("dialog", (d) => {
+      dialogOpened = true;
+      d.dismiss().catch(() => {});
+    });
+    try {
+      await gotoChecked(press, url, route);
+      await settle(press);
+      assertLanded(press, url, route);
+      // The page draws its buttons on its own schedule: wait until the one
+      // counted at this index exists before reaching for it.
+      await press
+        .waitForFunction(
+          ([sel, n]: [string, number]) => document.querySelectorAll(sel).length > n,
+          [BUTTONS, index] as [string, number],
+          { timeout: STABLE_CAP_MS },
+        )
+        .catch(() => {});
+      const button = press.locator(BUTTONS).nth(index);
+      // Reuse the readiness bound for the browser to reach and stabilize the button.
+      // Feedback is still timed from the actual click.
+      await button.hover({ timeout: STABLE_CAP_MS });
+      await press.waitForTimeout(HOVER_SETTLE_MS);
+      await press.route("**/*", hold);
+      await armHold(press);
+      press.on("framenavigated", (f) => {
+        if (f === press.mainFrame()) navigated = true;
+      });
+      // A trial click waits until the hovered control stops moving, without
+      // pressing it. The snapshot then sees neither a running hover
+      // transition nor a press style (:active), which ends before the after
+      // snapshot; either one would read as feedback the click never gave.
+      await button.click({ timeout: STABLE_CAP_MS, trial: true });
+      const pressed = `the press of "${label}"`;
+      const before = await byDeadline(press, () => press.evaluate(pageState), pressed);
+      await button.click({ timeout: STABLE_CAP_MS, noWaitAfter: true });
+      tally.pressed++;
+      await press.waitForTimeout(FEEDBACK_MS);
+      if (dialogOpened || navigated) return;
+      const after = await byDeadline(press, () => press.evaluate(pageState).catch(() => null), pressed);
+      if (after !== null && after === before) {
+        tally.findings.push(
+          `INTERACTION ${route} no-feedback "${label}" changed nothing on screen within ${FEEDBACK_MS} ms of the click`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof StillLoading) throw err; // the page's fault, not the button's
+      watch.error(err);
+      tally.findings.push(`INTERACTION ${route} unpressed "${label}" ${firstLine(err)}`);
+    } finally {
+      await release();
+      await armHold(press);
+      await press.close({ runBeforeUnload: false }).catch(() => {});
+      await pressCtx.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Every button pressed once, each on a load of its own. A page can go quiet
+   * before it draws, which no wait on its files sees, so a first list with
+   * nothing to press is dropped and the page listed once more, STABLE_CAP_MS
+   * after it answers: a page that always draws late is late again. False when a load
+   * never came whole: the route is then judged no further.
+   */
+  async function noFeedback(route: string, url: string): Promise<boolean> {
+    const first = await load(route, async (watch, tally) => {
+      const found = await listButtons(route, url, watch, tally);
+      if (found.length === 0) tally.skipped = []; // the second look's are the ones reported
+      return found;
+    });
+    const listed =
+      typeof first !== "string" && first.value.length === 0
+        ? await load(route, (watch, tally) => listButtons(route, url, watch, tally, STABLE_CAP_MS))
+        : first;
+    if (typeof listed === "string") return listed !== "stopped";
+    if (listed !== first && listed.value.length > 0) drawsLate.add(route);
+    for (const button of listed.value) {
+      const pressed = await load(route, (watch, tally) => pressButton(route, url, button, watch, tally));
+      if (typeof pressed === "string") return pressed !== "stopped";
+    }
+    return true;
   }
 
   /**
@@ -619,7 +933,9 @@ async function main(): Promise<void> {
    * the screen itself: body { overflow: hidden } makes the whole page a box, and
    * body { overflow-x: hidden } clips nothing the page scrolls to.
    */
-  const scanCutOff = (modalSel: string): { box: string; shown: number; hidden: number; firstHidden: string }[] => {
+  const scanCutOff = async (
+    modalSel: string,
+  ): Promise<{ box: string; shown: number; hidden: number; firstHidden: string }[]> => {
     const html = document.documentElement;
     const body = document.body;
     if (!body) return [];
@@ -767,11 +1083,20 @@ async function main(): Promise<void> {
         const y = centre();
         return y >= t && y < b;
       };
-      const shownAt = (block: ScrollLogicalPosition): boolean => {
+      const sideways = clippers.filter(
+        (c) => /auto|scroll/.test(getComputedStyle(c).overflowX) && c.scrollWidth > c.clientWidth,
+      );
+      const shownAt = async (block: ScrollLogicalPosition): Promise<boolean> => {
+        const lefts = sideways.map((c) => c.scrollLeft);
         item.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
         for (const [a, top] of putBack) {
           if (a === null) window.scrollTo({ top, behavior: "instant" });
           else a.scrollTo({ top, behavior: "instant" });
+        }
+        // A sideways board can resize to the incoming lane after its intersection
+        // observer runs. Read it after rendering the new scroll position.
+        if (sideways.some((c, i) => c.scrollLeft !== lefts[i])) {
+          for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
         }
         return inBand();
       };
@@ -803,7 +1128,7 @@ async function main(): Promise<void> {
         }
         return inBand();
       };
-      const seen = shownAt("center") || shownAt("start") || shownAt("end") || shownInBand();
+      const seen = (await shownAt("center")) || (await shownAt("start")) || (await shownAt("end")) || shownInBand();
       const t = tally.get(box) ?? { shown: 0, hidden: 0, firstHidden: "" };
       if (seen) t.shown++;
       else if (t.hidden++ === 0) t.firstHidden = label(item);
@@ -815,22 +1140,17 @@ async function main(): Promise<void> {
   // Read-only, and may run on a deployed site (--checks cut-off): every write is
   // answered by newPage's guard and never sent, and the in-page hold is armed
   // before the page closes, for what pagehide sends past any route.
-  async function cutOff(route: string, url: string): Promise<boolean> {
-    const { ctx, page } = await newPage(PHONE);
+  async function cutOff(route: string, url: string, watch: CutWatch, tally: Tally): Promise<void> {
+    const { ctx, page } = await newPage(watch, PHONE);
     try {
-      await gotoChecked(page, url);
+      await gotoChecked(page, url, route);
       await settle(page);
-      assertLanded(page, url);
-      for (const b of await page.evaluate(scanCutOff, MODAL)) {
-        findings.push(
+      assertLanded(page, url, route);
+      for (const b of await byDeadline(page, () => page.evaluate(scanCutOff, MODAL), "the cut-off check")) {
+        tally.findings.push(
           `INTERACTION ${route} cut-off ${b.box} shows ${b.shown}, hides ${b.hidden} below its edge (first hidden "${b.firstHidden}")`,
         );
       }
-      return true;
-    } catch (err) {
-      unloadable++;
-      findings.push(`INTERACTION ${route} unloadable ${firstLine(err)}`);
-      return false;
     } finally {
       await armHold(page);
       await ctx.close();
@@ -887,21 +1207,20 @@ async function main(): Promise<void> {
   // Text links grown to 44px for a touchscreen can cover the link stacked under
   // them, so a tap on one title opens its neighbour. A mouse never meets the enlarged area, so this reads the page as a
   // phone does. Nothing is pressed; every write is answered here, never sent.
-  async function covered(route: string, url: string): Promise<void> {
-    const { ctx, page } = await newPage({
+  async function covered(route: string, url: string, watch: CutWatch, tally: Tally): Promise<void> {
+    const { ctx, page } = await newPage(watch, {
       viewport: { width: TOUCH_WIDTH, height: 900 },
       hasTouch: true,
       isMobile: true,
     });
     try {
-      await gotoChecked(page, url);
+      await gotoChecked(page, url, route);
+      if (drawsLate.has(route)) await page.waitForTimeout(STABLE_CAP_MS);
       await settle(page);
-      assertLanded(page, url);
-      for (const c of await page.evaluate(coveredControls, [CONTROLS, MODAL] as [string, string]))
-        findings.push(`INTERACTION ${route} covered ${c} at ${TOUCH_WIDTH} px with a touch pointer`);
-    } catch (err) {
-      unloadable++;
-      findings.push(`INTERACTION ${route} unloadable ${firstLine(err)}`);
+      assertLanded(page, url, route);
+      const read = () => page.evaluate(coveredControls, [CONTROLS, MODAL] as [string, string]);
+      for (const c of await byDeadline(page, read, "the covered check"))
+        tally.findings.push(`INTERACTION ${route} covered ${c} at ${TOUCH_WIDTH} px with a touch pointer`);
     } finally {
       // Armed before the page closes: a keepalive fetch or beacon sent from
       // pagehide leaves past any route, so it is held in the page itself.
@@ -912,17 +1231,16 @@ async function main(): Promise<void> {
 
   // A route that will not load is reported once, by whichever check met it first.
   async function checkRoute(route: string): Promise<void> {
-    const url = new URL(route, base).toString();
+    const url = urlFor(route);
+    const judged = async (check: typeof cutOff): Promise<boolean> =>
+      typeof (await load(route, (watch, tally) => check(route, url, watch, tally))) !== "string";
     if (checks === "cut-off") {
-      await cutOff(route, url);
+      await judged(cutOff);
       return;
     }
-    if (await blankWhileLoading(route, url)) {
-      if (await cutOff(route, url)) {
-        await noFeedback(route, url);
-        await covered(route, url);
-      }
-    }
+    if (!(await judged(blankWhileLoading))) return;
+    if (!(await judged(cutOff))) return;
+    if (await noFeedback(route, url)) await judged(covered);
   }
 
   // Four routes at a time; each route's own presses stay in order, one fresh page each.
@@ -937,13 +1255,13 @@ async function main(): Promise<void> {
     await browser.close();
     rmSync(browserTmp, { recursive: true, force: true });
   }
-  findings.sort();
-  for (const f of findings) process.stdout.write(`${f}\n`);
-  for (const s of skipped) process.stdout.write(`${s}\n`);
+  total.findings.sort();
+  for (const f of total.findings) process.stdout.write(`${f}\n`);
+  for (const s of total.skipped) process.stdout.write(`${s}\n`);
   process.stdout.write(
-    `interaction: ${pages.length} route(s), pressed ${pressed} of ${candidates} button(s) (cap ${MAX_BUTTONS} per route), ${findings.length} finding(s), ${skipped.length} skipped\n`,
+    `interaction: ${pages.length} route(s), pressed ${total.pressed} of ${total.candidates} button(s) (cap ${MAX_BUTTONS} per route), ${total.findings.length} finding(s), ${total.skipped.length} skipped\n`,
   );
-  exit(unloadable > 0 ? 1 : findings.length > 0 ? 9 : 0);
+  exit(unloadable > 0 ? 1 : total.findings.length > 0 ? 9 : 0);
 }
 
 await runToExit(main);

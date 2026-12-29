@@ -52,7 +52,7 @@ test("a code missing → 6, one reason line naming the count", () => {
   assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
   assert.match(
     r.stderr,
-    /^sight-validate: not a visual review — 1\/2 sight codes came back\. Missing for: about-1440\.png/,
+    /^sight-validate: not a visual review — 1\/2 images verified\. Missing for: about-1440\.png/,
   );
 });
 test('"cannot see" → 6', () => assert.equal(run([reply("blind", "CANNOT SEE\n")]).rc, 6));

@@ -316,6 +316,21 @@ that this file is an extraction rather than a design.
   test("a styled select is not reported", () => lacks(r.out, "native <select>"));
 }
 
+// ── 12b. Build output is not source ─────────────────────────────────────────
+// @astrojs/cloudflare 15 writes the built Worker and its CSS to
+// .cloudflare/output; scanned, every minified colour
+// in it was a second finding beside its source line.
+{
+  const repo = newRepo("cf-build-output");
+  realDesign(repo, FOUR_STEP);
+  writeApp(repo, 'export const App = () => <span style={{ color: "#101010" }}>ok</span>;\n');
+  const out = join(repo, ".cloudflare", "output", "v1", "workers", "default", "assets", "_astro");
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "Layout.css"), ".x{color:#abcdef}\n");
+  const r = drift(repo);
+  test(".cloudflare build output is not scanned", () => lacks(r.out, "#abcdef"));
+}
+
 // ── 13. Off-palette colours, and the comment that is not one ──────────────
 {
   const repo = newRepo("palette");
@@ -376,8 +391,7 @@ export const App = () => (
 // ── 13b2. A non-breaking space between the word and the # is still prose ──
 // Pages that keep a number on one line with its label write the space as an
 // entity (`Bar&nbsp;#246813`), and the prose rule above saw no space before the
-// `#`, so five QA runs rejected such a number by hand (2026-10-30 to
-// 2026-11-13). `&nbsp;`, `&#160;` and `&#xA0;` separate words as a space does.
+// `#`, so such a number was reported as a colour. `&nbsp;`, `&#160;` and `&#xA0;` separate words as a space does.
 {
   const repo = newRepo("prose-hash-nbsp");
   realDesign(repo, FOUR_STEP);
@@ -402,8 +416,8 @@ export const App = () => (
 }
 
 // ── 13c. An HTML character reference is not a colour ───────────────────
-// docs.example.com writes a non-breaking hyphen as `&#8209;` (23
-// times) and ai-talk-xperi a square bullet as `&#9632;`: four to eight digits
+// One page writes a non-breaking hyphen as `&#8209;` and another a
+// square bullet as `&#9632;`: four to eight digits
 // after a #, so the literal match reported `#8209` as an off-palette colour, a
 // P2 from its count alone. A `#` straight after `&` opens a
 // character reference, never a colour.
@@ -551,6 +565,48 @@ One height.
   const r = drift(repo);
   test("an arbitrary height is off-scale", () => has(r.out, "control-height  h-[41px] (41px)"));
   test("a declared height is not", () => lacks(r.out, "control-height  h-8"));
+}
+
+// ── 18b. A comment inside a tag changes nothing the check sees ────────────
+// An apostrophe in a comment between two properties opened a quote: the Button
+// ran on into the icon inside it and was blamed for the icon's h-3, and a
+// button with no later apostrophe was never seen at all.
+{
+  const repo = newRepo("comment-in-tag");
+  realDesign(repo, FOUR_STEP);
+  writeApp(
+    repo,
+    `export const Head = () => (
+  <Button
+    // the head's label lines up with its column
+    className="h-9 px-3"
+  >
+    The week's hours <ArrowUp className="h-3 w-3" />
+  </Button>
+);
+`,
+  );
+  const r = drift(repo);
+  test("an icon's size is not blamed on the button around it", () => lacks(r.out, "control-height  h-3"));
+}
+{
+  const repo = newRepo("comment-hides-control");
+  realDesign(repo, FOUR_STEP);
+  writeApp(
+    repo,
+    `export const Tiny = () => (
+  <button
+    // don't grow
+    className="h-3"
+  >
+    x
+  </button>
+);
+`,
+  );
+  const r = drift(repo);
+  test("a button whose comment holds an apostrophe is still measured", () => has(r.out, "control-height  h-3"));
+  test("at its own line", () => has(r.out, "src/app.tsx:2"));
 }
 
 // ── 19. A path with a space is scanned, not silently skipped ──────────────
@@ -958,4 +1014,68 @@ test("a directory that does not exist → exit 4", () => {
   writeApp(repo, 'export const App = () => <input title={"6\\""} hidden type="file" />;\n');
   const r = drift(repo);
   test("a hidden attribute after an escaped quote is still read", () => lacks(r.out, "type=file"));
+}
+
+// ── 38. A test-named file the framework serves is a page ──────────────────
+// Astro serves src/pages/demo.test.ts, so its classes reach a visitor. A test
+// beside the shared code, or behind Astro's leading _, still counts for nothing.
+{
+  const repo = newRepo("test-named-page");
+  realDesign(repo, FOUR_STEP);
+  writeFileSync(join(repo, "package.json"), '{"dependencies":{"astro":"^7.0.0"}}\n');
+  mkdirSync(join(repo, "src", "pages"));
+  const page = (size: string) => `export const GET = () => new Response('<p class="text-[${size}]">x</p>');\n`;
+  writeFileSync(join(repo, "src", "pages", "demo.test.ts"), page("13px"));
+  writeFileSync(join(repo, "src", "pages", "_demo.test.ts"), page("10px"));
+  writeFileSync(join(repo, "src", "demo.test.ts"), page("40px"));
+  const r = drift(repo);
+  test("a size in a page named like a test is counted", () => has(r.out, "type-size  13px"));
+  test("a size in a test no page serves is not", () => {
+    lacks(r.out, "10px");
+    lacks(r.out, "40px");
+  });
+}
+
+// ── 39. A test-named module a page imports ships with it ──────────────────
+{
+  const repo = newRepo("test-named-module");
+  realDesign(repo, FOUR_STEP);
+  assert.equal(spawnSync("git", ["-C", repo, "init", "-q"]).status, 0);
+  const part = (size: string) => `export const Part = () => <p className="text-[${size}]">x</p>;\n`;
+  writeApp(repo, 'import { Part } from "./part.test";\nexport const App = () => <Part />;\n');
+  writeFileSync(join(repo, "src", "part.test.tsx"), `export { Part } from "./deep.spec";\n`);
+  writeFileSync(join(repo, "src", "deep.spec.tsx"), part("13px"));
+  writeFileSync(join(repo, "src", "only.test.tsx"), part("40px"));
+  writeFileSync(join(repo, "src", "user.test.tsx"), 'import "./only.test";\n');
+  const r = drift(repo);
+  test("a size in a test-named module a page reaches is counted", () => has(r.out, "type-size  13px"));
+  test("a size in a test only tests import is not", () => lacks(r.out, "40px"));
+  const bin = join(TMP, "failing-git");
+  mkdirSync(bin);
+  const git = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh\ncase "$*" in *ls-files*) echo "fatal: broken" >&2; exit 128 ;; esac\nexec "${git}" "$@"\n`,
+    {
+      mode: 0o755,
+    },
+  );
+  const failed = spawnSync(process.execPath, ["--experimental-strip-types", DRIFT, repo], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+  });
+  test("a file list git cannot give is an error, never a scan without the module", () => {
+    assert.equal(failed.status, 2, failed.stdout + failed.stderr);
+    has(failed.stderr, "cannot tell which test-named files ship");
+  });
+  const empty = join(TMP, "no-git");
+  mkdirSync(empty);
+  const none = spawnSync(process.execPath, ["--experimental-strip-types", DRIFT, repo], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: empty },
+  });
+  test("a missing git is the same error, never read as no repository", () => {
+    assert.equal(none.status, 2, none.stdout + none.stderr);
+    has(none.stderr, "cannot tell which test-named files ship");
+  });
 }

@@ -85,9 +85,20 @@ stub(
   `#!/bin/sh
 echo "grok $*" >> "${CALLS}"
 case " $* " in
-  *" --tools read_file"*) printf '{"text":"${SEEN}","stopReason":"end_turn"}\\n' ;;
+  *" --tools read_file"*) printf '%s\\n' '{"text":"${SEEN}","stopReason":"end_turn"}' ;;
   *) printf '{"text":"CANNOT SEE","stopReason":"end_turn"}\\n' ;;
 esac
+`,
+);
+
+// Claude too: unstubbed, the chain would start the real CLI, which costs a
+// call and leaves its own claude-<uid> folder in the run's temp folder.
+stub(
+  "claude",
+  `#!/bin/sh
+echo "claude $*" >> "${CALLS}"
+cat > /dev/null
+echo "I cannot open image files here."
 `,
 );
 
@@ -106,10 +117,12 @@ function fallback(author: string, env: Record<string, string> = {}) {
       PATH: `${BIN}:${process.env.PATH}`,
       CODEX_BIN: join(BIN, "codex"),
       GROK_BIN: join(BIN, "grok"),
+      CLAUDE_BIN: join(BIN, "claude"),
       CONTEXTIUM_HARNESS_FILE: HARNESS,
       T3CODE_HOME: join(TMP, "no-t3"),
       S: ".agents/skills/qa/scripts",
       QA_SLUG: SLUG,
+      CAPTURE_DIR: SHOTS,
       RUN_ID,
       QA_SIGHT_CODES: CODES,
       ...env,

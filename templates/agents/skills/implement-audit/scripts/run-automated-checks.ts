@@ -1,5 +1,5 @@
 #!/usr/bin/env -S node --experimental-strip-types
-// run-automated-checks.ts — Step 1 of /implement-audit. Run the 5 deterministic
+// run-automated-checks.ts — Step 1 of /implement-audit. Run the 6 deterministic
 // checks against the diff between the baseline commit/tree and worktree; emit structured
 // pass/fail lines the step-2 reviewer can consume verbatim.
 //
@@ -11,7 +11,8 @@
 //        .agents/skills/implement/scripts/layer-1.ts (check 1),
 //        .agents/checks/check-standards-refs.ts (check 3),
 //        .agents/skills/review/find-peers.ts (check 4),
-//        .agents/checks/check-secrets.ts (check 5)
+//        .agents/checks/check-secrets.ts (check 5),
+//        .agents/checks/check-integration-manifest.ts (check 6)
 //
 // Usage:
 //   run-automated-checks.ts --session-base <SHA> [--repo-dir <path>] [--paths-file <file>]
@@ -32,7 +33,8 @@
 //   PASS: standards-refs (0 dangling)
 //   PASS: find-peers (0 left-behind)
 //   PASS: secrets (clean)
-//   SUMMARY: 4 PASS, 1 FAIL
+//   PASS: integration-manifest (nothing-to-check)
+//   SUMMARY: 5 PASS, 1 FAIL
 //
 // stderr: per-check verbose output on failure (capped at 10KB; overflow
 // routed to /tmp/implement-audit-checks-<session>.log with a line-pointer).
@@ -61,6 +63,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { NO_SCRATCH_LS } from "../../close/scripts/git-scratch.ts";
 
 const err = (msg: string): void => {
   process.stderr.write(`${msg}\n`);
@@ -215,11 +218,13 @@ async function main(): Promise<void> {
   // NUL-separated (`-z`): without it git C-quotes a name holding a non-ASCII
   // character, a tab or a newline ("caf\303\251.md"), `isFile` rejects the quoted
   // string, and that file skipped every check below while they reported PASS.
-  let listing = "";
-  let untrackedListing = "";
+  // The third read lists a move as its two halves, for check 6: rename
+  // detection names a moved file under its new path alone.
+  const reads: string[] = [];
   for (const args of [
     ["diff", "-z", "--name-only", SESSION_BASE],
-    ["ls-files", "-z", "--others", "--exclude-standard"],
+    ["ls-files", "-z", "--others", "--exclude-standard", ...NO_SCRATCH_LS],
+    ["diff", "-z", "--name-only", "--no-renames", SESSION_BASE],
   ]) {
     const g = spawnSync("git", args, {
       encoding: "utf8",
@@ -230,10 +235,13 @@ async function main(): Promise<void> {
       err(`could not list the change since ${SESSION_BASE} — git failed; nothing was checked`);
       exit(1);
     }
-    listing += g.stdout ?? "";
-    if (args[0] === "ls-files") untrackedListing = g.stdout ?? "";
+    reads.push(g.stdout ?? "");
   }
+  const listing = `${reads[0]}${reads[1]}`;
+  const untrackedListing = reads[1] ?? "";
+  const halves = reads[2] ?? "";
   let changed_files = [...new Set(listing.split("\0").filter((l) => l !== ""))].sort();
+  let PATHS_KEEP: Set<string> | null = null;
   if (PATHS_FILE !== "") {
     let keep = new Set<string>();
     try {
@@ -247,6 +255,7 @@ async function main(): Promise<void> {
       exit(1);
     }
     changed_files = changed_files.filter((f) => keep.has(f));
+    PATHS_KEEP = keep;
   }
   const untracked = untrackedListing.split("\0").filter((u) => u !== "" && isFile(u));
 
@@ -463,6 +472,46 @@ async function main(): Promise<void> {
     } else {
       fail("secrets — see stderr");
       report(g.out);
+    }
+  }
+
+  // ── Check 6: the integration manifests the change owes ───────────────
+  //
+  // An integration's README lists every client file in its folder, and the
+  // landing check is the one that refuses a missing entry — after the review
+  // has approved, when a one-line README fix costs another review round. The
+  // checker maps each changed path to the README it owes; this asks it the same
+  // question first.
+  //
+  // The change list lets git detect renames, which lists a moved file under
+  // its new path alone; the README still naming the old one is what landing
+  // refuses, so this check also reads the rename-free listing (`halves`), as
+  // the checker's own scan does.
+  const manifest_script = `${GATE_DIR}/check-integration-manifest.ts`;
+  const integration_paths = [
+    ...new Set([
+      ...changed_files,
+      ...halves.split("\0").filter((f) => f !== "" && (PATHS_KEEP === null || PATHS_KEEP.has(f))),
+    ]),
+  ]
+    .filter((f) => /(^|\/)integrations\/[^/]+\//.test(f))
+    .sort();
+  if (integration_paths.length === 0) {
+    pass("integration-manifest (nothing-to-check)");
+  } else if (!isFile(manifest_script)) {
+    warn("check-integration-manifest.ts missing");
+  } else {
+    const m = runMerged(process.execPath, [
+      "--experimental-strip-types",
+      manifest_script,
+      "--changed",
+      ...integration_paths,
+    ]);
+    if (m.ok) {
+      pass("integration-manifest (clean)");
+    } else {
+      fail("integration-manifest — see stderr");
+      report(m.out);
     }
   }
 

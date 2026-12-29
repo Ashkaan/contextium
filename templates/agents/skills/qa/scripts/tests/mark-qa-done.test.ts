@@ -2,7 +2,8 @@
 // QA_DONE_DIR against fixture repos: the change-set marker is always written
 // (even for a non-git directory), `--marker-path` prints the tree marker's path
 // and writes nothing, `--tree` on a served web target refuses (3) until the
-// interaction stamp for that tree exists, and cli/render targets need no stamp.
+// interaction stamp for that tree exists, any target but cli and email refuses
+// (3) until a sighted review is recorded for that tree, and a served target's record must carry the screenshot manifest.
 // The script is spawned, never imported.
 //
 // Run: node --test --experimental-strip-types .agents/skills/qa/scripts/tests/mark-qa-done.test.ts
@@ -16,7 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { cksum } from "../lib.ts";
+import { cksum, qaSightStampPath } from "../lib.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "mark-qa-done.ts");
 const TMP = mkdtempSync(join(tmpdir(), "mark-qa-done-test-"));
@@ -36,6 +37,19 @@ function run(args: string[], env: Record<string, string | undefined> = {}) {
 }
 const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-C", cwd, ...a], { encoding: "utf8" });
 const ls = () => (existsSync(DONE) ? readdirSync(DONE) : []);
+/** Plant the record sight-check.ts verify --repo writes, at the path lib.ts names. */
+function sighted(repo: string, tree: string, manifest: string | null = "/runs/x/manifest.json"): void {
+  const saved = process.env.QA_DONE_DIR;
+  process.env.QA_DONE_DIR = DONE;
+  try {
+    const f = qaSightStampPath(repo, tree);
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, JSON.stringify({ tree, shots: ["home-1440.png"], manifest, rows: [], response: "x", at: "t" }));
+  } finally {
+    if (saved === undefined) delete process.env.QA_DONE_DIR;
+    else process.env.QA_DONE_DIR = saved;
+  }
+}
 
 // fixture: a git repo that detect-app calls `static` (a dist/ dir, no package.json)
 const WEB = join(TMP, "webapp");
@@ -135,9 +149,32 @@ test("web target, no stamp → 3 with the step-3.7 hint", () => {
   assert.match(r.out, /interaction-check\.ts/);
 });
 test("refusal writes no tree marker", () => assert.equal(existsSync(MARKER), false));
-test("web target with stamp → tree marker at the --marker-path path", () => {
+test("web target with a stamp and no sighted review → 3 naming step-4, no marker", () => {
   // the stamp path is the one lib.ts's formula names: interaction-<slug>-<tree>
   writeFileSync(join(DONE, `interaction-${SLUG}-${TREE}`), "");
+  const r = run(["--tree", TREE, WEB]);
+  assert.equal(r.rc, 3, r.out);
+  assert.ok(r.out.includes(`refusing — no sighted review for tree ${TREE.slice(0, 12)}`), r.out);
+  assert.match(r.out, /step-4/);
+  assert.equal(existsSync(MARKER), false);
+});
+test("web target whose sighted review was verified without the manifest → 3", () => {
+  sighted(WEB, TREE, null);
+  const r = run(["--tree", TREE, WEB]);
+  assert.equal(r.rc, 3, r.out);
+  assert.match(r.out, /without the screenshot manifest/);
+  assert.equal(existsSync(MARKER), false);
+});
+test("web target with a sighted review of another tree only → 3", () => {
+  const other = TREE.replaceAll("0", "e");
+  writeFileSync(join(DONE, `interaction-${SLUG}-${other}`), "");
+  sighted(WEB, TREE);
+  const r = run(["--tree", other, WEB]);
+  assert.equal(r.rc, 3, r.out);
+  assert.match(r.out, /no sighted review/);
+});
+test("web target with stamp and sighted review → tree marker at the --marker-path path", () => {
+  sighted(WEB, TREE);
   const r = run(["--tree", TREE, WEB]);
   assert.equal(r.rc, 0);
   assert.ok(existsSync(MARKER));
@@ -146,7 +183,7 @@ test("web target with stamp → tree marker at the --marker-path path", () => {
 test("another tree without its own stamp → 3", () =>
   assert.equal(run(["--tree", TREE.replaceAll("0", "f"), WEB]).rc, 3));
 
-// ── cli / render targets need no stamp ──
+// ── cli targets need no stamp; a render target needs its sighted review ──
 test("cli target → tree marker without a stamp", () => {
   const r = run(["--tree", TREE, CLI]);
   assert.equal(r.rc, 0);
@@ -155,9 +192,16 @@ test("cli target → tree marker without a stamp", () => {
     ls().join(" "),
   );
 });
-test("render target → tree marker without a stamp", () => {
+test("render target without a sighted review → 3", () => {
   const r = run(["--tree", TREE, RENDER]);
-  assert.equal(r.rc, 0);
+  assert.equal(r.rc, 3, r.out);
+  assert.match(r.out, /no sighted review/);
+  assert.ok(!ls().some((f) => f.startsWith("renderer-") && f.endsWith(`-${TREE}`)), ls().join(" "));
+});
+test("render target with a sighted review and no manifest → tree marker, no interaction stamp", () => {
+  sighted(RENDER, TREE, null);
+  const r = run(["--tree", TREE, RENDER]);
+  assert.equal(r.rc, 0, r.out);
   assert.ok(
     ls().some((f) => f.startsWith("renderer-") && f.endsWith(`-${TREE}`)),
     ls().join(" "),

@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUT = join(HERE, "roadmap.ts");
@@ -54,7 +55,7 @@ function sut(...args: string[]): { rc: number | null; stdout: string; stderr: st
 function sutEnv(env: Record<string, string>, ...args: string[]): { rc: number | null; stdout: string; stderr: string } {
   const r = spawnSync(process.execPath, [...NODE_ARGS, ...args], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
     env: { ...process.env, ...env },
   });
   return { rc: r.status, stdout: r.stdout, stderr: r.stderr };
@@ -456,13 +457,55 @@ test("--derive", () => {
     derive(
       mk(
         "dv-monitor",
-        "| R1 | late watch | i | s | — | blocked: 2026-11-30 | — |",
-        "| R2 | early watch | i | s | — | blocked: 2026-10-20 — the first run | — |",
+        "| R1 | late watch | i | Verification only | — | blocked: 2026-11-30 | — |",
+        "| R2 | early watch | i | Verification only: the first run | — | blocked: 2026-10-20 — the first run | — |",
         "| R3 | gone | i | s | — | absorbed by R1 | — |",
       ),
     ),
     'status: monitor\nmonitoring-until: "2026-10-20 — R2: early watch"',
-    "only dated watches is monitor, until the earliest",
+    "only dated verification checks is monitor, until the earliest",
+  );
+  // Work still open behind a date is blocked; monitor is only checks on done work.
+  assert.equal(
+    derive(
+      mk(
+        "dv-dated-result",
+        "| R1 | check | i | Verification only | — | blocked: 2026-10-10 | — |",
+        "| R2 | late reply | i | s | — | blocked: 2026-11-30 the vendor replies | — |",
+        "| R3 | reply | i | s | — | blocked: 2026-10-20 the seller answers | — |",
+        "| R4 | act on it | i | s | R3 | planned | — |",
+      ),
+    ),
+    'status: blocked\nblocked-on: "R3: 2026-10-20 the seller answers"',
+    "a dated result still needed is blocked on the earliest such row, never on the earlier check",
+  );
+  assert.equal(
+    derive(
+      mk(
+        "dv-behind-check",
+        "| R1 | check | i | Verification only | — | blocked: 2026-10-10 the first run | — |",
+        "| R2 | follow-up | i | s | R1 | planned | — |",
+      ),
+    ),
+    'status: blocked\nblocked-on: "R1: 2026-10-10 the first run"',
+    "work queued behind a verification check is work left: blocked, on the check it waits for",
+  );
+  assert.equal(
+    derive(
+      mk(
+        "dv-behind-later-check",
+        "| R1 | digest | i | Verification only | — | blocked: 2026-12-10 an unrelated digest | — |",
+        "| R2 | pilot | i | Verification only | — | blocked: 2026-12-20 the pilot holds | — |",
+        "| R3 | rollout | i | s | R2 | planned | — |",
+      ),
+    ),
+    'status: blocked\nblocked-on: "R2: 2026-12-20 the pilot holds"',
+    "blocked names the check the work waits on, not an earlier unrelated one",
+  );
+  assert.equal(
+    derive(mk("dv-unmarked", "| R1 | watch | i | s | — | blocked: 2026-10-20 | — |")),
+    'status: blocked\nblocked-on: "R1: 2026-10-20"',
+    "a dated row not marked Verification only is a result still needed",
   );
   assert.equal(
     derive(
@@ -507,9 +550,9 @@ test("--derive", () => {
   const stuck = mk("dv-stuck", "| R1 | a | i | s | — | waiting | — |");
   assert.equal(rcOf(stuck, "--derive"), 1, "an open row that is neither ready nor blocked cannot be derived");
   assert.match(errs(stuck, "--derive"), /cannot derive status: R1 open, none ready or blocked/);
-  // A dated watch is monitor only when every other open row waits on one: a
-  // row that can never be ready (a cycle, an unknown status or dependency)
-  // is not watched work, and monitor would call the project's work complete.
+  // A planned row waiting on a dated watch is work left, so blocked on the
+  // watch; a row that can never be ready (a cycle, an unknown status or
+  // dependency) is refused rather than hidden behind the watch.
   assert.equal(
     derive(
       mk(
@@ -518,8 +561,8 @@ test("--derive", () => {
         "| R2 | after | i | s | R1 | planned | — |",
       ),
     ),
-    'status: monitor\nmonitoring-until: "2026-10-20 — R1: watch"',
-    "a planned row waiting on the watch is still monitor",
+    'status: blocked\nblocked-on: "R1: 2026-10-20"',
+    "a planned row waiting on the watch is blocked on it",
   );
   const cycle = mk(
     "dv-cycle-watch",
@@ -545,7 +588,7 @@ test("--sync-next writes status", () => {
     "sync-status",
     "| R1 | built | i | s | — | done | — |",
     "| R2 | access | i | s | — | blocked: the owner grants access | — |",
-    "| R3 | seen live | i | s | R1 | blocked: 2026-10-20 | — |",
+    "| R3 | seen live | i | Verification only | R1 | blocked: 2026-10-20 | — |",
   );
   const readme = join(d, "README.md");
   writeFileSync(
@@ -563,7 +606,7 @@ test("--sync-next writes status", () => {
   assert.equal(
     read(readme),
     '---\nproject: x\nstatus: monitor\npriority: high\ndescription: A thing\nmonitoring-until: "2026-10-20 — R3: seen live"\n---\n\n# P\nmonitoring-until: body text is left alone\n',
-    "with only a dated watch left it is monitor, the window where blocked-on stood",
+    "with only a dated verification check left it is monitor, the window where blocked-on stood",
   );
   sut(d, "--set", "R3", "done");
   sut(d, "--sync-next");
@@ -572,6 +615,25 @@ test("--sync-next writes status", () => {
     "---\nproject: x\nstatus: completed\npriority: high\ndescription: A thing\n---\n\n# P\nmonitoring-until: body text is left alone\n",
     "every row done is completed, with no companion field",
   );
+  // A cycle beside a ready row is refused whether or not another row is ready.
+  const cyc = mk(
+    "sync-cycle-beside-ready",
+    "| R1 | ready | i | s | — | planned | — |",
+    "| R2 | b | i | s | R3 | planned | — |",
+    "| R3 | c | i | s | R1, R2 | planned | — |",
+  );
+  const cycBefore = read(join(cyc, "README.md"));
+  const cr = sut(cyc, "--sync-next");
+  assert.equal(cr.rc, 1, "--sync-next refuses a dependency cycle even beside a ready row");
+  assert.match(cr.stderr, /R2, R3 .*dependency cycle/, "and names the rows in it");
+  assert.equal(read(join(cyc, "README.md")), cycBefore, "and leaves the README alone");
+  const doneCycle = mk(
+    "sync-cycle-closed",
+    "| R1 | ready | i | s | — | planned | — |",
+    "| R2 | b | i | s | R3 | done | — |",
+    "| R3 | c | i | s | R2 | done | — |",
+  );
+  assert.equal(rcOf(doneCycle, "--sync-next"), 0, "a cycle among finished rows holds nothing up");
   const stuck = mk("sync-stuck", "| R1 | a | i | s | — | waiting | — |");
   const before = read(join(stuck, "README.md"));
   assert.equal(rcOf(stuck, "--sync-next"), 1, "--sync-next refuses a table it cannot derive");
@@ -608,6 +670,27 @@ test("listRows returns the list mode's rows and keeps its messages", async () =>
   const missing = listRows(join(tmp, "no-such", "ROADMAP.md"));
   assert.equal(missing.ok, false, "a missing file is a failure, not an empty table");
   assert.equal(missing.messages.length, 1);
+});
+
+// Each row's Intent comes beside its list fields, which stay as they were.
+test("listRows returns each row's Intent beside its rows, which are unchanged", async () => {
+  const { listRows } = await import("./roadmap.ts");
+  const d = mk(
+    "list-intent",
+    '| R1 | a | a near-match check. The user said: "yes" | s | — | planned | — |',
+    "| R2 | b | their words | s | R1 | planned | — |",
+  );
+  const got = listRows(join(d, "ROADMAP.md"));
+  assert.equal(got.ok, true);
+  assert.deepEqual(got.intent, ['a near-match check. The user said: "yes"', "their words"]);
+  assert.equal(got.rows.map((r) => `${r.join("\t")}\n`).join(""), sut(d).stdout, "the list output is unchanged");
+  const bare = listRows(
+    join(d, "ROADMAP.md"),
+    Buffer.from("# Roadmap: t\n\n| ID | Status |\n|---|---|\n| R1 | planned |\n"),
+  );
+  assert.deepEqual(bare.intent, [""], "a table with no Intent column gives each row an empty one");
+  const missing = listRows(join(tmp, "no-such", "ROADMAP.md"));
+  assert.deepEqual(missing.intent, [], "a failure has no Intent");
 });
 
 // A wait with an end date: `blocked: until <date>` is a wait like any other —
@@ -786,6 +869,53 @@ test("a self-reference reads the same table", () => {
   assert.equal(field(d, "R2", 3), "no");
   sut(d, "--set", "R1", "done");
   assert.equal(field(d, "R2", 3), "yes");
+});
+
+// A cycle through a qualified entry —
+// one naming this same project, or another project's row — beside a ready row.
+test("a local entry naming a row whose status does not read is unresolved, as a qualified one is", async () => {
+  const d = mk("fx-local-unknown", "| R1 | a | i | s | — | don | — |", "| R2 | b | i | s | R1 | planned | — |");
+  const { listRows } = await import(SUT);
+  const listed = listRows(join(d, "ROADMAP.md"));
+  assert.equal(listed.deps[1][0].state, "unresolved");
+});
+
+test("a cycle through a qualified entry or another project is refused beside a ready row", () => {
+  const selfRoot = join(tmp, "fx-cycle-self");
+  const self = proj(
+    selfRoot,
+    "projects/ops/2026-01-02_loop",
+    "| R1 | ready | i | s | — | planned | — |",
+    "| R2 | b | i | s | ops/loop R3 | planned | — |",
+    "| R3 | c | i | s | R2 | planned | — |",
+  );
+  const sr = sut(self, "--sync-next");
+  assert.equal(sr.rc, 1, "a cycle through a self-qualified entry is refused");
+  assert.match(sr.stderr, /R2, R3 open and never ready \(a dependency cycle\)/);
+
+  const root = join(tmp, "fx-cycle-cross");
+  proj(root, "projects/ops/2026-01-02_beta", "| R1 | b1 | i | s | alpha R2 | planned | — |");
+  const alpha = proj(
+    root,
+    "projects/ops/2026-01-01_alpha",
+    "| R1 | ready | i | s | — | planned | — |",
+    "| R2 | a2 | i | s | beta R1 | planned | — |",
+  );
+  const before = read(join(alpha, "README.md"));
+  const cr = sut(alpha, "--sync-next");
+  assert.equal(cr.rc, 1, "a cycle through another project's row is refused");
+  assert.match(cr.stderr, /R2, beta R1 open and never ready \(a dependency cycle\)/);
+  assert.equal(read(join(alpha, "README.md")), before);
+
+  const okRoot = join(tmp, "fx-cycle-none");
+  proj(okRoot, "projects/ops/2026-01-02_beta", "| R1 | b1 | i | s | alpha R1 | planned | — |");
+  const fine = proj(
+    okRoot,
+    "projects/ops/2026-01-01_alpha",
+    "| R1 | ready | i | s | — | planned | — |",
+    "| R2 | a2 | i | s | beta R1 | planned | — |",
+  );
+  assert.equal(rcOf(fine, "--sync-next"), 0, "a chain through another project that does not return is no cycle");
 });
 
 test("an open foreign entry beside an unknown one: refused, README unchanged", () => {

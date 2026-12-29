@@ -13,8 +13,9 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "./tests/sqlite-child.ts";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "corrections.ts");
 const TMP = mkdtempSync(join(tmpdir(), "corrections-test-"));
@@ -46,7 +47,7 @@ function run(env: Record<string, string>, ...args: string[]): Run {
   const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
     env: e,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { out: `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\n+$/, ""), rc: r.status ?? -1 };
 }
@@ -314,7 +315,7 @@ function runWarning(env: Record<string, string>, ...args: string[]): Run {
   const r = spawnSync(process.execPath, ["--import", SQLITE_WARN, "--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
     env: childEnv(env),
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   // Node 22.6–22.17's own type-stripping and typeless-package warnings are not
   // the one under test.
@@ -350,7 +351,7 @@ test("a Node warning on thread.ts's stderr is not part of the thread id", () => 
       T3CODE_HOME: T3,
       HOME: join(TMP, "home"),
       WORKBENCH_THREAD_ID: TID,
-      NODE_OPTIONS: `--import ${STRIP_WARN}`,
+      NODE_OPTIONS: `--import ${pathToFileURL(STRIP_WARN).href}`,
     }),
   });
   assert.equal(warned.status, 0, warned.stderr);
@@ -447,12 +448,23 @@ const WF = "ffffffff-0000-0000-0000-000000000006"; // no thread row, no session 
 
   add(WD, "assistant", "delta talks to itself", "2026-09-22T09:00:00.000Z");
   add(WE, "user", "echo typed only tomorrow", "2026-09-23T09:00:00.000Z");
+  add(WE, "user", "echo typed on a day the calendar lacks", "2026-02-30T10:00:00.000Z");
   add(WF, "user", "a thread T3 no longer has a row for", "2026-09-22T13:00:00.000Z");
   db.close();
 }
 
 // No WORKBENCH_THREAD_ID: window mode must never ask thread.ts for one.
 const WE_ = { T3CODE_HOME: W3, HOME: join(TMP, "home") };
+
+test("window mode: a row stamped on a day the calendar lacks is never read as March 2", () => {
+  const W = run(WE_, "--since", "2026-03-01T00:00:00Z", "--until", "2026-03-03T00:00:00Z", "--json");
+  is("window mode exits 0", String(W.rc), "0");
+  is(
+    "no thread falls in a window only the impossible row reaches",
+    W.out.includes("echo typed on a day the calendar lacks") ? "read" : "skipped",
+    "skipped",
+  );
+});
 
 test("window mode", () => {
   const WIN = run(WE_, "--since", "2026-09-22T00:00:00Z", "--until", "2026-09-23T00:00:00Z", "--json");
@@ -830,7 +842,12 @@ test("a pasted credential is blanked in every mode, the words around it kept", (
   add(T, "assistant", `Paste the token here. The old one was ${CLASSIC}, now revoked.`, "2026-11-20T05:50:00.000Z");
   add(T, "user", `here is the token: ${PAT} thanks`, "2026-11-20T05:56:39.000Z");
   add(T, "user", GOOGLE_CODE, "2026-11-20T05:57:00.000Z");
-  add(T, "user", `Your Steam Web API Key Key: ${STEAM} Domain Name: registered_1624597571044`, "2026-11-20T05:58:00.000Z");
+  add(
+    T,
+    "user",
+    `Your Steam Web API Key Key: ${STEAM} Domain Name: registered_1624597571044`,
+    "2026-11-20T05:58:00.000Z",
+  );
   add(T, "user", `4) id = n5rq8w2k / secret = ${TWITCH}`, "2026-11-20T05:59:00.000Z");
   add(
     T,
@@ -839,8 +856,18 @@ test("a pasted credential is blanked in every mode, the words around it kept", (
     "2026-11-20T06:00:00.000Z",
   );
   add(T, "user", `the deploy at ${COMMIT} broke thread ${T}`, "2026-11-20T06:01:00.000Z");
-  addAct(T, "user-input.requested", { requestId: "k1", questions: [{ id: "q", question: "q", options: [] }] }, "2026-11-20T06:02:00.000Z");
-  addAct(T, "user-input.resolved", { requestId: "k1", answers: { q: `the password is Hunter2${STEAM.slice(0, 6)}` } }, "2026-11-20T06:03:00.000Z");
+  addAct(
+    T,
+    "user-input.requested",
+    { requestId: "k1", questions: [{ id: "q", question: "q", options: [] }] },
+    "2026-11-20T06:02:00.000Z",
+  );
+  addAct(
+    T,
+    "user-input.resolved",
+    { requestId: "k1", answers: { q: `the password is Hunter2${STEAM.slice(0, 6)}` } },
+    "2026-11-20T06:03:00.000Z",
+  );
   db.close();
 
   const env = { T3CODE_HOME: R3, HOME: join(TMP, "home"), WORKBENCH_THREAD_ID: T };
@@ -904,22 +931,38 @@ test("reply_to is the end of the reply the user answered: 300 characters before 
   add(T, "assistant", `${PREAMBLE}${QUESTION}\n`, "2026-11-20T10:00:00.000Z");
   add(T, "user", "1a", "2026-11-20T10:01:00.000Z");
   add(T, "assistant", `${PREAMBLE}So the reader should quote the end of each reply.`, "2026-11-20T10:02:00.000Z");
-  add(T, "user", "No: quote the end only for short answers, and keep the start for the rest of them.", "2026-11-20T10:03:00.000Z");
+  add(
+    T,
+    "user",
+    "No: quote the end only for short answers, and keep the start for the rest of them.",
+    "2026-11-20T10:03:00.000Z",
+  );
   add(T, "assistant", "Short reply, whole.", "2026-11-20T10:04:00.000Z");
   add(T, "user", "Thanks, that settles it for every reply I send.", "2026-11-20T10:05:00.000Z");
   db.close();
 
-  const { out, rc } = run({ T3CODE_HOME: RQ, HOME: join(TMP, "home") }, "--since", "2026-11-20T00:00:00Z", "--until", "2026-11-21T00:00:00Z", "--json");
-  is("exits 0", String(rc), "0");
-  const items = (JSON.parse(out) as { threads: { items: { text: string; reply_to: string | null }[] }[] }).threads.flatMap(
-    (x) => x.items,
+  const { out, rc } = run(
+    { T3CODE_HOME: RQ, HOME: join(TMP, "home") },
+    "--since",
+    "2026-11-20T00:00:00Z",
+    "--until",
+    "2026-11-21T00:00:00Z",
+    "--json",
   );
+  is("exits 0", String(rc), "0");
+  const items = (
+    JSON.parse(out) as { threads: { items: { text: string; reply_to: string | null }[] }[] }
+  ).threads.flatMap((x) => x.items);
   const short = items[0]?.reply_to ?? "";
   has("a short answer's quote holds the question it answered", short, "1. The scan's quotes");
   has("…and its options", short, "a. Quote the end (recommended)");
   is("…cut to 300 characters after the mark", String([...short].length), "301");
   is("…and marked as cut at its start", short[0] ?? "", "…");
   const long = items[1]?.reply_to ?? "";
-  is("a longer message's quote is the reply's last 120 characters, marked", long, `…${`${PREAMBLE}So the reader should quote the end of each reply.`.slice(-120)}`);
+  is(
+    "a longer message's quote is the reply's last 120 characters, marked",
+    long,
+    `…${`${PREAMBLE}So the reader should quote the end of each reply.`.slice(-120)}`,
+  );
   is("a reply shorter than its quote is whole, with no mark", items[2]?.reply_to ?? "", "Short reply, whole.");
 });

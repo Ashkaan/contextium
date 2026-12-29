@@ -29,6 +29,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isInstant } from "../../../packages/calendar-day/calendar-day.ts";
 import { isFile } from "./trunk.ts";
 
 const THREAD = join(dirname(fileURLToPath(import.meta.url)), "thread.ts");
@@ -86,10 +87,34 @@ export function inT3ReviewContext(): boolean {
   return s.status !== 0 || (s.stdout ?? "").trim() === "t3";
 }
 
+/** Drivers that run other companies' models: the run's model names the writer. */
+const HOST_DRIVER = /^(?:cursor|opencode)(?:[-_].*)?$/;
+
+/** The company a provider or driver name belongs to, or null for a host driver or an unknown name. */
+function companyOfProvider(provider: string): string | null {
+  const name = provider.toLowerCase();
+  if (/^claude(?:agent|[-_].*)?$/.test(name)) return "claude";
+  if (/^codex(?:[-_].*)?$/.test(name)) return "codex";
+  if (/^grok(?:build|[-_].*)?$/.test(name)) return "grok";
+  if (/^(?:antigravity|gemini)(?:[-_].*)?$/.test(name)) return "gemini";
+  return null;
+}
+
+/** The company whose model a run named (`grok-4.7`, `local-qwen/qwen3.8:27b`), or null. */
+function companyOfModel(model: string): string | null {
+  const name = model.toLowerCase().replace(/^[^/]*\//, "");
+  if (/^grok-/.test(name)) return "grok";
+  if (/^claude-/.test(name)) return "claude";
+  if (/^gpt-/.test(name)) return "codex";
+  if (/^gemini-/.test(name)) return "gemini";
+  if (/^qwen/.test(name)) return "qwen";
+  return null;
+}
+
 /** Conservative provenance: providers recorded for the ORIGINAL writing
  * thread, including run history when transient session records are absent.
- * A reviewer child passes that thread explicitly; its own provider
- * is not the author. This records participants, not byte-level authorship. */
+ * The thread running the review passes that thread explicitly; its own
+ * provider is not the author unless it wrote or fixed the artifact. This records participants, not byte-level authorship. */
 export function recordedReviewAuthors(authorThreadId?: string): { vendors: string[] } | { error: string } {
   const dbPath = t3Database(process.env.T3CODE_HOME || `${process.env.HOME}/.t3`);
   if (!isFile(dbPath)) return authorThreadId ? { error: "writing-thread database unavailable" } : { vendors: [] };
@@ -109,16 +134,21 @@ export function recordedReviewAuthors(authorThreadId?: string): { vendors: strin
     import {DatabaseSync} from 'node:sqlite';
     const [file,id,v2]=process.argv.slice(1); const db=new DatabaseSync(file,{readOnly:true});
     const tables=v2==='true'
-      ? ['orchestration_v2_projection_provider_sessions','orchestration_v2_projection_runs']
+      ? ['orchestration_v2_projection_provider_sessions','orchestration_v2_projection_provider_threads','orchestration_v2_projection_runs']
       : ['projection_thread_sessions'];
     const rows=[];
     for (const table of tables) {
       const cols=db.prepare('pragma table_info('+table+')').all().map(c=>c.name);
       if (cols.length===0) continue;
-      const column=v2==='true'
-        ? (cols.includes('driver')?"coalesce(nullif(driver,''),provider)":'provider')
-        : 'provider_name';
-      rows.push(...db.prepare('select distinct '+column+' as provider from '+table+' where thread_id=?').all(id));
+      const raw=v2==='true'?'provider':'provider_name';
+      const threads=table==='orchestration_v2_projection_provider_threads';
+      const column=threads?"nullif(driver,'')"
+        : v2==='true'&&cols.includes('driver')?"coalesce(nullif(driver,''),provider)":raw;
+      const instance=cols.includes('provider_instance_id')?"coalesce(nullif(provider_instance_id,''),"+raw+")":raw;
+      const model=cols.includes('model')?'model'
+        : cols.includes('payload_json')?"case when json_valid(payload_json) then json_extract(payload_json,'$.modelSelection.model') end":'null';
+      const source=table==='orchestration_v2_projection_runs'?"'run'":threads?"'thread'":"'session'";
+      rows.push(...db.prepare('select distinct '+column+' as provider, '+instance+' as instance, '+model+' as model, '+source+' as source from '+table+' where thread_id=?').all(id));
     }
     console.log(JSON.stringify(rows));
     db.close();
@@ -130,25 +160,62 @@ export function recordedReviewAuthors(authorThreadId?: string): { vendors: strin
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
   if (child.status !== 0) return { error: "cannot read writing-thread provider records" };
-  const rows = JSON.parse(child.stdout) as { provider: string | null }[];
-  if (rows.length === 0) return { error: "no provider recorded for original writing thread" };
+  const parsed = jsonRows(child.stdout);
+  if (parsed === null) return { error: "cannot read writing-thread provider records: the query answered no JSON rows" };
+  const rows = parsed as {
+    provider: string | null;
+    instance: string | null;
+    model: unknown;
+    source: "run" | "session" | "thread";
+  }[];
+  // A provider-thread row only names the driver behind a recorded run; on its
+  // own it is not a record that anyone wrote.
+  const threadDrivers = rows.filter((row) => row.source === "thread");
+  const writers = rows.filter((row) => row.source !== "thread");
+  if (writers.length === 0) return { error: "no provider recorded for original writing thread" };
   const vendors = new Set<string>();
-  for (const row of rows) {
+  // A row that names its model is that model's company, whatever its instance
+  // is called: a host driver (Cursor, OpenCode) runs other companies' models,
+  // and an instance name is chosen by hand. A row with no model goes by its
+  // instance's recorded driver (a session row's, else a provider-thread row's
+  // non-empty driver), else by its own name. A host driver's session row with
+  // no model is settled only by a run of the same instance that names one; a
+  // host run that names none is refused, so one known run cannot hide an
+  // unknown one.
+  const driverOf = new Map<string, string>();
+  for (const row of [...writers.filter((r) => r.source === "session"), ...threadDrivers]) {
+    if (typeof row.provider !== "string" || row.provider.trim() === "") continue;
+    const instance = typeof row.instance === "string" && row.instance !== "" ? row.instance : row.provider;
+    if (!driverOf.has(instance)) driverOf.set(instance, row.provider);
+  }
+  const unknown = (name: string) =>
+    HOST_DRIVER.test(name.toLowerCase())
+      ? { error: `writing provider ${name} records no model, so its company is unknown` }
+      : { error: `unrecognized writing provider ${name}` };
+  const modelled = new Set<string>();
+  const unmodelled: { name: string; instance: string }[] = [];
+  for (const row of writers) {
     if (typeof row.provider !== "string" || row.provider.trim() === "")
       return { error: "empty writing provider record" };
-    const name = row.provider.toLowerCase();
-    const vendor = /^claude(?:agent|[-_].*)?$/.test(name)
-      ? "claude"
-      : /^codex(?:[-_].*)?$/.test(name)
-        ? "codex"
-        : /^grok(?:build|[-_].*)?$/.test(name)
-          ? "grok"
-          : /^(?:antigravity|gemini)(?:[-_].*)?$/.test(name)
-            ? "gemini"
-            : null;
-    if (!vendor) return { error: `unrecognized writing provider ${row.provider}` };
-    vendors.add(vendor);
+    const instance = typeof row.instance === "string" && row.instance !== "" ? row.instance : row.provider;
+    if (typeof row.model === "string" && row.model.trim() !== "") {
+      const byModel = companyOfModel(row.model);
+      if (!byModel) return { error: `unrecognized writing provider ${row.provider} running model ${row.model}` };
+      vendors.add(byModel);
+      modelled.add(instance);
+      continue;
+    }
+    const name = driverOf.get(instance) ?? row.provider;
+    if (HOST_DRIVER.test(name.toLowerCase())) {
+      if (row.source === "session") unmodelled.push({ name, instance });
+      else return { error: `writing provider ${row.provider} records no model, so its company is unknown` };
+      continue;
+    }
+    const byName = companyOfProvider(name);
+    if (!byName) return unknown(row.provider);
+    vendors.add(byName);
   }
+  for (const row of unmodelled) if (!modelled.has(row.instance)) return unknown(row.name);
   return { vendors: [...vendors] };
 }
 
@@ -192,7 +259,24 @@ function queryV2(
     const why = (child.stderr ?? "").split("\n").find((l) => /Error/.test(l)) ?? `exit ${child.status}`;
     return { error: `cannot read ${dbPath}: ${why.trim()}` };
   }
-  return { rows: JSON.parse(child.stdout) as Record<string, unknown>[] };
+  const rows = jsonRows(child.stdout);
+  if (rows === null) return { error: `cannot read ${dbPath}: the query answered no JSON rows` };
+  return { rows: rows as Record<string, unknown>[] };
+}
+
+/**
+ * The rows a query child printed, or null when its stdout is not a JSON array.
+ * A child can exit 0 with nothing usable on stdout (a preload that exits early,
+ * a sandbox that drops output), and a bare
+ * JSON.parse there threw past every caller's error shape.
+ */
+function jsonRows(stdout: string | null | undefined): unknown[] | null {
+  try {
+    const rows: unknown = JSON.parse(stdout ?? "");
+    return Array.isArray(rows) ? rows : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A payload_json field, NULL for a malformed payload rather than failing the query. */
@@ -205,6 +289,42 @@ const payloadField = (path: string): string =>
  * lookup must leave time for the check it falls back to.
  */
 export const SESSION_LOOKUP_MS = 2_000;
+
+/** T3 assigns one run per user turn. A harness session spans many turns. */
+export function activeRunId(threadId: string): string {
+  const r = queryV2(
+    SESSION_LOOKUP_MS,
+    `select run_id from main.orchestration_v2_projection_runs
+     where thread_id = ? and status in ('running','waiting') limit 2`,
+    threadId,
+  );
+  if (r === "missing") throw new Error("no T3 database");
+  if ("error" in r) throw new Error(r.error);
+  const id = r.rows[0]?.run_id;
+  if (r.rows.length !== 1 || typeof id !== "string" || !id) throw new Error("cannot identify one active T3 run");
+  return id;
+}
+
+/** Run statuses that are over. */
+const OVER = "('completed','interrupted','failed','cancelled','rolled_back')";
+
+/**
+ * Whether the thread stands between two turns: T3 lists its turns and every
+ * one is over. Null when T3 lists none (the legacy database, or no database),
+ * and an error when the database cannot be read.
+ */
+export function betweenTurns(threadId: string): boolean | null | { error: string } {
+  const r = queryV2(
+    SESSION_LOOKUP_MS,
+    `select count(*) as turns, coalesce(sum(status not in ${OVER}), 0) as live
+     from main.orchestration_v2_projection_runs where thread_id = ?`,
+    threadId,
+  );
+  if (r === "missing") return null;
+  if ("error" in r) return r;
+  const { turns, live } = r.rows[0] ?? {};
+  return Number(turns) === 0 ? null : Number(live) === 0;
+}
 
 /**
  * The T3 thread a harness session belongs to: T3
@@ -244,8 +364,7 @@ const HELPER_DELIVERED = new Set(["delivered", "acknowledged", "disposed"]);
  * A parent turn holds a result handed to it once it has started — its
  * `startedAt` is set, whatever status it is in now (running, waiting, ended)
  * — except a turn rolled back, which may have taken the result with it. A
- * turn cancelled, failed or interrupted before it started never read it (59,
- * 44 and 6 such runs on 2026-11-05); a queued one has no `startedAt` yet.
+ * turn cancelled, failed or interrupted before it started never read it; a queued one has no `startedAt` yet.
  */
 const UNDONE_TURN = new Set(["rolled_back"]);
 
@@ -262,9 +381,8 @@ const UNDONE_TURN = new Set(["rolled_back"]);
  * `claimed` is a result T3 has attached to a parent turn that has not ended:
  * the message that starts that turn names the helper in
  * `delegatedCompletion.taskIds`, and the state moves on only when the turn
- * ends. Measured 2026-11-05 on this row's live walk — the result was in the
- * parent's context and the row still read `claimed`; every `claimed` row that
- * day belonged to a parent whose handing turn was running or queued. So a
+ * ends. The result can be in the parent's context while its state still reads
+ * `claimed`, as long as the handing turn is running or queued. So a
  * `claimed` result counts as reported back once its handing turn has started
  * (a `startedAt`, and not rolled back — UNDONE_TURN): refusing it would refuse the close of the very turn that
  * read the result, and nothing would prompt a second close. One whose turn is
@@ -305,6 +423,108 @@ export function unfinishedHelpers(threadId: string): { helpers: Helper[] } | { e
     });
   }
   return { helpers };
+}
+
+/** The context size past which a long thread is worth handing to a fresh one. */
+export const CONTEXT_LIMIT = 400_000;
+
+/**
+ * A thread's context size now: `tokenUsage.usedTokens`
+ * of its LATEST provider turn, running or ended. That field is the context the
+ * provider holds, distinct from the turn's billable input and output.
+ *
+ * Latest is by run ordinal, then attempt, then provider-turn ordinal: a
+ * provider ordinal counts within one provider thread only, so after an account
+ * switch the newer run's first turn has a LOWER ordinal than the old run's
+ * last. Missing, malformed or non-numeric on that
+ * latest turn is `none` — never a fall back to an older reading, which would
+ * hand off a thread that has just compacted. An unreadable database is an error.
+ */
+export function latestContext(
+  threadId: string,
+): { used: number; status: string } | { none: string } | { error: string } {
+  const r = queryV2(
+    10_000,
+    `select pt.status as status,
+       case when json_valid(pt.payload_json) then json_type(pt.payload_json, '$.tokenUsage.usedTokens') end as kind,
+       case when json_valid(pt.payload_json) then json_extract(pt.payload_json, '$.tokenUsage.usedTokens') end as used
+     from main.orchestration_v2_projection_provider_turns pt
+     left join main.orchestration_v2_projection_run_attempts a on a.attempt_id = pt.run_attempt_id
+     left join main.orchestration_v2_projection_runs r on r.run_id = a.run_id
+     where pt.thread_id = ?
+     order by r.ordinal is null, r.ordinal desc, a.attempt_ordinal desc, pt.ordinal desc
+     limit 1`,
+    threadId,
+  );
+  if (r === "missing") return { error: "no T3 database" };
+  if ("error" in r) return r;
+  const row = r.rows[0];
+  if (!row) return { none: "no provider turn recorded" };
+  const status = String(row.status ?? "");
+  if (row.kind == null) return { none: `the latest provider turn (${status}) has no usedTokens` };
+  const used = row.used;
+  if ((row.kind !== "integer" && row.kind !== "real") || typeof used !== "number" || !Number.isFinite(used) || used < 0)
+    return { none: `the latest provider turn's usedTokens is not a token count: ${JSON.stringify(used)}` };
+  return { used, status };
+}
+
+/** What the handoff reads about one thread. `payload` is the thread's payload_json. */
+export interface ThreadFacts {
+  id: string;
+  title: string;
+  createdAt: string;
+  deleted: boolean;
+  payload: Record<string, unknown>;
+  /** The first message someone or a script typed (not an agent's notice), or null. */
+  firstTyped: string | null;
+  /** The latest run's provider (`claudeAgent`, `codex`), or null before a run. */
+  provider: string | null;
+}
+
+/** One thread's record, first typed message and provider; null when T3 has no such thread. */
+export function threadFacts(threadId: string): ThreadFacts | null | { error: string } {
+  const t = queryV2(
+    10_000,
+    `select thread_id, title, created_at, deleted_at, payload_json from main.orchestration_v2_projection_threads where thread_id = ?`,
+    threadId,
+  );
+  if (t === "missing") return { error: "no T3 database" };
+  if ("error" in t) return t;
+  const row = t.rows[0];
+  if (!row) return null;
+  let payload: Record<string, unknown>;
+  try {
+    const p = JSON.parse(String(row.payload_json ?? ""));
+    if (p === null || typeof p !== "object") throw new Error("not an object");
+    payload = p;
+  } catch {
+    return { error: `thread ${threadId}: payload_json is not a JSON object` };
+  }
+  const m = queryV2(
+    10_000,
+    `select ${payloadField("$.text")} as text from main.orchestration_v2_projection_messages
+     where thread_id = ? and role = 'user' and coalesce(${payloadField("$.createdBy")}, 'user') <> 'agent'
+     order by created_at limit 1`,
+    threadId,
+  );
+  if (m === "missing" || "error" in m) return m === "missing" ? { error: "no T3 database" } : m;
+  const run = queryV2(
+    10_000,
+    `select provider from main.orchestration_v2_projection_runs where thread_id = ? order by ordinal desc limit 1`,
+    threadId,
+  );
+  if (run === "missing" || "error" in run) return run === "missing" ? { error: "no T3 database" } : run;
+  const first = m.rows[0]?.text;
+  const provider = run.rows[0]?.provider;
+  return {
+    id: String(row.thread_id),
+    title: String(row.title ?? ""),
+    createdAt: String(row.created_at ?? ""),
+    deleted: row.deleted_at != null || payload.deletedAt != null,
+    payload,
+    firstTyped: typeof first === "string" ? first : null,
+    provider: typeof provider === "string" && provider !== "" ? provider : null,
+  };
 }
 
 /**
@@ -377,10 +597,28 @@ export interface OpenThread {
   worktreePath: string;
 }
 
+/** An open top-level session, with or without a worktree. */
+export interface OpenSession {
+  id: string;
+  title: string;
+  worktreePath: string | null;
+  branch: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A settled top-level session. `settledAt` is
+ *  null on one settled by an override alone. */
+export interface SettledSession extends OpenSession {
+  settledAt: string | null;
+}
+
 /**
- * The threads the user has open with a worktree: not deleted, archived or settled
- * (all three in `payload_json`; `deleted_at` is also a column), and not a child
- * task. Read by rows-taken.ts, which asks each one's worktree what it is building.
+ * Every top-level session that is not deleted or archived (all in
+ * `payload_json`; `deleted_at` is also a column), and not a child task, with
+ * whether it is settled — `settledAt` or a `settled` override, as T3 itself
+ * counts it, unless an `active` override says the user unsettled it, as
+ * `threadSettled` reads it. `openSessions` and `settledSessions` split it.
  *
  * A child task shares its parent's worktree and is never settled, so children can
  * be nearly every unsettled thread with a worktree. T3 marks one with
@@ -389,17 +627,17 @@ export interface OpenThread {
  * Parsed here rather than with json_extract: one malformed payload would fail
  * the whole query, and it should cost only its own row, through `warn`.
  */
-export function openThreads(
+function topLevelSessions(
   db: { prepare(sql: string): { all(): unknown[] } },
-  warn: (msg: string) => void = () => {},
-): OpenThread[] {
+  warn: (msg: string) => void,
+): (SettledSession & { settled: boolean })[] {
   const rows = db
     .prepare(
-      `select thread_id, title, payload_json from main.orchestration_v2_projection_threads
+      `select thread_id, title, created_at, payload_json from main.orchestration_v2_projection_threads
        where deleted_at is null order by created_at, thread_id`,
     )
-    .all() as { thread_id: string; title: string | null; payload_json: string | null }[];
-  const out: OpenThread[] = [];
+    .all() as { thread_id: string; title: string | null; created_at: string | null; payload_json: string | null }[];
+  const out: (SettledSession & { settled: boolean })[] = [];
   for (const r of rows) {
     let p: Record<string, unknown>;
     try {
@@ -409,8 +647,7 @@ export function openThreads(
       warn(`thread ${r.thread_id}: payload_json is not a JSON object — skipped`);
       continue;
     }
-    if (p.deletedAt != null || p.archivedAt != null || p.settledAt != null) continue;
-    if (typeof p.worktreePath !== "string" || p.worktreePath === "") continue;
+    if (p.deletedAt != null || p.archivedAt != null) continue;
     let lineage: unknown = p.lineage;
     if (typeof lineage === "string") {
       try {
@@ -424,7 +661,207 @@ export function openThreads(
         ? (lineage as { parentThreadId?: unknown }).parentThreadId != null
         : r.thread_id.startsWith("thread:");
     if (isChild) continue;
-    out.push({ id: r.thread_id, title: r.title ?? "", worktreePath: p.worktreePath });
+    const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+    out.push({
+      id: r.thread_id,
+      title: r.title ?? "",
+      worktreePath: str(p.worktreePath),
+      branch: str(p.branch),
+      createdAt: str(p.createdAt) ?? r.created_at ?? "",
+      updatedAt: str(p.updatedAt) ?? str(p.createdAt) ?? r.created_at ?? "",
+      settledAt: str(p.settledAt),
+      // Settled as threadSettled reads it, on the raw values: a settledAt of
+      // any type counts, as the filter before settledSessions counted it.
+      settled: p.settledOverride !== "active" && (p.settledAt != null || p.settledOverride === "settled"),
+    });
+  }
+  return out;
+}
+
+/**
+ * Every session the user has open: `topLevelSessions` that are not settled. With
+ * or without a worktree — `openThreads` narrows to those with one.
+ */
+export function openSessions(
+  db: { prepare(sql: string): { all(): unknown[] } },
+  warn: (msg: string) => void = () => {},
+): OpenSession[] {
+  return sessionsBySettlement(db, warn).open;
+}
+
+/**
+ * Every session the user settled that is not archived or deleted, newest settled
+ * first (`settledAt`, else its last update for one settled by an override
+ * alone).
+ */
+export function settledSessions(
+  db: { prepare(sql: string): { all(): unknown[] } },
+  warn: (msg: string) => void = () => {},
+): SettledSession[] {
+  return sessionsBySettlement(db, warn).settled;
+}
+
+/**
+ * `openSessions` and `settledSessions` from ONE query, so a session that
+ * settles or comes back while they are read is in exactly one of them: two
+ * reads a moment apart could miss it, or count it twice.
+ */
+export function sessionsBySettlement(
+  db: { prepare(sql: string): { all(): unknown[] } },
+  warn: (msg: string) => void = () => {},
+): { open: OpenSession[]; settled: SettledSession[] } {
+  const all = topLevelSessions(db, warn);
+  const when = (s: SettledSession): string => s.settledAt ?? s.updatedAt;
+  return {
+    open: all.flatMap(({ settled, settledAt: _at, ...s }) => (settled ? [] : [s])),
+    settled: all.flatMap(({ settled, ...s }) => (settled ? [s] : [])).sort((a, b) => when(b).localeCompare(when(a))),
+  };
+}
+
+/**
+ * The threads the user has open with a worktree: `openSessions` narrowed to
+ * those with one. Read by rows-taken.ts, which asks each one's worktree what
+ * it is building.
+ */
+export function openThreads(
+  db: { prepare(sql: string): { all(): unknown[] } },
+  warn: (msg: string) => void = () => {},
+): OpenThread[] {
+  return openSessions(db, warn).flatMap((s) =>
+    s.worktreePath === null ? [] : [{ id: s.id, title: s.title, worktreePath: s.worktreePath }],
+  );
+}
+
+/** A thread that names a worktree, deleted or not, with what a cleanup decides on. */
+export interface WorktreeThread {
+  id: string;
+  title: string;
+  projectId: string | null;
+  worktreePath: string;
+  branch: string | null;
+  createdAt: string;
+  updatedAt: string;
+  settledAt: string | null;
+  /** T3's hand override: "settled", "active" (unsettled by hand), or null. */
+  settledOverride: string | null;
+  archivedAt: string | null;
+  /** The `deleted_at` column, else the payload's `deletedAt`. */
+  deletedAt: string | null;
+  /** `lineage.parentThreadId`: set on a child task, null on a top-level thread. */
+  parentThreadId: string | null;
+}
+
+/** Settled the way T3 counts it — `settledAt` or a `settled` override — unless
+ *  unsettled again by hand (`settledOverride: "active"`). Archived is not settled. */
+export function threadSettled(t: Pick<WorktreeThread, "settledAt" | "settledOverride">): boolean {
+  if (t.settledOverride === "active") return false;
+  return t.settledAt !== null || t.settledOverride === "settled";
+}
+
+/**
+ * Every thread with a worktree, deleted ones included, oldest first, for the
+ * rule a cleanup of leftover copies needs: a copy is removable only when EVERY
+ * thread naming it — successors a handoff
+ * opened on the same copy, and child tasks, which name their parent's copy —
+ * is settled or deleted. A row whose payload, worktree path or lineage cannot
+ * be read is left out through `warn`; leaving it out could hide an open thread
+ * from that rule, so a caller that removes anything must stop on any warning.
+ */
+export function worktreeThreads(
+  db: { prepare(sql: string): { all(): unknown[] } },
+  warn: (msg: string) => void = () => {},
+): WorktreeThread[] {
+  const rows = db
+    .prepare(
+      `select thread_id, project_id, title, created_at, deleted_at, payload_json
+       from main.orchestration_v2_projection_threads order by created_at, thread_id`,
+    )
+    .all() as {
+    thread_id: string;
+    project_id: string | null;
+    title: string | null;
+    created_at: string | null;
+    deleted_at: string | null;
+    payload_json: string | null;
+  }[];
+  const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+  const out: WorktreeThread[] = [];
+  for (const r of rows) {
+    let p: Record<string, unknown>;
+    try {
+      p = JSON.parse(r.payload_json ?? "");
+      if (p === null || typeof p !== "object") throw new Error("not an object");
+    } catch {
+      warn(`thread ${r.thread_id}: payload_json is not a JSON object — skipped`);
+      continue;
+    }
+    if (p.worktreePath === null || p.worktreePath === undefined) continue;
+    const worktreePath = str(p.worktreePath);
+    if (worktreePath === null) {
+      warn(`thread ${r.thread_id}: worktreePath is not a path (${JSON.stringify(p.worktreePath)}) — skipped`);
+      continue;
+    }
+    let lineage: unknown = p.lineage;
+    if (typeof lineage === "string") {
+      try {
+        lineage = JSON.parse(lineage);
+      } catch {
+        warn(`thread ${r.thread_id}: lineage is not JSON — skipped`);
+        continue;
+      }
+    }
+    const parentThreadId =
+      lineage !== null && typeof lineage === "object"
+        ? str((lineage as { parentThreadId?: unknown }).parentThreadId)
+        : null;
+    // Every time a cleanup decides on must be a real instant, checked on the
+    // value as stored: a number, an empty string or "2026-02-30" (which
+    // Date.parse reads as March 2) makes the row malformed, never "no time".
+    // Absent or null means not set.
+    const raw: Record<string, unknown> = {
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+      settledAt: p.settledAt,
+      archivedAt: p.archivedAt,
+      deletedAt: p.deletedAt,
+      deleted_at: r.deleted_at,
+    };
+    const bad = Object.entries(raw).filter(([, v]) => v !== undefined && v !== null && !isInstant(v));
+    if (bad.length > 0) {
+      warn(
+        `thread ${r.thread_id}: ${bad.map(([k, v]) => `${k} ${JSON.stringify(v)}`).join(", ")} is not a time — skipped`,
+      );
+      continue;
+    }
+    const times = {
+      createdAt: str(p.createdAt) ?? r.created_at ?? "",
+      updatedAt: str(p.updatedAt) ?? str(p.createdAt) ?? r.created_at ?? "",
+      settledAt: str(p.settledAt),
+      archivedAt: str(p.archivedAt),
+      deletedAt: str(r.deleted_at) ?? str(p.deletedAt),
+    };
+    // The times a fallback supplied (the created_at column) are checked as well.
+    const unset = (["createdAt", "updatedAt"] as const).filter((k) => !isInstant(times[k]));
+    if (unset.length > 0) {
+      warn(
+        `thread ${r.thread_id}: ${unset.map((k) => `${k} ${JSON.stringify(times[k])}`).join(", ")} is not a time — skipped`,
+      );
+      continue;
+    }
+    out.push({
+      id: r.thread_id,
+      title: r.title ?? "",
+      projectId: str(r.project_id) ?? str(p.projectId),
+      worktreePath,
+      branch: str(p.branch),
+      createdAt: times.createdAt,
+      updatedAt: times.updatedAt,
+      settledAt: times.settledAt,
+      settledOverride: str(p.settledOverride),
+      archivedAt: times.archivedAt,
+      deletedAt: times.deletedAt,
+      parentThreadId,
+    });
   }
   return out;
 }

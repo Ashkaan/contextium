@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // check-skills.ts — hold every <skill>/SKILL.md in this checkout to the Agent
-// Skills specification plus the three local rules AGENTS.md § Skill shape
-// states, before a close commits it.
+// Skills specification plus the local rules AGENTS.md § Skill shape
+// states, before a close pushes it.
 //
 // WHY. Skills that carried frontmatter keys the spec does not allow, checked
 // by a linter nothing fired at a close, drifted unnoticed: frontmatters stopped
@@ -31,16 +31,29 @@
 //       arrow or Invoke / Run / Fire right before its backticked `/name` —
 //       checked on the caller and on the hidden skill, because the harness
 //       refuses that call: the step stalls where it should have run.
+//   (g) the description is one sentence of at most DESCRIPTION_MAX (120)
+//       characters, counted as Unicode code points of the decoded value
+//       with its ends trimmed — a folded block counts its folded spaces, a
+//       literal block its newlines (AGENTS.md § Skill shape). The validator's
+//       own limit is 1,024, and a harness may load every description into
+//       every session, so a long one is paid for whether the skill runs or not.
+//   (h) a paragraph in any of the skill's Markdown files that tells a session
+//       what to do when a web page will not load (a bot wall, a site that
+//       blocks the lookup, a page that fails to load) links Reaching a web
+//       page (integrations/README.md), so the session works the whole order
+//       before it gives up or asks the user. Checked only where that section
+//       exists. The Markdown is read by mdast-util-from-markdown; on a machine
+//       without it a file holding such wording is named on stderr as unchecked.
 //
 // WHAT IT SCANS. With no arguments: every top-level folder with ANY path
 // changed beneath it in this worktree, staged or not, plus untracked — a new
 // `state/` file or a new folder without SKILL.md selects its folder; a
 // root-level file selects nothing. "Changed" is measured from HEAD, or with
-// `--since <ref>` from where this branch left <ref> (land.ts calls it that
-// way, BEFORE its `git add -A`). Folders no longer on disk are skipped.
+// `--since <ref>` from where this branch left <ref>. Folders no longer on disk are skipped.
 // Test and fixture files are part of what it reads: a changed `*.test.ts`
 // selects its skill like any other file.
-// `--all` reads every top-level folder except .git, node_modules and .trash;
+// `--all` reads every top-level folder except .git, node_modules and .trash, and
+// is how land.ts calls it, after its commit, on the merged tree;
 // explicit paths read exactly those folders (a path to SKILL.md works too).
 //
 // Nothing is borrowed from outside Node: the metadata reader is the built-in
@@ -91,9 +104,9 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { exit, runToExit } from "../packages/cli-exit/cli-exit.ts";
-import { yamlScalar } from "./yaml-scalar.ts";
+import { yamlScalar, yamlText } from "./yaml-scalar.ts";
 
 const INSTALL_LINE =
   "python3 -m venv ~/.local/lib/quality/skills-ref && ~/.local/lib/quality/skills-ref/bin/pip install skills-ref==0.1.1";
@@ -161,14 +174,17 @@ function resolvePath(p: string): string {
 
 /** The frontmatter block without its fences; null when line 1 is not `---` (awk's exit 1). */
 function frontmatter(file: string): string | null {
-  const text = readFileSync(file, "utf8");
+  // A CRLF file is read as LF: the validator accepts one, so every local rule
+  // must read it too, or a Windows-saved SKILL.md skips them all.
+  const text = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
   if (text === "") return "";
   const lines = text.split("\n");
   if (text.endsWith("\n")) lines.pop();
-  if (lines[0] !== "---") return null;
+  // A fence may carry trailing blanks (`--- `), which the validator accepts.
+  if (lines[0]?.trimEnd() !== "---") return null;
   const out: string[] = [];
   for (const line of lines.slice(1)) {
-    if (line === "---") break;
+    if (line.trimEnd() === "---") break;
     out.push(line);
   }
   return out.join("\n");
@@ -178,7 +194,7 @@ function frontmatter(file: string): string | null {
 type Fact =
   | { tag: "E"; message: string } //                    a problem the validator would report
   | { tag: "K"; key: string } //                        a top-level key, once per occurrence
-  | { tag: "V"; key: string; value: string } //         a scalar top-level value (block scalars folded)
+  | { tag: "V"; key: string; value: string; text: string } // a scalar top-level value (block scalars folded), as written and decoded
   | { tag: "L"; key: string } //                        a top-level key whose value is a block list
   | { tag: "N"; key: string } //                        a top-level key whose value is a block map
   | { tag: "M"; key: string; type: "str" | "list"; value: string } // a metadata entry
@@ -281,7 +297,8 @@ function isMapEntry(line: string): boolean {
  */
 function parseFm(file: string): Fact[] {
   const facts: Fact[] = [];
-  const text = readFileSync(file, "utf8");
+  // CRLF is read as LF and a fence may carry trailing blanks, as the validator reads them.
+  const text = readFileSync(file, "utf8").replace(/\r\n?/g, "\n");
   const lines = text.split("\n");
   if (text.endsWith("\n")) lines.pop();
   if (text === "") lines.length = 0;
@@ -293,7 +310,8 @@ function parseFm(file: string): Fact[] {
   let block = false;
   let header = "";
   let blines: string[] = [];
-  let mkey = "";
+  let mkey: string | null = null;
+  let entries = 0;
   let mval = "";
   let mlisty = false;
   let mblock = false;
@@ -301,7 +319,8 @@ function parseFm(file: string): Fact[] {
   let closed = false;
 
   const flushMeta = (): void => {
-    if (mkey === "") return;
+    if (mkey === null) return;
+    entries += 1;
     if (mlisty) facts.push({ tag: "M", key: mkey, type: "list", value: "" });
     else {
       const ys = mblock ? { value: trim(mval), state: "ok" } : yamlScalar(mval);
@@ -314,7 +333,7 @@ function parseFm(file: string): Fact[] {
         facts.push({ tag: "E", message: `Invalid YAML in frontmatter: text after the closing quote of metadata.${mkey}` });
       facts.push({ tag: "M", key: mkey, type: "str", value: ys.value });
     }
-    mkey = "";
+    mkey = null;
     mval = "";
     mlisty = false;
     mblock = false;
@@ -340,9 +359,14 @@ function parseFm(file: string): Fact[] {
         });
       else if (ys.state === "trailing")
         facts.push({ tag: "E", message: `Invalid YAML in frontmatter: text after the closing quote of ${key}` });
-      facts.push({ tag: "V", key, value: ys.value });
+      facts.push({ tag: "V", key, value: ys.value, text: bv ? bv.value : yamlText(val) });
     }
-    if (key === "metadata") flushMeta();
+    if (key === "metadata") {
+      const list = mkey === null && mlisty;
+      flushMeta();
+      // Nothing beneath the key is an empty string to the validator, not a map.
+      if (entries === 0) facts.push({ tag: "MT", type: list ? "list" : "str" });
+    }
     key = "";
     val = "";
     listy = false;
@@ -356,7 +380,7 @@ function parseFm(file: string): Fact[] {
     facts.push({ tag: "E", message: "SKILL.md must start with YAML frontmatter (---)" });
     return facts;
   }
-  if (lines[0] !== "---") {
+  if (lines[0]?.trimEnd() !== "---") {
     facts.push({ tag: "E", message: "SKILL.md must start with YAML frontmatter (---)" });
     return facts;
   }
@@ -364,7 +388,7 @@ function parseFm(file: string): Fact[] {
   for (let i = 1; i < lines.length; i++) {
     const raw = lines[i] ?? "";
     const nr = i + 1;
-    if (raw === "---") {
+    if (raw.trimEnd() === "---") {
       closed = true;
       break;
     }
@@ -375,12 +399,12 @@ function parseFm(file: string): Fact[] {
     if (raw.startsWith("#")) continue;
     if (/^[^ \t]/.test(raw)) {
       flush();
-      const km = /^[A-Za-z0-9_-]+:/.exec(raw);
+      const km = /^(?:[A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+'):/.exec(raw);
       if (!km) {
         facts.push({ tag: "E", message: `Invalid YAML in frontmatter: line ${nr} is not a key: value line` });
         continue;
       }
-      key = km[0].slice(0, -1);
+      key = km[0].slice(0, -1).replace(/["']/g, "");
       const rest = trim(raw.slice(km[0].length));
       facts.push({ tag: "K", key });
       if (/^[[{]/.test(rest)) {
@@ -418,11 +442,12 @@ function parseFm(file: string): Fact[] {
     if (key === "metadata") {
       const ind = raw.search(/[^ \t]/);
       if (mind === 0 || ind <= mind) {
-        const mm = /^[ \t]+[A-Za-z0-9_-]+:/.exec(raw);
+        // Any key YAML reads, quoted or bare: one this skipped would escape the rule on metadata's keys.
+        const mm = /^[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^']|\'\')*'|[A-Za-z0-9_-]+(?=:)|[^\s"'#-][^:#]*)[ \t]*:/.exec(raw);
         if (mm) {
           flushMeta();
           mind = ind;
-          mkey = trim(mm[0].slice(0, -1));
+          mkey = yamlText(mm[0].slice(0, -1));
           const mrest = trim(raw.slice(mm[0].length));
           mblock = isBlock(mrest);
           mval = mblock ? "" : mrest;
@@ -458,6 +483,12 @@ function parseFm(file: string): Fact[] {
   }
   flush();
   return facts;
+}
+
+/** Python's strip, which the validator's parser applies: JavaScript's \s lacks
+ *  U+0085 and holds U+FEFF, which Python counts as a character. */
+function trimEnds(s: string): string {
+  return s.replace(/^(?:(?!\uFEFF)[\s\u0085])+|(?:(?!\uFEFF)[\s\u0085])+$/g, "");
 }
 
 /** Characters, not bytes: a code point counts once. */
@@ -498,13 +529,13 @@ function builtinValidate(dir: string): string {
           if (!ALLOWED.has(f.key)) extra.push(f.key);
         } else if (f.tag === "V") {
           if (f.key === "name") {
-            name = f.value;
+            name = f.text;
             hasName = true;
           } else if (f.key === "description") {
-            desc = f.value;
+            desc = f.text;
             hasDesc = true;
           } else if (f.key === "compatibility") {
-            const n = charCount(f.value);
+            const n = charCount(f.text);
             if (n > 500) errs.push(`Compatibility exceeds 500 character limit (${n} chars)`);
           }
         } else if (f.tag === "L" || f.tag === "N") {
@@ -544,7 +575,7 @@ function builtinValidate(dir: string): string {
       }
       if (!hasDesc) {
         errs.push("Missing required field in frontmatter: description");
-      } else if (descList || desc.replace(/\s/g, "") === "") {
+      } else if (descList || trimEnds(desc) === "") {
         errs.push("Field 'description' must be a non-empty string");
       } else {
         const n = charCount(desc);
@@ -557,10 +588,35 @@ function builtinValidate(dir: string): string {
   return `Validation failed for ${dir}:\n${errs.map((e) => `  - ${e}\n`).join("")}`;
 }
 
+/** A skill's description decoded, ends trimmed; "" when it has none.
+ *  `/author`'s verify judges a skill's description through this. */
+export function skillDescription(file: string): string {
+  for (const f of parseFm(file)) if (f.tag === "V" && f.key === "description") return trimEnds(f.text);
+  return "";
+}
+
 // (e) The one frontmatter key outside the specification, and the Codex file
 // that mirrors it (AGENTS.md § Skill shape).
 const HIDE_KEY = /^disable-model-invocation:(.*)$/;
 const OPENAI_YAML = "policy:\n  allow_implicit_invocation: false\n";
+
+// (g) The description cap (AGENTS.md § Skill shape states it).
+const DESCRIPTION_MAX = 120;
+
+/**
+ * Sentences in a description, counted mechanically: a `.`, `!` or `?` (and any
+ * closing quote or bracket) followed by whitespace and more text ends one. A
+ * dot with no space after it (`SKILL.md`, `claude.ai`, `v1.2`) is not an end;
+ * an abbreviation mid-description (`etc. `, `U.S. `) is, so a one-sentence
+ * description spells those out. A rule nobody has to guess at, rather than a
+ * list of abbreviations that is always one short. `/author`'s verify counts an
+ * agent's description with it too.
+ */
+export function descriptionSentenceCount(desc: string): number {
+  const d = trimEnds(desc);
+  if (d === "") return 0;
+  return 1 + (d.match(/[.!?]+["')\]]*[\s\u0085]+(?=[^\s\u0085])/g) ?? []).length;
+}
 
 // A path-like token holding `state/`, as `grep -oE` read it.
 const STATE_TOKEN = /[^\s"'`()<>[]*state\/[^\s"'`()<>[]*/g;
@@ -631,10 +687,29 @@ function checkSkill(dir: string, validatorBin: string, home: string, peerRoot: P
     else violation(name, "the validator exited non-zero with no message");
   }
 
-  // (c) metadata: only peers, a non-empty string. The built-in reader, so a
-  //     block map and an inline `{…}` map read the same.
+  // (c) metadata: only peers, a non-empty string; (g) the description: one
+  //     sentence of at most DESCRIPTION_MAX characters. The built-in reader,
+  //     so a block map and an inline `{…}` map read the same.
   if (fm !== null) {
-    for (const f of parseFm(join(dir, "SKILL.md"))) {
+    const facts = parseFm(join(dir, "SKILL.md"));
+    // Accepted by the published validator but not readable here: say so, since
+    // the rules below would otherwise judge a value nobody could read.
+    if (!failed) {
+      for (const f of facts) if (f.tag === "E") violation(name, `frontmatter does not parse as YAML (${f.message})`);
+    }
+    if (!facts.some((f) => f.tag === "E")) {
+      const desc = skillDescription(join(dir, "SKILL.md"));
+      const length = charCount(desc);
+      if (length > DESCRIPTION_MAX)
+        violation(name, `description is ${length} characters; at most ${DESCRIPTION_MAX} (AGENTS.md § Skill shape)`);
+      const sentences = descriptionSentenceCount(desc);
+      if (sentences > 1)
+        violation(
+          name,
+          `description is ${sentences} sentences; one sentence, its purpose and most common triggers (AGENTS.md § Skill shape)`,
+        );
+    }
+    for (const f of facts) {
       if (f.tag === "MT") {
         violation(name, `metadata must be a map of string keys to string values, got ${f.type}`);
       } else if (f.tag === "M") {
@@ -681,7 +756,7 @@ function checkSkill(dir: string, validatorBin: string, home: string, peerRoot: P
         } else {
           violation(
             name,
-            `metadata.${f.key} is not a key a skill carries — the only custom key is metadata.peers (AGENTS.md § Skill shape)`,
+            `metadata.${f.key === "" ? '""' : f.key} is not a key a skill carries — the only custom key is metadata.peers (AGENTS.md § Skill shape)`,
           );
         }
       }
@@ -774,6 +849,183 @@ function checkSkill(dir: string, validatorBin: string, home: string, peerRoot: P
       violation(name, `line ${i + 1} links ${tok} — state is never loaded at activation, so SKILL.md must not name it`);
     }
   });
+
+  // (h) a plan for an unloadable page links the order that comes first —
+  // only where the order exists.
+  const order = join(peerRoot.root, ORDER_FILE);
+  for (const rel of orderExists ? markdownFiles(dir) : []) {
+    const file = join(dir, rel);
+    const text = readFileSync(file, "utf8");
+    if (!fromMarkdown) {
+      if (WEB_GIVE_UP.test(text.replace(/\s+/g, " ")))
+        err(`check-skills: ${name}/${rel} unchecked for the web-page order: ${MD_PARSER_HINT}`);
+      continue;
+    }
+    // A link is written for an install, where the layer is `.agents/`.
+    const fromDir =
+      peerRoot.layer !== null
+        ? join(peerRoot.root, ".agents", relative(peerRoot.layer, realpathSync(dirname(file))))
+        : resolvePath(dirname(file));
+    for (const n of unlinkedGiveUps(text, fromDir, order, rel === "SKILL.md")) {
+      err(
+        `${name}/${rel}: line ${n} says what to do when a web page will not load without linking Reaching a web page (integrations/README.md#reaching-a-web-page) — work that order first`,
+      );
+      violations += 1;
+    }
+  }
+}
+
+// (h) A paragraph that names a page failing to load. Every such paragraph links
+// the order, whether it plans for the failure or reports one: telling a plan
+// from a report by its wording is beaten by each new phrasing (a question and
+// its answer, a past-tense "when"), while one link costs a report nothing. The
+// Markdown is read by a CommonMark parser, not by patterns: a hand-written
+// reader gets some fence, code span or link form wrong.
+export const WEB_GIVE_UP =
+  /\b(?:bot[ -](?:wall|screen|check)|blocks? the (?:lookup|fetch|read|page)|(?:site|page|source)s? (?:that |which )?(?:will not|won't|does not|doesn't|fails? to|cannot|can't) (?:load|be read)|challenge page|SPA shells?|JS-only (?:site|page)s?|JS-heavy)\b/i;
+const ORDER_ANCHOR = "reaching-a-web-page";
+
+const ORDER_FILE = "integrations/README.md";
+/** Does the workbench hold the order? Set once by main; the rule is off without it. */
+let orderExists = false;
+
+const MD_PARSER = "mdast-util-from-markdown";
+const MD_PARSER_HINT = `${MD_PARSER} is not installed (npm i -g ${MD_PARSER})`;
+interface MdNode {
+  type: string;
+  value?: string;
+  url?: string;
+  identifier?: string;
+  children?: MdNode[];
+  position?: { start: { line: number } };
+}
+let fromMarkdown: ((text: string) => MdNode) | null = null;
+
+/** Loads the Markdown parser from the repo's node_modules, then `npm root -g`,
+ *  then Node's own global folder. CHECK_SKILLS_MD_PARSER names one file
+ *  instead. False (with the reason on stderr) only when that file does not
+ *  load; none found leaves `fromMarkdown` null. */
+async function loadMarkdownParser(root: string): Promise<boolean> {
+  const load = async (file: string): Promise<void> => {
+    const parser = (await import(pathToFileURL(file).href)) as { fromMarkdown?: (text: string) => MdNode };
+    if (typeof parser.fromMarkdown !== "function") throw new Error("no fromMarkdown export");
+    fromMarkdown = parser.fromMarkdown;
+  };
+  const named = process.env.CHECK_SKILLS_MD_PARSER;
+  if (named) {
+    try {
+      await load(named);
+      return true;
+    } catch (e) {
+      err(`check-skills: cannot load ${MD_PARSER} from ${named} (${e instanceof Error ? e.message : e})`);
+      err(`  install it with npm i -g ${MD_PARSER}, or unset CHECK_SKILLS_MD_PARSER`);
+      return false;
+    }
+  }
+  const roots = [
+    () => join(root, "node_modules"),
+    () => (spawnSync("npm", ["root", "-g"], { encoding: "utf8" }).stdout ?? "").trim(),
+    () => join(dirname(dirname(process.execPath)), "lib", "node_modules"),
+  ];
+  for (const at of roots) {
+    const file = join(at(), MD_PARSER, "index.js");
+    if (!isAbsolute(file) || !isFile(file)) continue;
+    try {
+      await load(file);
+      return true;
+    } catch {
+      // a broken copy: the next root may hold a whole one
+    }
+  }
+  return true;
+}
+
+/** Every Markdown file under a skill folder except state/, sorted. */
+function markdownFiles(dir: string, rel = ""): string[] {
+  const out: string[] = [];
+  for (const e of readdirSync(join(dir, rel), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const r = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isDirectory()) {
+      if (r !== "state" && e.name !== "node_modules") out.push(...markdownFiles(dir, r));
+    } else if (e.name.endsWith(".md")) out.push(r);
+  }
+  return out;
+}
+
+/**
+ * (h) The line of each paragraph or heading, as the parser renders it, whose
+ * text (code spans included) names a page failing to load and which holds no
+ * rendered link (inline or by reference) resolving, from `fromDir`, to
+ * `order` at #reaching-a-web-page. Fenced and indented code is code, never a
+ * paragraph; a leading YAML frontmatter is metadata and is not read.
+ */
+export function unlinkedGiveUps(text: string, fromDir: string, order: string, skillMd = false): number[] {
+  if (!fromMarkdown) throw new Error("unlinkedGiveUps before loadMarkdownParser");
+  const lines = text.split("\n");
+  // A leading YAML frontmatter (CRLF and trailing spaces on its fences
+  // allowed) is metadata, blanked so line numbers hold. SKILL.md always opens
+  // with one, which the validator owns. In another file the block counts only
+  // when it is YAML by the rules that decide the witnesses: it opens straight
+  // onto a key, and every line is a key (bare or quoted) whose unquoted value
+  // holds no ": ", an indented continuation, a list item, a comment or blank.
+  // So `title: "Checkout bot wall"` is metadata, while `"Bot wall": next step:
+  // ask the user.` between two rules is Markdown and is read.
+  const isFence = (l: string) => l.replace(/\r$/, "").trimEnd() === "---";
+  const KEY = /^(?:[A-Za-z_][\w-]*|"[^"]*"|'[^']*')\s*:(?:\s+(.*))?$/;
+  const yamlLine = (raw: string): boolean => {
+    const l = raw.replace(/\r$/, "");
+    if (l.trim() === "" || /^\s/.test(l) || /^#/.test(l) || /^- /.test(l)) return true;
+    const m = KEY.exec(l);
+    if (!m) return false;
+    const v = (m[1] ?? "").trim();
+    return v === "" || /^["'|>[{&*!]/.test(v) || !/: |:$/.test(v);
+  };
+  if (lines.length && isFence(lines[0])) {
+    const close = lines.findIndex((l, i) => i > 0 && isFence(l));
+    const meta =
+      close > 1 && (skillMd || (KEY.test(lines[1].replace(/\r$/, "")) && lines.slice(1, close).every(yamlLine)));
+    if (meta) for (let i = 0; i <= close; i++) lines[i] = "";
+  }
+  const tree = fromMarkdown(lines.join("\n"));
+  const defs = new Map<string, string>();
+  const collectDefs = (n: MdNode) => {
+    // CommonMark: the first definition of a label wins, an empty destination included.
+    if (n.type === "definition" && n.identifier && !defs.has(n.identifier.toLowerCase()))
+      defs.set(n.identifier.toLowerCase(), n.url ?? "");
+    for (const c of n.children ?? []) collectDefs(c);
+  };
+  collectDefs(tree);
+  const toOrder = (url: string | undefined): boolean => {
+    if (!url) return false;
+    const hash = url.indexOf("#");
+    if (hash < 0 || url.slice(hash + 1) !== ORDER_ANCHOR) return false;
+    let path = url.slice(0, hash);
+    try {
+      path = decodeURI(path);
+    } catch {}
+    return path !== "" && !/^[a-z][a-z0-9+.-]*:/i.test(path) && resolve(fromDir, path) === order;
+  };
+  const hits: number[] = [];
+  const visit = (n: MdNode) => {
+    if (n.type === "paragraph" || n.type === "heading") {
+      let words = "";
+      let linked = false;
+      const read = (m: MdNode) => {
+        // Joined as rendered: emphasis splits text nodes without any space between them.
+        if (m.type === "text" || m.type === "inlineCode") words += m.value ?? "";
+        if (m.type === "break") words += " ";
+        if (m.type === "link" && toOrder(m.url)) linked = true;
+        if (m.type === "linkReference" && toOrder(defs.get((m.identifier ?? "").toLowerCase()))) linked = true;
+        for (const c of m.children ?? []) read(c);
+      };
+      read(n);
+      if (WEB_GIVE_UP.test(words.replace(/\s+/g, " ")) && !linked) hits.push(n.position?.start.line ?? 0);
+      return;
+    }
+    for (const c of n.children ?? []) visit(c);
+  };
+  visit(tree);
+  return hits;
 }
 
 /** Where a skill's metadata.peers paths are read from. `root` is the repo they
@@ -937,13 +1189,19 @@ async function main(): Promise<void> {
     exit(0);
   }
 
+  const peerRoot = peerRootOf(skillsRoot);
+  // (h) applies where the lookup order exists; nothing is loaded elsewhere.
+  const orderDoc = join(peerRoot.root, ORDER_FILE);
+  orderExists = isFile(orderDoc) && readFileSync(orderDoc, "utf8").includes("## Reaching a web page");
+  if (orderExists && !(await loadMarkdownParser(peerRoot.root))) exit(2);
+
   for (const t of targets) {
     if (!isDir(t)) {
       err(`${basename(t)}: no such folder ${t}`);
       violations += 1;
       continue;
     }
-    checkSkill(t, validatorBin, home, peerRootOf(skillsRoot));
+    checkSkill(t, validatorBin, home, peerRoot);
   }
 
   if (violations > 0) {

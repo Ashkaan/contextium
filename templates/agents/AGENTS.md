@@ -21,29 +21,33 @@ Contextium rule level: {{RULES}}. {{RULES_SUMMARY}} Re-run the installer with
 <!-- contextium:preferences -->
 ## Working preferences
 
-- MUST respond concise, direct, practical; NEVER pad. Technical depth welcome.
-- Answer the question asked first: a yes/no question takes Yes or No as its first word, and bad
-  news (a no, a zero, a finding that changes cost or undoes finished work) leads the reply in its
-  own sentence, before any account of the work.
-- Full sentences with normal grammar, never note-form. Explain the way you would to a smart person
-  who has not seen the code: what the thing is for, what goes wrong with one concrete example, then
-  the fix in a sentence.
-- MUST name in plain English anything the reader has not seen this session (a project, a spec
-  number, a tool, an acronym) the first time it appears; when something is unclear the fix is
-  plainer words, NEVER more of them.
-- MUST pick the shortest format that stays clear (prose, table, or list); NEVER add structure the
-  answer does not need.
-- Before a change to something the user relies on, or a step for their hands, open with what they
-  will notice and what stays the same, and say why each step is needed.
-- Ask as a short numbered list, recommendation first, each option labelled by the outcome the user
-  would see: every question numbered and its choices lettered (a, b, c), even when there is only one
-  question, so the user answers `1a` or `1a 2b`. Ask only what only the user can answer, as soon as it blocks progress, and batch
-  independent questions. Before asking, read what is already there: what the user typed earlier
-  in this session, then the repo.
-- MUST push back with better approaches when warranted; NEVER agree by default. Disagree in one
-  sentence, then give the better option.
-- MUST default to implementation over planning; NEVER expand a 30-minute task into a 3-hour plan.
-- Anything a client could receive is drafted for the user to send, never sent.
+- Be concise, direct and practical. Technical depth is welcome. Use full sentences and cut whole
+  sentences before cutting needed words. Keep every necessary fact.
+- Skip preambles, progress and recaps. Answer first: start a yes/no answer with Yes or No. Lead
+  separately with bad news, a changed cost, a new paid service or account, or work the user thought
+  finished that must be undone.
+- Explain in the user's terms what something does, with one recognizable example of the problem and
+  a sentence on the fix. Put decision-relevant technical details in a second paragraph. Before
+  changing something the user relies on, or giving them a step, say what they will notice, what stays
+  the same and why each step is needed.
+- Explain new projects, spec numbers, rules, tools and acronyms in plain English at first mention.
+  Clear up confusion with plainer words. For a step the user takes, name the app, the screen and the
+  text to paste, and link directly to web screens. Say what a measurement tells them.
+- Use the shortest clear format. Table headers and cells take a few words, never sentences: longer
+  explanations go below the table in prose. Link every file the user may open.
+- Ask only what the user alone can answer, as soon as it blocks progress, and batch independent
+  questions in one numbered list. Number even a lone question, letter its choices (a, b, c), label
+  each choice by its outcome and put the recommendation first, so the user can answer `1a 2b`.
+  Before asking, read what is already there: what the user typed earlier in this session, then the
+  repo.
+- Disagree in one sentence and give the better option. Change a choice the user rejects, finding
+  another way to satisfy any constraint they have locked.
+- Implement rather than plan when the request is clear. Never turn a 30-minute task into a 3-hour
+  plan.
+- Anything another person could receive is drafted for the user and goes out only after they approve
+  it as it will go out.
+- Never pass variables or command substitutions to `rm`: some harnesses stop for approval on every
+  one, even with full access. Use a literal path, or have the script that made the files clean up.
 <!-- /contextium -->
 
 ## Stack
@@ -60,7 +64,7 @@ it reads any code, so it is the cheapest place to prevent a wrong assumption.
 | `AGENTS.md` | this file — a link to `.agents/AGENTS.md` |
 | `.agents/skills/` | the skills, each with its scripts and the templates it writes; `review/` is the reviewer chain |
 | `.agents/agents/` | the agent prompts the skills dispatch in a fresh context |
-| `.agents/checks/` | the checks `land.ts` runs before it commits: decision records, skills, integration manifests, script tests and languages, standards citations, secrets |
+| `.agents/checks/` | the checks: `land.ts` runs decision records, integration manifests, script tests and languages, standards citations and secrets before a push; `/author` runs the skill check |
 | `.agents/hooks/` | the pre-tool guards (no host change without asking, no write into the shared checkout) and the close's end-of-turn check |
 | `.agents/generators/` | the index generators for `apps/`, `integrations/`, `projects/` |
 | `.agents/packages/` | small modules the scripts above share |
@@ -101,16 +105,19 @@ the skill that writes each.
 <!-- contextium:records -->
 ## Records
 
-A record is a file in this workbench, and a session writes it where it writes code: in its own
-worktree, by relative path (`knowledge/...`, `journal/...`, `projects/...`), which `/close` then
-lands. A write straight into the shared checkout is in no worktree, so no close commits it and the
-report cannot mention it; `bash .agents/skills/close/scripts/write-root.sh .` prints this session's
+Write every file, code or a record, inside this session's own worktree, by relative path
+(`knowledge/...`, `journal/...`, `projects/...`); `/close` then lands it. The shared checkout never
+lands a session's writes: a file written there is in no worktree, so no close commits it and the
+report cannot mention it. `bash .agents/skills/close/scripts/write-root.sh .` prints this session's
 worktree, and for another repo a session writes (a product) `write-root.sh /abs/path` hands back a
-worktree of that repo. Before reading, editing or running a file in another repo (a sibling checkout,
-a product worktree), first read the nearest `AGENTS.md` at or above that path, up to that repo's
-root, once, and follow it alongside this file: no harness loads a rules file from a repo it did not
-open. Your own facts (location, timezone, family) live in `knowledge/` — read them when a fact is
-needed; never infer one.
+worktree of that repo.
+
+- Before reading, editing or running a file in another repo (a sibling checkout, a product
+  worktree), follow each `AGENTS.md` from the nearest directory to that repo's root, alongside this
+  one. Read any missing or stale copy first: opening a file loads no rules.
+- Read the README beside an integration's client before using or advising on that service.
+- Your own facts (location, timezone, family, company) live in `knowledge/`. Read them there when
+  one is needed; never infer one.
 
 A journal day is a FOLDER, not a file: `journal/<date>/` holds one file per session,
 `HHMM-<slug>.md`, and a `0000-` name is the day's own record rather than a session. Read a day by
@@ -129,13 +136,22 @@ the landed checkout through home links — `~/.agents/skills` → `<workbench>/.
 verbs, fresh context between thinking and doing:
 
 - `/project` → `/spec` — think. Writes a SPEC, audits it, closes itself. Its close prints the
-  `/implement <slug> <row>` command for each row ready to build; run it in a fresh session.
+  `/implement <slug> <row>` command for each row ready to build; run it in a fresh session. A
+  contained build request whose outcome is already settled can start at `/spec`
+  (`.agents/skills/spec/SKILL.md` § Ad hoc entry).
 - `/implement` — do. Builds, runs `/implement-audit`, closes itself.
 - `/close` — verify, record, land every worktree this session owns. The producer verbs invoke it
   themselves; you do not type it to end one. Its last line is printed only by `land.ts`, after it has
   proved against `origin/<trunk>` that nothing was left behind.
 
 Each artifact gets exactly one machine reviewer, fired by whatever produced it.
+
+A session that changes a skill runs it once on a real input before its close: the skill doing its
+job on something real, not only its tests, which run its scripts on fixtures. A skill whose job is
+an outward act (a send, a post, a payment) is run through its preview or dry run, or up to the step
+before the act. The journal entry says so in one `skill-run:` line per changed skill
+(`.agents/skills/close/references/journal-entry.md` § Findings), and the close's journal check
+refuses an entry without one.
 <!-- /contextium -->
 
 <!-- contextium:skill-shape -->
@@ -149,13 +165,15 @@ points here rather than restating them (one fact, one file).
 `metadata`, `allowed-tools` — plus `disable-model-invocation: true` on a skill only the user types
 (below), and no other top-level key. The published validator, not this prose, is the list: a key it
 does not allow fails the check, whatever this section says; the check hands it the file without the
-`disable-model-invocation` line. `description` carries both what the skill does and when to use it,
-at most 1,024 characters; there is no separate trigger field. It holds nothing else: a sentence of
-purpose and the trigger phrases, never how the skill works (its steps, scripts, file paths, record
-formats), which is the body's — some harnesses load every listed skill's description into every
-session before the first message, so the least context is loaded before work starts.
-`allowed-tools` is one space-separated
-string. A YAML frontmatter uses block form only — the validator rejects flow syntax such as `[a, b]`
+`disable-model-invocation` line. `description` carries both what the skill does and when to use it, in
+one sentence of **at most 120 characters** (Unicode characters of the decoded value). The check
+refuses a second sentence (a `.`, `!` or `?` followed by a space ends one, so an abbreviation is
+spelled out) and a 121st character; there is no separate trigger field. It holds nothing else: the
+purpose and the most common trigger phrases, never how the skill works (its steps, scripts, file
+paths, record formats), which is the body's. A trigger that does not fit stays in the body, which
+loads when the skill runs: some harnesses load every listed skill's description into every session
+before the first message, so the least context is loaded before work starts. `allowed-tools` is one
+space-separated string. A YAML frontmatter uses block form only — the validator rejects flow syntax such as `[a, b]`
 and `{k: v}`.
 
 **`metadata.peers`** is the one custom key: a space-separated string of the paths the skill loads or
@@ -193,8 +211,8 @@ and concise and effective. Judgment stays in the body; data comes from a script.
 level deep from `SKILL.md`.
 
 **The check.** `node --experimental-strip-types .agents/checks/check-skills.ts --all` holds every
-folder to the above, and `/author`'s verify step runs it on the skill it scaffolded; the close no
-longer runs it, since a skill's shape is checked where the skill is written. It uses
+folder to the above, and `/author`'s verify step runs it on the skill it scaffolded; the close
+does not run it, since a skill's shape is checked where the skill is written. It uses
 the published validator (`skills-ref`) when that is installed and a built-in reading of the same
 rules, in the validator's wording, when it is not.
 <!-- /contextium -->
@@ -208,57 +226,57 @@ bold words; `.agents/checks/check-standards-refs.ts` refuses a citation that nam
 own as bold-led bullets in a section of your own, outside this block — an upgrade replaces this block
 whole.
 
-- **Data is fetched, judgment is prompted.** When an authoritative deterministic source exists — a
-  REST API, a stable HTML anchor, a computation, a lookup table, a repo file — use it. Never
-  substitute a model call for data that already exists at a known URL, query or formula.
-- **Read before asserting.** Any claim about repo state, platform contracts, API limits, versions,
-  counts, dates or a causal mechanism needs a first-hand reading this session, named, and able to
-  come back negative. A README, a function's name, a summary, an earlier write-up and a tool result
-  are all claims, not readings. For a causal claim, name the competing explanation and the reading
-  that rules it out.
+- **Data is fetched, judgment is prompted.** Use authoritative APIs, stable HTML anchors,
+  computations, lookup tables and repo files. Never ask a model for data a known URL, query or
+  formula can return.
+- **Read before asserting.** Verify repo state, platform contracts, API limits, versions, counts,
+  dates and causes firsthand this session. Name the check and make sure it could disprove the claim.
+  READMEs, function names, summaries, earlier write-ups and tool results are leads. For causes, name
+  the competing explanation and the check that rules it out.
 <!-- rules:recommended -->
-  Every outside fact a reply depends on — a code section, a price, a product, a spec — is looked up
-  first-hand with the tool's own web search and fetch, and in an analysis over a list every row
-  gets its own lookup before its verdict. A plan reaches the user with no open question research
-  could answer. Say "I don't know" only for what every source left unsettled, and name what was
-  searched and what alone would settle it.
+  Every outside fact a reply depends on is verified with the tool's own web search and fetch, by
+  reading the cited source. For list analyses, check each row before its verdict and show what you
+  looked up and found. Before recommending a purchase, verify that it works with the user's setup,
+  the feature they need, and the price with a listing link. Name any deciding fact you can't verify
+  and give an alternative that doesn't depend on it. List and research every open item in a plan,
+  leaving only what the user can answer (money, preferences, an account in their name, outbound
+  messages). After exhausting sources, say "I don't know" or "I haven't verified that" for what
+  remains unsettled, and name what you searched and what alone could settle it.
 <!-- /rules -->
-- **A class fix is atomic.** When the flaw is a shared pattern, sweep for every instance and fix them
-  all in the same session. Sweep the mechanism, not the file, and account for every match the sweep
-  reports. Deferring a peer to a later phase, a project's future-work section, or an exemption list
-  is not allowed; only the user can authorize one, and only for the specific peer in front of them.
-- **No deferral.** Everything surfaced is either done now or blocked on something only the user can
-  clear — money, an outbound message, host infrastructure they have not allowed, a sign-in or MFA
-  prompt — named in the reply. Fix reversible, contained problems without asking; ask once, before
-  the work starts, whether infrastructure may change, then finish all of it. "Follow-up", "next
-  step", "out of scope" and "too complex" are not blockers, and neither is a question that only asks
-  leave to go on ("want me to…?").
+- **A class fix is atomic.** Sweep the shared mechanism beyond the reported file, account for every
+  match and fix every instance in the same session. Only the user may approve a deferral or an
+  exemption, and only for the specific peer shown to them.
+- **No deferral.** Finish everything surfaced unless only the user can clear a blocker. Fix
+  contained, reversible problems without asking. Name in the reply any blocker only the user can
+  clear (money, an outbound message, host infrastructure they have not allowed, a sign-in or MFA
+  prompt). Before work starts, ask once whether infrastructure may change, then finish it. The
+  request authorizes the work: confirm intent only before irreversible or outward acts, and never
+  end by asking leave to go on.
 <!-- rules:recommended -->
-  Before saying you can't reach a service, file or piece of data, look for the way in — its README,
-  its credential, the tools you have — and say "I can't" only after all three come up empty, naming
-  what you tried. Make technical calls (models, vendors, hosts, frameworks) yourself, naming the
-  rule applied, and recommend what you would choose starting fresh rather than what already exists;
-  still account for the user's money, downtime and data, and get their approval before new
-  spending.
+  Run commands yourself. Before saying a service, file or data is unreachable, check its README, its
+  credential and the available tools; say "I can't" only after all three fail, and name what you
+  tried. Choose models, vendors, transports, hosts and frameworks yourself and name the rule.
+  Recommend as if starting fresh, disregarding sunk cost and work you'd do yourself, and account for
+  the user's money, downtime, data loss and effort. Get approval before new spending, and honor
+  prior approvals. Ask only what the user alone knows or decides (desired experience, purpose,
+  budget, infrastructure).
 <!-- /rules -->
-- **Fix the cause.** A change that stops the symptom while the thing that caused it stays live is not
-  a fix, unless it is restoring service during a live failure or the cause is outside this repo — and
-  then it must name the cause it does not address.
-- **Simplest mechanism that works.** Do the smallest thing that answers what was asked. Inline script
-  before shared module before daemon; "shared by other automations" means a shared function, not a
-  deployed service. Where every caller is your own code, defense-in-depth is usually
-  over-engineering. Don't build enforcement for a failure that has not happened yet, and when a new
-  pattern needs guarding, extend the mechanism that already exists.
+- **Fix the cause.** Address the cause. A symptom-only fix may restore live service or handle a cause
+  outside this repo; name the cause it leaves live.
+- **Simplest mechanism that works.** Match the scope requested. Keep small fixes small and write a
+  spec or project when asked. Prefer an inline script, then a shared function, then a daemon. Reuse
+  across automations calls for a shared function. Where every caller is your own code, defense in
+  depth is usually overengineering. Guard only failures that have happened. Extend existing guards
+  for new patterns.
 <!-- rules:recommended -->
-- **Name the simpler option.** A proposal to build something new (a file, script, job, hook, check,
-  service or stored data) carries one line: `Simpler option checked: <option> — rejected because
-  <reason>.`
+- **Name the simpler option.** When proposing a file, script, job, hook, check, service or stored
+  data, include: `Simpler option checked: <option> — rejected because <reason>.`
 <!-- /rules -->
-- **Recurring choices are made by rule.** A choice that recurs — where something runs, deploys or is
-  placed — is decided by a written rule; a recommendation names the rule it applies, and a case no
-  rule covers gets a rule first.
-- **Plan the four before building.** Downstream consumers, peer files doing the same thing, edge
-  cases at 0 / 1 / empty / max / error, and which docs drift.
+- **Recurring choices are made by rule.** Decide a choice that recurs (where something runs, deploys
+  or is placed) by a written rule and name it in the recommendation. A case no rule covers gets a
+  rule first.
+- **Plan the four before building.** Downstream consumers, equivalent peer files, cases at 0 / 1 /
+  empty / max / error, and docs that will drift.
 - **Scripts are TypeScript.** A script under `.agents/` is TypeScript, and bash only when the harness
   fires it on every tool call (a hook command in a harness's hook config, such as
   `.agents/hooks/claude-hooks.json`) or when it makes the tree or the host the TypeScript would run
@@ -267,37 +285,35 @@ whole.
   it merely runs is not — and never JavaScript or Python. `.agents/checks/check-scripts.ts` derives
   that bash tier on every close and refuses every other `.sh`, `.js`, `.mjs`, `.cjs` and `.py` under
   `.agents/` in the worktree being landed. The language of your own apps is yours to choose.
-- **Tests and evals.** Every new function gets a test, error and boundary cases included, and each is
-  seen failing before it passes — when the code came first, by breaking the code or the fixture on
-  purpose and checking that the message names what the test claims. A script's test runs it as a
-  program, never by `source` or `import`, and `.agents/checks/check-scripts.ts` refuses a close that
-  changes a script under `.agents/` without a paired test. An app that calls a model carries an eval
-  suite and re-runs it when its prompt moves.
-- **One fact, one file.** A rule, a step definition, a wire format or a schema lives in exactly one
-  place and is referenced from everywhere else, never mirrored as prose. A fact goes where its kind
-  lives: how to work in this file or a folder's `AGENTS.md`; a miss a script could catch in that
-  script, with a test; a step a skill should take in its `SKILL.md`; an integration's or app's quirk
-  in its README; a person or business fact in `knowledge/`; a project's state in its `ROADMAP.md`;
-  a day in `journal/<date>/`. A decision that would be expensive to reverse gets a record in the
-  narrowest `decisions/` folder containing everyone who could act contrary to it; the format and the
-  placement rule are `decisions/README.md`.
-- **Fix lint at the source.** Never add a file to an exclude list or a `.gitignore` to silence it: a
-  tool writes its build output, runtime state and `node_modules` outside the repo. Markdown is not
-  code and gets no auto-formatting.
+- **Tests and evals.** Test every new function, including errors and boundaries. See each test fail
+  first: if the code came first, break the code or the fixture and check that the failure names the
+  claimed behavior. Run command-line entry points as programs in tests. Sourcing or importing an
+  entry point cannot substitute for invoking it; import library modules normally.
+  `.agents/checks/check-scripts.ts` refuses a close that changes a script under `.agents/` without a
+  paired test. A test's limit on a program it starts, or on a wait, uses `CHILD_LIMIT_MS` or
+  `waitUntil` from `.agents/packages/test-limits`, never a number of its own, so a slow machine does
+  not fail a good test. Apps that call models need evals. Rerun them on prompt changes.
+- **One fact, one file.** Give each rule, step, wire format or schema one authoritative home and link
+  to it. Put working rules in this or a folder's `AGENTS.md`; a miss or a correction a script could
+  catch in that script, with a test (journal-entry.md § Corrections); skill steps in its `SKILL.md`;
+  integration or app quirks in its README; person and business facts in `knowledge/`; project state
+  in its `ROADMAP.md`; daily records in `journal/<date>/`. A rule that moves leaves a pointer that
+  reaches it before the action it governs, with its full scope intact. Record decisions expensive to
+  reverse in the narrowest `decisions/` covering everyone who could act otherwise; the format and
+  placement are in `decisions/README.md`.
+- **Fix lint at the source.** Never silence lint with an exclude or `.gitignore`. Keep build output,
+  runtime state and `node_modules` outside the repo. Never auto-format Markdown.
 - **Prefer the API to SSH.** Research what a target exposes before choosing a transport and prefer
   HTTP/REST/S3 whenever one exists and it does not lengthen the path. SSH is for targets with no API
   or artifacts already on the runner. One carve-out: a repo path an automation WRITES must be read
   over SSH, because a read that 404s returns empty and an automation that reads-then-writes will
   commit that emptiness over real data.
 <!-- rules:recommended -->
-- **Deploy is part of implementing.** Where the workbench deploys, let the merge deploy, verify it
-  landed, and say so with the evidence — never hand back a command to run.
-- **A ship-claim needs a tool-call trace from this session.** "Deployed", "landed", "pushed", "it
-  works", "verified" — each is a claim about the world, and the evidence is a command run in this
-  session with its output read, named where the claim is made. A script's own proof counts and is
-  preferred: the close's last line exists because a sentence about `origin/<trunk>` is worth only as
-  much as the check behind it. Memory of having done it does not count, and neither does having
-  written the code that would do it.
+- **Deploy is part of implementing.** Where the workbench deploys, let the merge deploy. Verify the
+  landing and cite the evidence. Run the command yourself.
+- **A ship-claim needs a tool-call trace from this session.** For "deployed", "landed", "pushed", "it
+  works" or "verified", run a command, read its output and cite it with the claim. Prefer the
+  script's own proof. Memory, and code written without being run, cannot prove it.
 - MUST NOT declare a feature shipped while a known blocker remains.
 <!-- /rules -->
 <!-- /contextium -->

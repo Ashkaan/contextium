@@ -1,6 +1,6 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // check-decision-records.ts — hold every decision record to the format stated
-// in decisions/README.md, before it is committed.
+// in decisions/README.md, before a close pushes it.
 //
 // WHY. A decision written as free prose drifts: status words multiply, and a
 // record gets written as decided over a discussion that decided nothing. The
@@ -23,15 +23,15 @@
 //       (`> `) lines do not count
 //
 // WHAT IT SCANS. With no path arguments: the decision files changed in this
-// work tree, staged or not, measured from HEAD — or with `--since <ref>` from
-// where this branch left <ref>, so a record already committed on the branch is
-// seen too. Untracked files come from `git ls-files --others`, one per file, so
-// a brand-new `decisions/` folder is read record by record. Paths no longer on
+// work tree, staged or not, so a hand run sees a record before it is
+// committed, measured from HEAD — or with `--since <ref>` from where this
+// branch left <ref>, so a record already committed on the branch is seen too.
+// Untracked files come from `git ls-files --others`, one per file, so a
+// brand-new `decisions/` folder is read record by record. Paths no longer on
 // disk are skipped: a move arrives as a delete plus a new file.
 // With arguments: exactly those files, whatever their names, and every
 // directory argument walked for decision files at any depth. land.ts calls it
-// with `--since origin/<trunk>`, BEFORE its `git add -A`, so a record the
-// session already committed and one it has not yet staged are both seen.
+// once with `--since <merge base>`, after its commit, on the merged tree.
 //
 // peers:
 //   decisions/README.md                            (the format this enforces)

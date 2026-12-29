@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "check-materiality.ts");
 const tmp = mkdtempSync(join(tmpdir(), "check-materiality-test-"));
@@ -120,7 +121,7 @@ function exec(args: string[], opts: { cwd?: string; fail?: string } = {}): Res {
     encoding: "utf8",
     cwd: opts.cwd ?? tmp,
     env,
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (p.error) throw p.error;
   return { out: p.stdout.replace(/\n+$/, ""), rc: p.status, err: p.stderr };

@@ -77,8 +77,9 @@ system-prompt edit is not sampled at a decision point, it is present in every
 reply, so a dropped clause changes every turn rather than a rare one. Decompose
 original vs. rewrite into clauses and hand `{original, rewrite, dropped_clauses}`
 — and NOT your rationale — to the policy-assigned adversary via
-`.agents/skills/review/policy-review.ts adversarial-review <file> <brief>`.
-The brief lists every dropped clause and asks for one finding per clause in the
+`.agents/skills/review/policy-review.ts adversarial-review <file> <brief>`, run from
+this thread's shell with the author inputs `.agents/skills/review/SKILL.md` § Where
+things are found names, never from a child. The brief lists every dropped clause and asks for one finding per clause in the
 reviewer's own format: a `[must-fix]` naming the clause means it is load-bearing
 (restore it and re-run); a `[nit]` or no finding means it was not. Converged =
 a round with no `[must-fix]` on any dropped clause.

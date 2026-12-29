@@ -42,10 +42,12 @@
 
 import { spawnSync } from "node:child_process";
 import { type Dirent, existsSync, opendirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FrontmatterError, readDeclared } from "./design-frontmatter.ts";
 import { scanElements } from "./element-scan.ts";
+import { dropCodeExt, importEdges } from "./import-map.ts";
+import { qaServedByPath } from "./lib.ts";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 
 async function main(): Promise<void> {
@@ -112,7 +114,8 @@ async function main(): Promise<void> {
 
   // ── The files that ship ───────────────────────────────────────────────────
   // Tests are excluded: a class asserted in a test is not a pixel a user sees, and
-  // including them makes every fixture a finding.
+  // including them makes every fixture a finding. One the framework serves as a page
+  // because of where it sits (`src/pages/demo.test.ts`) is a page.
   const PRUNE = new Set([
     "node_modules",
     ".git",
@@ -123,11 +126,14 @@ async function main(): Promise<void> {
     ".next",
     ".astro",
     ".wrangler",
+    // @astrojs/cloudflare 15's build output (the Worker and its minified CSS).
+    ".cloudflare",
     ".open-next",
     "__tests__",
   ]);
   const SHIPPED = /\.(tsx|jsx|ts|js|vue|svelte|astro|html|css|scss)$/;
   const FILES: string[] = [];
+  const TESTS: string[] = [];
   // Depth-first in the directory's own unsorted order, the order `find` walks —
   // the evidence lines are listed in the order the files were scanned, so this
   // reads with `opendirSync`, which does not sort, where `readdirSync` does.
@@ -140,10 +146,41 @@ async function main(): Promise<void> {
       if (PRUNE.has(entry.name)) continue;
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.isFile() && SHIPPED.test(entry.name) && !/\.(test|spec)\./.test(path)) FILES.push(path);
+      else if (entry.isFile() && SHIPPED.test(entry.name))
+        (!/\.(test|spec)\./.test(path) || qaServedByPath(path) ? FILES : TESTS).push(path);
     }
   }
   walk(REPO);
+  // A test-named module a shipped file imports, directly or through another, ships with it.
+  if (TESTS.length > 0) {
+    const imports = new Map<string, Set<string>>();
+    try {
+      for (const [target, importer] of importEdges(REPO))
+        imports.set(importer, (imports.get(importer) ?? new Set()).add(target));
+    } catch (e) {
+      // Not a git repo: nothing says who imports a test, so none is counted. In
+      // one, a list that failed would hide a module that ships.
+      const top = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+        cwd: REPO,
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C" },
+      });
+      if (top.status !== 128 || !/^fatal: not a git repository/m.test(top.stderr)) {
+        process.stderr.write(
+          `system-drift: cannot tell which test-named files ship: ${e instanceof Error ? e.message : String(e)}\n`,
+        );
+        exit(2);
+      }
+    }
+    // A module added here is read in its turn by this same loop.
+    for (const file of FILES) {
+      const targets = imports.get(relative(REPO, file));
+      for (const t of TESTS.filter((t) => targets?.has(dropCodeExt(relative(REPO, t))))) {
+        TESTS.splice(TESTS.indexOf(t), 1);
+        FILES.push(t);
+      }
+    }
+  }
   if (FILES.length === 0) {
     process.stderr.write(`system-drift: no source files under ${REPO}\n`);
     exit(2);
@@ -315,8 +352,8 @@ async function main(): Promise<void> {
       // Spaces are dropped before the compare, so `rgb(0, 0, 0)` and
       // `rgb(0,0,0)` are one colour.
       // A `#` straight after `&` opens an HTML character reference (`&#8209;`,
-      // a non-breaking hyphen), never a colour: security-xperi's 23 of them read
-      // as the P2 colour `#8209`.
+      // a non-breaking hyphen), never a colour: a page using it would read as
+      // full of the P2 colour `#8209`.
       const toks = [...raw.matchAll(LITERAL)]
         .filter((m) => !(m[0].startsWith("#") && (raw[m.index - 1] === "&" || inProse(raw, m.index))))
         .flatMap((m) => m[0].replaceAll(" ", "").split(/\s+/).filter(Boolean));

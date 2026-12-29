@@ -1,6 +1,6 @@
 ---
 name: debate
-description: Adversarial debate — three agents (Claude, Codex, Grok) argue a question from three positions, then the strongest conclusion is synthesized. Use when the user says "debate this", "I'm torn between X and Y", "red-team this plan", or "council on this".
+description: Three agents argue a question from three positions and the strongest view wins; use to debate or red-team a plan.
 allowed-tools: Bash Read
 metadata:
   peers: ".agents/skills/implement-audit/SKILL.md .agents/skills/review/policy.json .agents/skills/debate/scripts/build-agent-prompts.ts .agents/skills/debate/scripts/dispatch-agents.ts .agents/skills/debate/scripts/parse-agent-output.ts"

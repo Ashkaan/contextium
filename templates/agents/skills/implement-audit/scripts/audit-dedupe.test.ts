@@ -8,6 +8,9 @@
 // trailer is a record, never proof) and check (the close). Every case runs the
 // script as a program in its own HOME, so no real thread's state is read or
 // written; snapshots are real git trees written through a temporary index.
+//
+// How a loop ends — closing rounds, `prove`, a merge's and a landing's review —
+// is audit-dedupe.loop.test.ts; both suites share tests/audit-dedupe-fixtures.ts.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
@@ -16,130 +19,56 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
-
-const SUT = join(dirname(fileURLToPath(import.meta.url)), "audit-dedupe.ts");
-const TMP = mkdtempSync(join(tmpdir(), "audit-dedupe-test-"));
-after(() => rmSync(TMP, { recursive: true, force: true }));
-const HOME = join(TMP, "home");
-
-const baseEnv: NodeJS.ProcessEnv = { ...process.env, HOME, T3CODE_HOME: join(TMP, "absent-t3") };
-delete baseEnv.CLAUDE_CODE_SESSION_ID;
-delete baseEnv.CLAUDE_SESSION_ID;
-delete baseEnv.WORKBENCH_THREAD_ID;
-delete baseEnv.CODE_REVIEW_LOOP_ID;
-delete baseEnv.CODE_REVIEW_ROUND_STATE_DIR;
-delete baseEnv.POLICY_CHAIN_AUTHOR_VENDORS;
-delete baseEnv.POLICY_CHAIN_AUTHOR_THREAD_ID;
-
-interface R {
-  out: string;
-  err: string;
-  rc: number | null;
-}
-function run(env: NodeJS.ProcessEnv, ...args: string[]): R {
-  const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT, ...args], {
-    encoding: "utf8",
-    env: { ...baseEnv, ...env },
-    timeout: 60_000,
-  });
-  if (r.error) throw r.error;
-  return { out: r.stdout.replace(/\n+$/, ""), err: r.stderr.replace(/\n+$/, ""), rc: r.status };
-}
-const git = (dir: string, ...a: string[]): string =>
-  spawnSync("git", ["-C", dir, ...a], { encoding: "utf8" }).stdout.replace(/\n+$/, "");
-function repo(name: string): string {
-  const d = join(TMP, name);
-  mkdirSync(join(d, ".agents/skills/demo"), { recursive: true });
-  mkdirSync(join(d, "projects"), { recursive: true });
-  git(d, "init", "-q", "-b", "main", ".");
-  git(d, "config", "user.email", "t@t");
-  git(d, "config", "user.name", "t");
-  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 1;\n");
-  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 1;\n");
-  git(d, "add", "-A");
-  git(d, "commit", "-qm", "init");
-  return d;
-}
-/** A snapshot as code-review.ts takes one: the working tree as a git tree, HEAD and index untouched. */
-function snap(dir: string): string {
-  const idx = join(TMP, `idx-${Math.random()}`);
-  const env = { ...process.env, GIT_INDEX_FILE: idx };
-  spawnSync("git", ["-C", dir, "read-tree", "HEAD"], { env });
-  spawnSync("git", ["-C", dir, "add", "-A"], { env });
-  const t = spawnSync("git", ["-C", dir, "write-tree"], { env, encoding: "utf8" }).stdout.trim();
-  rmSync(idx, { force: true });
-  return t;
-}
-function result(name: string, findings: string[], coverage: unknown[] = [], vendor = "grok/grok-4"): string {
-  const f = join(TMP, `${name}.json`);
-  writeFileSync(f, JSON.stringify({ vendor, findings, coverage }));
-  return f;
-}
-/** A finding's id as audit-dedupe.ts findingId gives it: F and six hex digits of the normalised line. */
-const fid = (line: string): string =>
-  `F${createHash("sha256").update(line.replace(/\s+/g, " ").trim()).digest("hex").slice(0, 6)}`;
-/**
- * A follow-up round's result as code-review.ts writes it: <shown> is the open
- * findings its prompt listed, each with a verdict — open when the round
- * re-reports it, else <left> (fixed unless a case says otherwise).
- */
-function shownResult(
-  name: string,
-  findings: string[],
-  shown: string[],
-  left: "fixed" | "disproved" | "open" | null = "fixed",
-  extra: Record<string, unknown> = {},
-): string {
-  const f = join(TMP, `${name}.json`);
-  const again = new Set(findings.map((l) => l.replace(/\s+/g, " ").trim()));
-  const verdicts = shown.flatMap((b) => {
-    const v = again.has(b.replace(/\s+/g, " ").trim()) ? "open" : left;
-    return v === null ? [] : [{ id: fid(b), verdict: v, evidence: "read the repair" }];
-  });
-  writeFileSync(f, JSON.stringify({ vendor: "grok/grok-4", findings, coverage: [], shown, verdicts, ...extra }));
-  return f;
-}
-const owner = (id: string): NodeJS.ProcessEnv => ({
-  CODE_REVIEW_LOOP_ID: id,
-  CODE_REVIEW_ROUND_STATE_DIR: join(TMP, `rounds-${id}`),
-});
-function begin(env: NodeJS.ProcessEnv, dir: string, mode = "range", extra: string[] = []): R {
-  return run(
-    env,
-    "begin",
-    "--repo",
-    dir,
-    "--tree",
-    snap(dir),
-    "--mode",
-    mode,
-    "--bucket",
-    "build",
-    "--base",
-    "HEAD",
-    "--scope",
-    ".agents/skills/demo",
-    ...extra,
-  );
-}
-function approve(env: NodeJS.ProcessEnv, dir: string, findings: string[] = []): R {
-  const b = begin(env, dir);
-  assert.equal(b.rc, 0, b.err);
-  assert.match(b.out, /RECEIPT=review/);
-  return run(env, "finish", "--repo", dir, "--rc", "0", "--result", result(`r-${Math.random()}`, findings));
-}
+import { test } from "node:test";
+import {
+  buildChange,
+  changedSince,
+  closingFindings,
+  isRecord,
+  type OtherRepo,
+  resolveFinding,
+  type ResolveContext,
+  snapshotOf,
+  sortFindings,
+} from "./audit-dedupe.ts";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
+import {
+  SUT,
+  TMP,
+  HOME,
+  baseEnv,
+  type R,
+  run,
+  git,
+  repo,
+  snap,
+  result,
+  fid,
+  shownResult,
+  owner,
+  begin,
+  approve,
+  pieceFile,
+  beginPiece,
+  piece,
+  stateBytes,
+  edit,
+  A,
+  B,
+  C,
+  D,
+  REPORT,
+  declared,
+} from "./tests/audit-dedupe-fixtures.ts";
 
 test("usage", () => {
   assert.equal(run({}).rc, 2);
@@ -210,7 +139,10 @@ test("a real upstream merge after approval gets a focused, separate review allow
   assert.equal(blocked.out, "APPROVED=0");
   const stateFile = join(HOME, ".cache/workbench/threads/merge-allowance/review.json");
   const first = JSON.parse(readFileSync(stateFile, "utf8")).repos[d].integration;
-  writeFileSync(join(d, ".agents/skills/demo/a.ts"), initialSource.replace("a = 1", "a = 2").replace("tail = 1", "tail = 3"));
+  writeFileSync(
+    join(d, ".agents/skills/demo/a.ts"),
+    initialSource.replace("a = 1", "a = 2").replace("tail = 1", "tail = 3"),
+  );
   const fixing = begin(env, d, "since", ["--since", approvedTree]);
   assert.match(fixing.out, /^REVIEW_BUCKET=merge$/m);
   assert.deepEqual(
@@ -244,7 +176,13 @@ test("a real upstream merge after approval gets a focused, separate review allow
   const review = (extra: string[] = []) =>
     spawnSync(
       process.execPath,
-      ["--experimental-strip-types", join(dirname(SUT), "../../review/code-review.ts"), "--since", approvedTree, ...extra],
+      [
+        "--experimental-strip-types",
+        join(dirname(SUT), "../../review/code-review.ts"),
+        "--since",
+        approvedTree,
+        ...extra,
+      ],
       {
         encoding: "utf8",
         env: {
@@ -257,7 +195,7 @@ test("a real upstream merge after approval gets a focused, separate review allow
           POLICY_CHAIN_RESOLVER: resolver,
           CODEX_BIN: vendor,
         },
-        timeout: 60_000,
+        timeout: CHILD_LIMIT_MS,
       },
     );
   assert.equal(review().status, 0, "a spent build allowance must not block the merge review");
@@ -286,7 +224,7 @@ test("a real upstream merge after approval gets a focused, separate review allow
   );
 });
 
-test("an upstream-merge review lists only this branch's files and the covered ones that moved, never the trunk's other work", () => {
+test("an upstream-merge review reads only this build's fixes since its review, never the trunk's hunks or files", () => {
   const d = repo("merge-paths");
   const env = { ...owner("merge-paths"), POLICY_CHAIN_AUTHOR_VENDORS: "claude" };
   const source = "export const a = 1;\n" + "// shared context\n".repeat(10) + "export const tail = 1;\n";
@@ -313,6 +251,8 @@ test("an upstream-merge review lists only this branch's files and the covered on
   git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
   git(d, "checkout", "-q", "work");
   git(d, "merge", "--no-edit", "main");
+  // A local fix after the merge, in the shared file.
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source.replace("a = 1", "a = 3").replace("tail = 1", "tail = 2"));
   const started = begin(env, d);
   assert.equal(started.rc, 0, started.err);
   assert.match(started.out, /^REVIEW_BUCKET=merge$/m);
@@ -324,6 +264,8 @@ test("an upstream-merge review lists only this branch's files and the covered on
     [".agents/skills/demo/a.ts"],
     "the merged-in apps/other/big.ts is the trunk's own work and is not re-reviewed here",
   );
+  const baselineFile = started.out.match(/^REVIEW_BASELINE_FILE=(.*)$/m)?.[1];
+  assert.ok(baselineFile, `no REVIEW_BASELINE_FILE in ${started.out}`);
   // The reviewer program itself, with a stand-in vendor that records its prompt:
   // the branch's file reaches it, the trunk's other file does not, and an empty
   // list sends nothing at all (git reads an empty pathspec file as "everything").
@@ -357,19 +299,21 @@ test("an upstream-merge review lists only this branch's files and the covered on
           ...env,
           CODE_REVIEW_BUCKET: "merge",
           CODE_REVIEW_PATHS_FILE: pathsFile,
+          CODE_REVIEW_BASELINE_FILE: baselineFile,
           CODEX_REVIEW_REPO: d,
           POLICY_JSON: policy,
           POLICY_CHAIN_RESOLVER: resolver,
           CODEX_BIN: vendor,
         },
-        timeout: 60_000,
+        timeout: CHILD_LIMIT_MS,
       },
     );
   const narrowed = review(file);
   assert.equal(narrowed.status, 0, narrowed.stderr);
   const prompt = readFileSync(seenFile, "utf8");
-  assert.match(prompt, /a = 2/, "the branch's own file reaches the reviewer");
-  assert.match(prompt, /tail = 2/, "including what the trunk changed inside it");
+  assert.match(prompt, /^-export const a = 2;$/m, "the build's local fix reaches the reviewer");
+  assert.match(prompt, /^\+export const a = 3;$/m);
+  assert.doesNotMatch(prompt, /tail = [12]/, "the trunk's hunk in the shared file does not (SC-001)");
   assert.doesNotMatch(prompt, /big\.ts|export const other/, "the trunk's other file does not");
   rmSync(seenFile);
   const emptyList = join(TMP, "paths-empty.txt");
@@ -377,6 +321,126 @@ test("an upstream-merge review lists only this branch's files and the covered on
   const nothing = review(emptyList);
   assert.equal(nothing.status, 4, `an empty list is converged, not a review of everything: ${nothing.stderr}`);
   assert.equal(existsSync(seenFile), false, "and no vendor call is made");
+});
+
+test("a standalone review's file that only the trunk moved after approval is covered, not a gap no round can clear", () => {
+  // A standalone /implement-audit (no report, so
+  // no declared items) approved a one-line change to a shared registry; the
+  // trunk then edited other lines of that file. Each merge round reviewed
+  // clean yet printed "not reviewed: <file>", because the file was put on the
+  // re-check list and only a declared item can clear a re-check — even after a
+  // later local edit carried the file into the round's diff.
+  const d = repo("merge-trunk-only");
+  const env = { ...owner("merge-trunk-only"), POLICY_CHAIN_AUTHOR_VENDORS: "claude" };
+  const source = "export const a = 1;\n" + "// shared context\n".repeat(10) + "export const tail = 1;\n";
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source);
+  git(d, "commit", "-qam", "shared fixture");
+  const base = git(d, "rev-parse", "HEAD");
+  git(d, "update-ref", "refs/remotes/origin/main", base);
+  git(d, "checkout", "-qb", "work");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source.replace("a = 1", "a = 2"));
+  git(d, "commit", "-qam", "own change");
+  begin(env, d, "range", ["--base", base]);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("trunk-only-ok", [])).out, "APPROVED=1");
+  // The trunk edits another line of the same file; nothing local changes after the merge.
+  git(d, "checkout", "-q", "main");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source.replace("tail = 1", "tail = 2"));
+  git(d, "commit", "-qam", "upstream work in the shared file");
+  git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+  git(d, "checkout", "-q", "work");
+  git(d, "merge", "--no-edit", "main");
+  const started = begin(env, d);
+  assert.equal(started.rc, 0, started.err);
+  assert.match(started.out, /^REVIEW_BUCKET=merge$/m);
+  const merged = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("trunk-only-merge", []));
+  assert.equal(merged.out, "APPROVED=1", `a clean merge round approves: ${merged.err}`);
+  assert.doesNotMatch(merged.err, /not reviewed: \.agents\/skills\/demo\/a\.ts/);
+  // A later local edit to the same file is reviewed by the round that carries it.
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source.replace("a = 1", "a = 3").replace("tail = 1", "tail = 2"));
+  const fixed = begin(env, d);
+  assert.equal(fixed.rc, 0, fixed.err);
+  const after = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("trunk-only-edit", []));
+  assert.equal(after.out, "APPROVED=1", `the edit's own round approves it: ${after.err}`);
+  assert.equal(
+    run(env, "check", "--owner", "merge-trunk-only", d).rc,
+    0,
+    "the receipt covers the content as it is now",
+  );
+});
+
+test("a re-check a receipt from before the fix put on a file no item names clears, begun, carried or converged", () => {
+  // An older receipt a thread already holds: begin listed the
+  // trunk-moved file as a re-check, and finish carried it as a gap with the
+  // standalone approval older than the merge. A round begun then and finished
+  // now is judged by its diff; the carried gap clears on the next round of any
+  // kind — nothing changed (converged), another file edited, or a new merge.
+  const d = repo("merge-trunk-only-legacy");
+  const id = "merge-trunk-only-legacy";
+  const env = { ...owner(id), POLICY_CHAIN_AUTHOR_VENDORS: "claude" };
+  const stateFile = join(HOME, `.cache/workbench/threads/${id}/review.json`);
+  const state = () => JSON.parse(readFileSync(stateFile, "utf8"));
+  const source = "export const a = 1;\n" + "// shared context\n".repeat(10) + "export const tail = 1;\n";
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source);
+  git(d, "commit", "-qam", "shared fixture");
+  const base = git(d, "rev-parse", "HEAD");
+  git(d, "update-ref", "refs/remotes/origin/main", base);
+  git(d, "checkout", "-qb", "work");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), source.replace("a = 1", "a = 2"));
+  git(d, "commit", "-qam", "own change");
+  begin(env, d, "range", ["--base", base]);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("legacy-ok", [])).out, "APPROVED=1");
+  const standalone = state().repos[d].approvedReceipt;
+  const trunkEdit = (from: string, to: string): void => {
+    git(d, "checkout", "-q", "main");
+    writeFileSync(
+      join(d, ".agents/skills/demo/a.ts"),
+      readFileSync(join(d, ".agents/skills/demo/a.ts"), "utf8").replace(from, to),
+    );
+    git(d, "commit", "-qam", `upstream ${to}`);
+    git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(d, "checkout", "-q", "work");
+    git(d, "merge", "--no-edit", "main");
+  };
+  trunkEdit("tail = 1", "tail = 2");
+  assert.equal(begin(env, d).rc, 0);
+  const s0 = state();
+  s0.repos[d].receipt.recheck = [".agents/skills/demo/a.ts"];
+  writeFileSync(stateFile, JSON.stringify(s0));
+  const straddled = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("legacy-straddle", []));
+  assert.equal(straddled.out, "APPROVED=1", `a round begun before the fix approves: ${straddled.err}`);
+  // As the thread holds it after a round finished before the fix.
+  const stick = (): string => {
+    const s = state();
+    Object.assign(s.repos[d].receipt, {
+      recheck: [".agents/skills/demo/a.ts"],
+      gaps: [".agents/skills/demo/a.ts"],
+      approved: false,
+    });
+    s.repos[d].approvedReceipt = standalone;
+    writeFileSync(stateFile, JSON.stringify(s));
+    assert.notEqual(run(env, "check", "--owner", id, d).rc, 0, "the stuck receipt does not cover the content");
+    return s.repos[d].receipt.tree;
+  };
+  let tree = stick();
+  begin(env, d, "since", ["--since", tree]);
+  const converged = run(env, "finish", "--repo", d, "--rc", "4");
+  assert.equal(converged.out, "APPROVED=1", `a converged round clears it: ${converged.err}`);
+  assert.equal(run(env, "check", "--owner", id, d).rc, 0, "and the receipt covers the content as it is now");
+  tree = stick();
+  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 2;\n");
+  assert.equal(begin(env, d, "since", ["--since", tree]).rc, 0);
+  const other = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("legacy-other", []));
+  assert.equal(other.out, "APPROVED=1", `a round over another file clears it, no merge needed: ${other.err}`);
+  assert.equal(run(env, "check", "--owner", id, d).rc, 0, "and the receipt covers the content as it is now");
+  stick();
+  git(d, "commit", "-qam", "commit the other file");
+  trunkEdit("// shared context\n// shared", "// shared context\n// moved upstream");
+  const next = begin(env, d);
+  assert.equal(next.rc, 0, next.err);
+  assert.match(next.out, /^REVIEW_BUCKET=merge$/m);
+  const merged = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("legacy-merged", []));
+  assert.equal(merged.out, "APPROVED=1", `a merge round clears it: ${merged.err}`);
+  assert.equal(run(env, "check", "--owner", id, d).rc, 0, "and the receipt covers the content as it is now");
 });
 
 test("an ordinary follow-up names no path list: it reviews everything since its snapshot", () => {
@@ -867,6 +931,98 @@ test("an edit after the review makes it stale; a different scope or writer is no
   assert.match(writer.out, /RECEIPT=review/, "another writer set is reviewed again");
 });
 
+// ── Git's own merge scratch files ──
+//
+// A merge driver was running while a review was taken: its receipt listed three
+// `.merge_file_*` files, gone by the close, and the approved change was
+// reviewed a second time.
+const SCRATCH = [".merge_file_67RGsD", ".merge_file_GgAxCQ", ".merge_file_uCghmf"];
+
+test("scratch files present at the review and gone at the check leave it covered", () => {
+  const d = repo("scratch-gone");
+  const env = owner("scratch-gone");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  for (const f of SCRATCH) writeFileSync(join(d, f), "ours\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  for (const f of SCRATCH) rmSync(join(d, f));
+  const c = run(env, "check", "--owner", "scratch-gone", d);
+  assert.equal(c.rc, 0, `${c.out}${c.err}`);
+  assert.equal(run(env, "status", "--repo", d).out.split("\n")[0], "done");
+  assert.doesNotMatch(stateBytes("scratch-gone"), /merge_file_/, "the receipt names no scratch file");
+});
+
+test("a scratch file that appears after the review leaves it covered, and the snapshot the same tree", () => {
+  const d = repo("scratch-new");
+  const env = owner("scratch-new");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  const clean = snapshotOf(d);
+  writeFileSync(join(d, SCRATCH[0]!), "ours\n");
+  const c = run(env, "check", "--owner", "scratch-new", d);
+  assert.equal(c.rc, 0, `${c.out}${c.err}`);
+  assert.equal(snapshotOf(d), clean, "the snapshot is the same tree");
+});
+
+test("a real new file beside a scratch file is refused, and named alone", () => {
+  const d = repo("scratch-beside");
+  const env = owner("scratch-beside");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  writeFileSync(join(d, SCRATCH[0]!), "ours\n");
+  writeFileSync(join(d, ".agents/skills/demo/new.ts"), "export const n = 1;\n");
+  const real = run(env, "check", "--owner", "scratch-beside", d);
+  assert.equal(real.rc, 1);
+  assert.match(real.err + real.out, /changed since the review: \.agents\/skills\/demo\/new\.ts/);
+  assert.doesNotMatch(real.err + real.out, /merge_file_/);
+});
+
+test("a folder of the scratch name, and a staged file of it, still need their review", () => {
+  const d = repo("scratch-near");
+  const env = owner("scratch-near");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  edit(d, [".merge_file_Ab12Cd/new.ts"]);
+  const folder = run(env, "check", "--owner", "scratch-near", d);
+  assert.equal(folder.rc, 1);
+  assert.match(folder.err + folder.out, /changed since the review: \.merge_file_Ab12Cd\/new\.ts/);
+  rmSync(join(d, ".merge_file_Ab12Cd"), { recursive: true });
+  assert.equal(run(env, "check", "--owner", "scratch-near", d).rc, 0);
+  writeFileSync(join(d, ".merge_file_STAGED"), "a real file\n");
+  git(d, "add", ".merge_file_STAGED");
+  const staged = run(env, "check", "--owner", "scratch-near", d);
+  assert.equal(staged.rc, 1);
+  assert.match(staged.err + staged.out, /changed since the review: \.merge_file_STAGED/);
+});
+
+test("a git that fails the listing or the snapshot is never an unchanged tree", () => {
+  const d = repo("scratch-failgit");
+  const env = owner("scratch-failgit");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  const bin = join(TMP, "scratch-failgit-bin");
+  mkdirSync(bin);
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  for (const failing of ["ls-files -z --others", "add -A"]) {
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh\ncase " $* " in *" ${failing} "*) echo "simulated failure" >&2; exit 128 ;; esac\nexec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    );
+    const PATH = process.env.PATH;
+    process.env.PATH = `${bin}:${PATH}`;
+    try {
+      if (failing === "add -A") assert.equal(snapshotOf(d), null);
+      else assert.throws(() => changedSince(d, "HEAD"), /simulated failure/);
+    } finally {
+      process.env.PATH = PATH;
+    }
+    // The receipt check reads the listing alone; it takes no snapshot.
+    if (failing === "add -A") continue;
+    const c = run({ ...env, PATH: `${bin}:${PATH}` }, "check", "--owner", "scratch-failgit", d);
+    assert.equal(c.rc, 1, `${c.out}${c.err}`);
+  }
+});
+
 test("a failed or interrupted attempt never inherits success, and blockers are never cleared by convergence", () => {
   const d = repo("fail");
   const env = owner("fail");
@@ -1091,15 +1247,24 @@ test("unreadable state is refused, never read as no review", () => {
   assert.match(c.err, /could not be read/);
 });
 
-test("check: an ad-hoc change, a record-only change and a landed branch need no receipt", () => {
+test("check: an ad-hoc change needs a receipt; a record-only change and a landed branch do not", () => {
   const d = repo("adhoc");
   writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
-  assert.equal(run({}, "check", "--owner", "nobody", d).rc, 0, "no implementation work: judged as before");
+  const adhoc = run({}, "check", "--owner", "adhoc", d);
+  assert.equal(adhoc.rc, 1, "a change to reviewed code with no /implement still needs its review");
+  assert.match(
+    adhoc.err,
+    /no review receipt for changed source \(\.agents\/skills\/demo\/a\.ts\) — run \/implement-audit, or land under the user's "Land without review" waiver/,
+  );
+  approve(owner("adhoc"), d);
+  const ok = run({}, "check", "--owner", "adhoc", d);
+  assert.equal(ok.rc, 0, ok.err);
+  assert.match(ok.out, /receipt from .* covers this content/);
   const r = repo("records");
   const env = owner("records");
   writeFileSync(join(r, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
   approve(env, r);
-  git(r, "checkout", "-q", "--", "skills");
+  git(r, "checkout", "-q", "--", ".agents/skills");
   mkdirSync(join(r, "journal"), { recursive: true });
   writeFileSync(join(r, "journal/x.md"), "notes\n");
   assert.equal(run({}, "check", "--owner", "records", r).rc, 0, "only records differ from the base");
@@ -1130,24 +1295,183 @@ test("check: an ad-hoc change, a record-only change and a landed branch need no 
   mkdirSync(dirname(report), { recursive: true });
   writeFileSync(report, "<!-- review-coverage:v1 -->\n{}\n<!-- /review-coverage -->\n");
   const c = run({}, "check", "--owner", "required", req);
-  assert.equal(c.rc, 1, "a report carrying a coverage block marks implementation work");
-  assert.match(c.err, /no review receipt for implementation source \(\.agents\/skills\/demo\/a\.ts\)/);
-  // A project fixture alone is implementation source too: no bypass.
+  assert.equal(c.rc, 1, "a reviewed change with a coverage report and no receipt is refused");
+  assert.match(c.err, /no review receipt for changed source \(\.agents\/skills\/demo\/a\.ts\)/);
+  // A project fixture alone is reviewed code too: no bypass.
   git(req, "checkout", "-q", "--", ".agents/skills");
   mkdirSync(join(req, "projects/ops/p/scripts/fixtures"), { recursive: true });
   writeFileSync(join(req, "projects/ops/p/scripts/fixtures/inventory.json"), "{}\n");
   const fx = run({}, "check", "--owner", "required", req);
-  assert.equal(fx.rc, 1, "a fixture-only change in implementation work needs a receipt");
-  assert.match(
-    fx.err,
-    /no review receipt for implementation source \(projects\/ops\/p\/scripts\/fixtures\/inventory\.json\)/,
-  );
+  assert.equal(fx.rc, 1, "a fixture-only change needs a receipt");
+  assert.match(fx.err, /no review receipt for changed source \(projects\/ops\/p\/scripts\/fixtures\/inventory\.json\)/);
   rmSync(join(req, "projects/ops/p/scripts"), { recursive: true, force: true });
   mkdirSync(join(req, "projects/ops/p/ninja"), { recursive: true });
   writeFileSync(join(req, "projects/ops/p/ninja/health.ps1"), "Write-Output 1\n");
   const ps = run({}, "check", "--owner", "required", req);
-  assert.equal(ps.rc, 1, "a project's PowerShell script in implementation work needs a receipt");
-  assert.match(ps.err, /no review receipt for implementation source \(projects\/ops\/p\/ninja\/health\.ps1\)/);
+  assert.equal(ps.rc, 1, "a project's PowerShell script needs a receipt");
+  assert.match(ps.err, /no review receipt for changed source \(projects\/ops\/p\/ninja\/health\.ps1\)/);
+});
+
+// ── Every change to reviewed code needs a receipt ──
+
+/** A repo with only the named top-level folders, so isWorkbench (.agents/skills/ and projects/) is what the case says. */
+function plainRepo(name: string, dirs: string[]): string {
+  const d = join(TMP, name);
+  mkdirSync(d, { recursive: true });
+  for (const x of dirs) mkdirSync(join(d, x), { recursive: true });
+  git(d, "init", "-q", "-b", "main", ".");
+  git(d, "config", "user.email", "t@t");
+  git(d, "config", "user.name", "t");
+  writeFileSync(join(d, "README"), "x\n");
+  git(d, "add", "-A");
+  git(d, "commit", "-qm", "init");
+  return d;
+}
+function put(dir: string, p: string, body = "x\n"): void {
+  mkdirSync(dirname(join(dir, p)), { recursive: true });
+  writeFileSync(join(dir, p), body);
+}
+/** Every receipt in an owner's saved state, as written to review.json. */
+function editReceipts(id: string, dir: string, edit: (r: Record<string, unknown>, key: string) => void): void {
+  const f = join(HOME, ".cache/workbench/threads", id, "review.json");
+  const st = JSON.parse(readFileSync(f, "utf8")) as { repos: Record<string, Record<string, unknown>> };
+  const rs = st.repos[realpathSync(dir)] ?? st.repos[dir];
+  assert.ok(rs, `a saved entry for ${dir}`);
+  for (const key of ["receipt", "last", "approvedReceipt"]) if (rs[key]) edit(rs[key] as Record<string, unknown>, key);
+  writeFileSync(f, JSON.stringify(st));
+}
+
+test("check: a skill's state needs no receipt; a state folder's doc does", () => {
+  const cases: [string, number][] = [
+    [".agents/skills/demo/state/learned.json", 0],
+    [".agents/skills/demo/state/_doc.md", 1],
+  ];
+  for (const [i, [p, rc]] of cases.entries()) {
+    const d = repo(`exempt-${i}`);
+    put(d, p);
+    const c = run({}, "check", "--owner", `exempt-${i}`, d);
+    assert.equal(c.rc, rc, `${p}: ${c.err}`);
+    if (rc === 1) assert.ok(c.err.includes(`no review receipt for changed source (${p})`), c.err);
+  }
+  const both = repo("exempt-both");
+  put(both, ".agents/skills/demo/state/learned.json");
+  writeFileSync(join(both, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  const c = run({}, "check", "--owner", "exempt-both", both);
+  assert.equal(c.rc, 1);
+  assert.match(
+    c.err,
+    /no review receipt for changed source \(\.agents\/skills\/demo\/a\.ts\) —/,
+    "only the code is named",
+  );
+});
+
+test("check: state written after a review does not make the receipt stale", () => {
+  const d = repo("state-after");
+  const env = owner("state-after");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  put(d, ".agents/skills/demo/state/learned.json", '{"n":1}\n');
+  const c = run({}, "check", "--owner", "state-after", d);
+  assert.equal(c.rc, 0, c.err);
+  assert.match(c.out, /receipt from .* covers this content/);
+});
+
+test("check: a registered audit whose diff is only state passes", () => {
+  const d = repo("state-only-required");
+  const env = owner("state-only-required");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.match(begin(env, d).out, /RECEIPT=review/, "begin registers the audit");
+  git(d, "checkout", "-q", "--", ".agents/skills/demo/a.ts");
+  put(d, ".agents/skills/demo/state/learned.json");
+  const c = run({}, "check", "--owner", "state-only-required", d);
+  assert.equal(c.rc, 0, c.err);
+});
+
+test("isRecord: the state class is records in a workbench only", () => {
+  assert.equal(isRecord(".agents/skills/demo/state/learned.json", true), true);
+  assert.equal(isRecord(".agents/skills/demo/state/_doc.md", true), false);
+  assert.equal(isRecord(".agents/skills/demo/scripts/x.ts", true), false);
+  assert.equal(isRecord(".agents/skills/demo/state/worker.ts", false), false);
+  assert.equal(isRecord("journal/2026-12-07/x.md", false), true, "the existing records hold in every repo");
+});
+
+test("check: another repo's .agents/skills/*/state code still needs a receipt", () => {
+  const d = plainRepo("product-state", [".agents/skills"]);
+  put(d, ".agents/skills/demo/state/worker.ts", "export const w = 1;\n");
+  const c = run({}, "check", "--owner", "product-state", d);
+  assert.equal(c.rc, 1, "a product's state folder is source");
+  assert.match(c.err, /no review receipt for changed source \(\.agents\/skills\/demo\/state\/worker\.ts\)/);
+});
+
+test("check: another repo's page needs a receipt, its Markdown does not", () => {
+  const d = plainRepo("site-page", ["src"]);
+  put(d, "src/pages/index.astro", "<h1>x</h1>\n");
+  const c = run({}, "check", "--owner", "site-page", d);
+  assert.equal(c.rc, 1);
+  assert.match(c.err, /no review receipt for changed source \(src\/pages\/index\.astro\)/);
+  const m = plainRepo("site-post", ["src"]);
+  put(m, "src/content/blog/x.md", "# post\n");
+  assert.equal(run({}, "check", "--owner", "site-post", m).rc, 0, "a post's Markdown alone owes nothing");
+});
+
+test("check: a receipt written before state became a record keeps working", () => {
+  const d = repo("legacy-state-key");
+  const env = owner("legacy-state-key");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  // The pre-change code covered a changed state file like any source path.
+  editReceipts("legacy-state-key", d, (r) => {
+    (r.covered as Record<string, string>)[".agents/skills/demo/state/learned.json"] = "100644:deadbeef";
+  });
+  const c = run({}, "check", "--owner", "legacy-state-key", d);
+  assert.equal(c.rc, 0, `the reclassified key alone makes nothing stale: ${c.err}`);
+});
+
+test("check: a newer blocked review still wins over an older approval when it holds a legacy state key", () => {
+  const d = repo("legacy-supersede");
+  const env = { ...owner("legacy-supersede"), POLICY_CHAIN_AUTHOR_VENDORS: "claude,codex" };
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(approve(env, d).out, "APPROVED=1");
+  assert.match(begin({ ...env, POLICY_CHAIN_AUTHOR_VENDORS: "grok" }, d).out, /RECEIPT=review/);
+  const fin = run(
+    env,
+    "finish",
+    "--repo",
+    d,
+    "--rc",
+    "0",
+    "--result",
+    result("legacy-sup", ["[must-fix] .agents/skills/demo/a.ts:1: x"]),
+  );
+  assert.equal(fin.out, "APPROVED=0");
+  // Only the newer receipt carries the key, so sameContent is the comparison under test.
+  editReceipts("legacy-supersede", d, (r, key) => {
+    if (key === "receipt")
+      (r.covered as Record<string, string>)[".agents/skills/demo/state/learned.json"] = "100644:deadbeef";
+  });
+  const c = run({}, "check", "--owner", "legacy-supersede", d);
+  assert.equal(c.rc, 1, "the newer review of these bytes is the blocking one");
+  assert.match(c.err, /must-fix/);
+});
+
+test("check: a repo with a remote but no trunk ref is refused, never measured from HEAD", () => {
+  const d = repo("trunkless");
+  const bare = join(TMP, "trunkless-origin.git");
+  spawnSync("git", ["init", "-q", "--bare", bare]);
+  git(d, "remote", "add", "origin", bare);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  git(d, "commit", "-qam", "a committed change");
+  const c = run({}, "check", "--owner", "trunkless", d);
+  assert.equal(c.rc, 1, "a committed change hidden by a missing trunk ref is not a pass");
+  assert.match(c.err, /no trunk ref .* to measure the change from — fetch origin/);
+  const noRemote = repo("trunkless-local");
+  writeFileSync(join(noRemote, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  git(noRemote, "commit", "-qam", "a committed change");
+  assert.equal(
+    run({}, "check", "--owner", "trunkless-local", noRemote).rc,
+    0,
+    "a repo with no remote has nothing to land",
+  );
 });
 
 // ── Round-1 audit findings ───────────────────────────────────────────────
@@ -1305,7 +1629,7 @@ test("a blocker the shown round re-raises stays open, once, until a shown round 
   begin(env, d, "since", ["--since", t0]);
   const again = MAKEFILE_12.replace(" — ", "  —  ");
   const f1 = run(env, "finish", "--repo", d, "--rc", "0", "--result", shownResult("br1", [again], [MAKEFILE_12]));
-  assert.equal(f1.out, "APPROVED=0", "a re-raised blocker stays open");
+  assert.match(f1.out, /^APPROVED=0$/m, "a re-raised blocker stays open");
   assert.match(
     f1.err,
     /\b1 must-fix\/should-fix finding\(s\) unresolved/,
@@ -1351,7 +1675,7 @@ test("nine open blockers all re-reported beside a new one are ten open, none clo
     "--result",
     shownResult("nine-all1", [...NINE, NEW_ONE], NINE),
   );
-  assert.equal(f.out, "APPROVED=0", f.err);
+  assert.match(f.out, /^APPROVED=0$/m, f.err);
   assert.match(f.err, /\b10 must-fix\/should-fix finding\(s\) unresolved/, "all ten are recorded");
   assert.deepEqual(openAfter(env, d), [...NINE, NEW_ONE], "the next round is shown all ten");
 });
@@ -1367,7 +1691,7 @@ test("nine open blockers with eight re-reported close exactly the ninth", () => 
     "--result",
     shownResult("nine-eight1", NINE.slice(0, 8), NINE),
   );
-  assert.equal(f.out, "APPROVED=0", f.err);
+  assert.match(f.out, /^APPROVED=0$/m, f.err);
   assert.match(f.err, /\b8 must-fix\/should-fix finding\(s\) unresolved/, "only the one left out closed");
   assert.deepEqual(openAfter(env, d), NINE.slice(0, 8), "the ninth, and only the ninth, is closed");
 });
@@ -1420,7 +1744,10 @@ for (const [tag, blocker] of [
   ["blkquoted", "[must-fix] `.agents/skills/demo/my file.ts:12`: quoted — fix — breaks"],
   ["blkunknown", "[must-fix] apps/site/Makefile:12: caller not updated — fix — breaks"],
   ["blkcites", "[must-fix] apps/site/Makefile:12: calls .agents/skills/demo/b.ts:5 — fix — breaks"],
-  ["blkleadnoline", "[should-fix] .agents/skills/demo/a.ts: incorrect call to .agents/skills/demo/b.ts:5 — fix — breaks"],
+  [
+    "blkleadnoline",
+    "[should-fix] .agents/skills/demo/a.ts: incorrect call to .agents/skills/demo/b.ts:5 — fix — breaks",
+  ],
   ["blkprose", "[must-fix] Note: the summary is wrong — fix — breaks"],
 ] as const) {
   test(`'${blocker.slice(0, 48)}…' stays open unshown and closes shown, on a round over b.ts`, () => {
@@ -1444,7 +1771,16 @@ test("a completed review of the same bytes supersedes an older approval; writer 
   approve(env, d);
   assert.match(begin({ ...env, POLICY_CHAIN_AUTHOR_VENDORS: "codex, claude" }, d).out, /RECEIPT=reuse/);
   assert.match(begin({ ...env, POLICY_CHAIN_AUTHOR_VENDORS: "grok" }, d).out, /RECEIPT=review/);
-  run(env, "finish", "--repo", d, "--rc", "0", "--result", result("sup", ["[should-fix] .agents/skills/demo/a.ts:1: x"]));
+  run(
+    env,
+    "finish",
+    "--repo",
+    d,
+    "--rc",
+    "0",
+    "--result",
+    result("sup", ["[should-fix] .agents/skills/demo/a.ts:1: x"]),
+  );
   const s = run(env, "status", "--repo", d);
   assert.equal(s.out, "fresh", "the latest judgment of these bytes is the blocking one");
   assert.match(s.err, /1 must-fix\/should-fix/);
@@ -1555,6 +1891,7 @@ test("a newly declared unchanged dependency is covered by the reviewer's check, 
   assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("nd0", [])).out, "APPROVED=1");
   writeFileSync(report, decl([{ id: "D1", path: ".agents/skills/demo/b.ts", why: "a reads it" }]));
   begin(env, d, "since", ["--since", t0, "--report", report]);
+  const declarationCheck = { id: "@review-declaration", status: "checked", evidence: ["D1 was added"] };
   const checked = run(
     env,
     "finish",
@@ -1563,7 +1900,7 @@ test("a newly declared unchanged dependency is covered by the reviewer's check, 
     "--rc",
     "0",
     "--result",
-    result("nd1", [], [{ id: "D1", status: "checked", evidence: ["b.ts:1"] }]),
+    result("nd1", [], [{ id: "D1", status: "checked", evidence: ["b.ts:1"] }, declarationCheck]),
   );
   assert.equal(checked.out, "APPROVED=1", checked.err);
   // The same, reported unchecked: not reviewed.
@@ -1586,13 +1923,13 @@ test("a newly declared unchanged dependency is covered by the reviewer's check, 
     "--rc",
     "0",
     "--result",
-    result("nd3", [], [{ id: "D1", status: "unchecked", evidence: ["no time"] }]),
+    result("nd3", [], [{ id: "D1", status: "unchecked", evidence: ["no time"] }, declarationCheck]),
   );
   assert.equal(un.out, "APPROVED=0");
   assert.match(un.err, /not reviewed: \.agents\/skills\/demo\/b\.ts/);
 });
 
-test("an inherited gap on the behavior contract clears when a round's diff carries the spec", () => {
+test("a changed behavior contract needs an explicit check even when it is in the delta", () => {
   const d = repo("contract");
   const env = owner("contract");
   writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
@@ -1615,9 +1952,35 @@ test("an inherited gap on the behavior contract clears when a round's diff carri
   assert.match(gap.err, /not reviewed: contract:/);
   const s2 = snap(d);
   writeFileSync(spec, "contract three\n");
-  begin(env, d, "since", ["--since", s2, "--report", report]);
-  const f = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("ct2", []));
+  const b = begin(env, d, "since", ["--since", s2, "--report", report]);
+  const prompt = JSON.parse(readFileSync(b.out.match(/^ITEMS_FILE=(.*)$/m)![1], "utf8"));
+  assert.equal(prompt.items[0]?.id, "@review-contract");
+  const missing = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("ct2", []));
+  assert.equal(missing.out, "APPROVED=0", "a filtered record's presence in the delta is insufficient");
+  const retry = begin(env, d, "since", ["--since", snap(d), "--report", report]);
+  const retryPrompt = JSON.parse(readFileSync(retry.out.match(/^ITEMS_FILE=(.*)$/m)![1], "utf8"));
+  assert.deepEqual(retryPrompt.changedCoverage, [`contract:${spec}`]);
+  const check = [{ id: "@review-contract", status: "checked", evidence: ["read the amended spec"] }];
+  const f = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("ct3", [], check));
   assert.equal(f.out, "APPROVED=1", f.err);
+
+  const beforeRemoval = snap(d);
+  rmSync(spec);
+  const removal = begin(env, d, "since", ["--since", beforeRemoval, "--report", report]);
+  const removalPrompt = JSON.parse(readFileSync(removal.out.match(/^ITEMS_FILE=(.*)$/m)![1], "utf8"));
+  assert.deepEqual(removalPrompt.changedCoverage, [`contract:${spec}`]);
+  assert.match(removalPrompt.items[0]?.text, /was removed/);
+  const removed = run(
+    env,
+    "finish",
+    "--repo",
+    d,
+    "--rc",
+    "0",
+    "--result",
+    result("ct4", [], [{ ...check[0], evidence: ["verified the replacement contract"] }]),
+  );
+  assert.equal(removed.out, "APPROVED=1", removed.err);
 });
 
 // ── Round-3 audit finding ────────────────────────────────────────────────
@@ -1761,7 +2124,7 @@ test("a rerun companion log leaves no gap, and a replaced one leaves the change"
   assert.doesNotMatch(f.out + f.err, /c1\.log/, "the carried gap on the deleted log is dropped");
 });
 
-test("a receipt saved with a log's bytes before 2026-11-20 reads as bound by presence", () => {
+test("an older receipt saved with a log's bytes reads as bound by presence", () => {
   const c = companion("legacy-evidence");
   const f = join(HOME, ".cache/workbench/threads/legacy-evidence/review.json");
   const st = JSON.parse(readFileSync(f, "utf8")) as {
@@ -1818,7 +2181,7 @@ test("a declared companion file that is deleted is reported missing", () => {
   assert.doesNotMatch(b.out, /RECEIPT=review/, "no review is opened over the missing log");
 });
 
-test("check: a project's own code is implementation source a receipt must cover", () => {
+test("check: a project's own code is reviewed code a receipt must cover", () => {
   const p = repo("project-code");
   const code = join(p, "projects/web/demo/scripts/main.ts");
   mkdirSync(dirname(code), { recursive: true });
@@ -1828,7 +2191,7 @@ test("check: a project's own code is implementation source a receipt must cover"
   writeFileSync(report, "<!-- review-coverage:v1 -->\n{}\n<!-- /review-coverage -->\n");
   const c = run({}, "check", "--owner", "project-code", p);
   assert.equal(c.rc, 1, "project code with a coverage report and no receipt is refused");
-  assert.match(c.err, /no review receipt for implementation source \(projects\/web\/demo\/scripts\/main\.ts\)/);
+  assert.match(c.err, /no review receipt for changed source \(projects\/web\/demo\/scripts\/main\.ts\)/);
 });
 
 // ── Contextium: the owner on any harness, and the fresh-context fallback ──
@@ -1936,6 +2299,31 @@ test("a fallback's blocker stays open until a round shown it leaves it out, and 
   assert.match(run({}, "check", "--owner", "fallback-file", d).out, /NOT independent/);
 });
 
+// The fallback names files as any reviewer does: a shortened path, or one in
+// the build's other worktree, is read as the changed file it names.
+test("a fallback's finding is read as the changed file it names, here or in the build's other worktree", () => {
+  const d = real(repo("fallback-paths"));
+  const b = real(repo("fallback-paths-other"));
+  const env = owner("fallback-paths");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  writeFileSync(join(b, "tools.ts"), "export const tool = 2;\n");
+  const dir = join(HOME, ".cache/workbench/threads/fallback-paths");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "worktrees"), `${d}\t${d}\twork\n${b}\t${b}\twork\n`);
+  const reply = join(TMP, "fallback-paths.txt");
+  const round = (text: string): string[] => {
+    writeFileSync(reply, text);
+    assert.match(begin(env, d).out, /RECEIPT=review/);
+    run(env, "finish", "--repo", d, "--rc", "3");
+    run(env, "finish", "--repo", d, "--fallback", reply);
+    return (record("fallback-paths").repos[d].receipt as { blocking: string[] }).blocking;
+  };
+  const bad = (at: string): string => `[must-fix] ${at}:1: wrong — witness: a → b`;
+  const THEIRS = bad(`${b}::tools.ts`);
+  assert.deepEqual(round(`${bad("demo/a.ts")}\n${bad("tools.ts")}\n`), [bad(".agents/skills/demo/a.ts"), THEIRS]);
+  assert.deepEqual(round("NO_FINDINGS\n"), [THEIRS], "a clean full review read nothing there");
+});
+
 // The fresh-context fallback of a follow-up round is handed the open
 // findings (the items file) like a vendor: a clean reply closes them, and one
 // it re-reports stays open, as a vendor's "open" verdict keeps it.
@@ -1944,7 +2332,10 @@ function pendingFollowUp(tag: string, blocker: string): { d: string; env: NodeJS
   const env = owner(tag);
   const t0 = snap(d);
   assert.match(begin(env, d).out, /RECEIPT=review/);
-  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result(`${tag}0`, [blocker])).out, "APPROVED=0");
+  assert.equal(
+    run(env, "finish", "--repo", d, "--rc", "0", "--result", result(`${tag}0`, [blocker])).out,
+    "APPROVED=0",
+  );
   writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 2;\n");
   assert.match(begin(env, d, "since", ["--since", t0]).out, /RECEIPT=review/);
   run(env, "finish", "--repo", d, "--rc", "3");
@@ -2051,13 +2442,25 @@ test("a fallback finding located at a bare extensionless Makefile:12 leads with 
   assert.match(begin(env, d).out, /RECEIPT=review/);
   run(env, "finish", "--repo", d, "--rc", "3");
   const reply = join(TMP, "fallback-lead-noext.txt");
-  writeFileSync(reply, "1. **`.agents/skills/demo/b.ts:5` callers break**: Makefile:12 — wrong — verdict: **fix-now**\n");
+  writeFileSync(
+    reply,
+    "1. **`.agents/skills/demo/b.ts:5` callers break**: Makefile:12 — wrong — verdict: **fix-now**\n",
+  );
   assert.equal(run(env, "finish", "--repo", d, "--fallback", reply).out, "APPROVED=0");
   writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 2;\n");
   const b1 = begin(env, d, "since", ["--since", t0]);
   const items = JSON.parse(readFileSync(b1.out.match(/ITEMS_FILE=(.*)/)?.[1] ?? "", "utf8"));
   assert.match(items.openFindings[0] ?? "", /^\[must-fix\] Makefile:12: /, "the extensionless location leads the line");
-  const f = run(env, "finish", "--repo", d, "--rc", "0", "--result", shownResult("fallback-lead-noext-1", [], items.openFindings));
+  const f = run(
+    env,
+    "finish",
+    "--repo",
+    d,
+    "--rc",
+    "0",
+    "--result",
+    shownResult("fallback-lead-noext-1", [], items.openFindings),
+  );
   assert.equal(f.out, "APPROVED=1", `a round over b.ts that was shown it and left it out closes it: ${f.err}`);
 });
 
@@ -2079,7 +2482,16 @@ test("a fallback finding located at a.ts with no line leads with it, not a later
   const b1 = begin(env, d, "since", ["--since", t0]);
   const items = JSON.parse(readFileSync(b1.out.match(/ITEMS_FILE=(.*)/)?.[1] ?? "", "utf8"));
   assert.match(items.openFindings[0] ?? "", /^\[must-fix\] \.agents\/skills\/demo\/a\.ts: \*\*Bad call\*\* — calls /);
-  const f = run(env, "finish", "--repo", d, "--rc", "0", "--result", shownResult("fallback-lead-noline-1", [], items.openFindings));
+  const f = run(
+    env,
+    "finish",
+    "--repo",
+    d,
+    "--rc",
+    "0",
+    "--result",
+    shownResult("fallback-lead-noline-1", [], items.openFindings),
+  );
   assert.equal(f.out, "APPROVED=1", `a round over b.ts that was shown it and left it out closes it: ${f.err}`);
 });
 
@@ -2115,7 +2527,7 @@ test("check: the installed .agents/AGENTS.md is implementation source, like the 
     writeFileSync(report, "<!-- review-coverage:v1 -->\n{}\n<!-- /review-coverage -->\n");
     const c = run({}, "check", "--owner", name, d);
     assert.equal(c.rc, 1, `${file} needs a receipt: ${c.out}${c.err}`);
-    assert.match(c.err, new RegExp(`no review receipt for implementation source \\(${file.replaceAll(".", "\\.")}\\)`));
+    assert.match(c.err, new RegExp(`no review receipt for changed source \\(${file.replaceAll(".", "\\.")}\\)`));
   }
 });
 
@@ -2163,88 +2575,6 @@ test("a full review the fallback completed is spent, so a repeated full review i
 // over one base and head, each reading a disjoint list of the changed files.
 // The receipt keeps the completed pieces and combines a set that read every
 // changed file, at its current content, into one ordinary full-review receipt.
-
-function pieceFile(paths: string[]): string {
-  const f = join(TMP, `piece-${Math.random()}`);
-  writeFileSync(f, paths.map((p) => `${p}\0`).join(""));
-  return f;
-}
-interface PieceOpts {
-  base?: string;
-  head?: string;
-  scope?: string;
-  report?: string;
-}
-function beginPiece(env: NodeJS.ProcessEnv, dir: string, paths: string[], o: PieceOpts = {}): R {
-  return run(
-    env,
-    "begin",
-    "--repo",
-    dir,
-    "--tree",
-    snap(dir),
-    "--mode",
-    "range",
-    "--bucket",
-    "build",
-    "--base",
-    o.base ?? "HEAD",
-    "--head",
-    o.head ?? "HEAD",
-    "--scope",
-    o.scope ?? ".agents/skills/demo",
-    "--slice",
-    pieceFile(paths),
-    ...(o.report ? ["--report", o.report] : []),
-  );
-}
-function piece(
-  env: NodeJS.ProcessEnv,
-  dir: string,
-  paths: string[],
-  findings: string[] = [],
-  o: PieceOpts & { coverage?: unknown[]; vendor?: string; expectedItems?: string[] } = {},
-): R {
-  const b = beginPiece(env, dir, paths, o);
-  assert.equal(b.rc, 0, b.err);
-  assert.match(b.out, /RECEIPT=review/, b.err);
-  if (o.expectedItems) {
-    const file = b.out.match(/^ITEMS_FILE=(.*)$/m)![1];
-    const { items } = JSON.parse(readFileSync(file, "utf8")) as { items: { id: string }[] };
-    assert.deepEqual(
-      items.map((item) => item.id),
-      o.expectedItems,
-      "send only relevant, outstanding checks to this piece",
-    );
-  }
-  return run(
-    env,
-    "finish",
-    "--repo",
-    dir,
-    "--rc",
-    "0",
-    "--result",
-    result(`p-${Math.random()}`, findings, o.coverage ?? [], o.vendor),
-  );
-}
-const stateBytes = (id: string): string => {
-  const f = join(HOME, ".cache/workbench/threads", id, "review.json");
-  return existsSync(f) ? readFileSync(f, "utf8") : "";
-};
-function edit(d: string, files: string[], v = 2): void {
-  for (const f of files) {
-    mkdirSync(dirname(join(d, f)), { recursive: true });
-    writeFileSync(join(d, f), `export const x = ${v};\n`);
-  }
-}
-const A = ".agents/skills/demo/a.ts";
-const B = ".agents/skills/demo/b.ts";
-const C = ".agents/skills/demo/c.ts";
-const D = ".agents/skills/demo/d.ts";
-const REPORT = "projects/p/specs/001-x/report.md";
-const declared = (scope: string): string =>
-  `<!-- review-coverage:v1 -->\n${JSON.stringify({ base: "HEAD", scope, entryPoints: [], dependencies: [], claims: [] })}\n<!-- /review-coverage -->\n`;
 
 test("pieces: two over one base and head approve together; the first alone names what is unread", () => {
   const d = repo("pc-two");
@@ -2573,7 +2903,11 @@ test("pieces: names with spaces, tabs and newlines stay one path each", () => {
   edit(d, odd);
   const p1 = piece(env, d, [odd[0] as string]);
   assert.match(p1.out, /SLICE_PENDING=2/);
-  assert.match(p1.out, /^unread: "\.agents\/skills\/demo\/new\\nline\.ts"$/m, "a newline in a name cannot split its line");
+  assert.match(
+    p1.out,
+    /^unread: "\.agents\/skills\/demo\/new\\nline\.ts"$/m,
+    "a newline in a name cannot split its line",
+  );
   assert.match(p1.out, /^unread: "\.agents\/skills\/demo\/t\\tab\.ts"$/m);
   piece(env, d, [odd[1] as string]);
   assert.match(piece(env, d, [odd[2] as string]).out, /^APPROVED=1$/m);
@@ -2740,6 +3074,72 @@ test("a full review after the bound build has landed starts the repo's record af
   assert.equal(bound(), report, "an explicit report binds");
 });
 
+test("a follow-up after a standalone landing starts a fresh review without renewing its allowance", () => {
+  const d = repo("landed-standalone");
+  const id = "landed-standalone";
+  const env = owner(id);
+  const stateDir = join(HOME, ".cache/workbench/threads", id);
+  const base = git(d, "rev-parse", "HEAD");
+  git(d, "update-ref", "refs/remotes/origin/main", base);
+  const finding = "[should-fix] .agents/skills/demo/a.ts:1: finding on the previous change";
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  const previous = snap(d);
+  assert.equal(approve(env, d, [finding]).out, "APPROVED=0");
+  const stateFile = join(stateDir, "review.json");
+  const oldReview = readFileSync(stateFile, "utf8");
+
+  // The fix was edited after that review, then landed under an override.
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 3;\n");
+  git(d, "commit", "-qam", "land repaired work");
+  const landed = git(d, "rev-parse", "HEAD");
+  const pushed = join(stateDir, "landed-pushes");
+  const attempt = `${Date.now().toString(36)}-1-fixture`;
+  const event = `push\t${attempt}\t${d}\tmain\t${base}\t${landed}\n`;
+  writeFileSync(join(stateDir, "worktrees"), `${d}\t${d}\twork\n`);
+  writeFileSync(pushed, `${event}pushed\t${attempt}\n`);
+  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 2;\n");
+  const follow = () => begin(env, d, "since", ["--since", previous]);
+  const items = (b: R) => JSON.parse(readFileSync(b.out.match(/^ITEMS_FILE=(.*)$/m)?.[1] ?? "", "utf8"));
+
+  assert.deepEqual(items(follow()).openFindings, [finding], "a push absent from origin cannot clear findings");
+  writeFileSync(stateFile, oldReview);
+  git(d, "update-ref", "refs/remotes/origin/main", landed);
+  writeFileSync(pushed, `${event}refused\t${attempt}\n`);
+  assert.deepEqual(items(follow()).openFindings, [finding], "a refused close is not a landing");
+  writeFileSync(stateFile, oldReview);
+  writeFileSync(pushed, `${event}pushed\t${attempt}\n`);
+  const range = new RegExp(`^REVIEW_RANGE_BASE=${landed}$`, "m");
+  assert.match(follow().out, range, "the earlier push record still proves a landing");
+
+  writeFileSync(stateFile, oldReview);
+  writeFileSync(pushed, "");
+  writeFileSync(join(stateDir, "landed"), `${d}\t${landed}\t${d}\tmain\t${base}\t${Date.now()}\n`);
+  const roundDir = env.CODE_REVIEW_ROUND_STATE_DIR as string;
+  const counter = join(roundDir, readdirSync(roundDir)[0] as string);
+  writeFileSync(counter, "3\n");
+  const next = follow();
+  assert.equal(next.rc, 0, next.err);
+  assert.deepEqual(items(next).openFindings, [], "the landed standalone review no longer supplies blockers");
+  assert.match(next.out, range, "the landing still counts after the close resets its push window");
+  assert.equal(readFileSync(counter, "utf8"), "3\n", "the existing review budget is still spent");
+  assert.match(follow().out, range, "an interrupted review retries the current change in full");
+  assert.equal(
+    run(env, "finish", "--repo", d, "--rc", "0", "--result", result("standalone-fresh", [])).out,
+    "APPROVED=1",
+  );
+
+  const newFinding = "[must-fix] .agents/skills/demo/b.ts:1: finding on the unlanded change";
+  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 3;\n");
+  const later = snap(d);
+  assert.equal(approve(env, d, [newFinding]).out, "APPROVED=0");
+  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 4;\n");
+  assert.deepEqual(
+    items(begin(env, d, "since", ["--since", later])).openFindings,
+    [newFinding],
+    "the same landing cannot clear findings on newer unlanded work",
+  );
+});
+
 // ── Two writers under one owner ────────────────
 // A workbench review and a product review can run at once under one audit
 // owner; a command that read the record at its start and wrote the whole of it
@@ -2765,7 +3165,7 @@ function runAsync(env: NodeJS.ProcessEnv, ...args: string[]): { child: ChildProc
   return { child, done };
 }
 const pause = (ms: number): Promise<void> => new Promise((ok) => setTimeout(ok, ms));
-async function until(what: string, ok: () => boolean, ms = 30_000): Promise<void> {
+async function until(what: string, ok: () => boolean, ms = CHILD_LIMIT_MS): Promise<void> {
   const end = Date.now() + ms;
   while (!ok()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
@@ -2864,6 +3264,42 @@ test("two writers for two repos under one owner keep both entries: finish agains
   assert.ok(rx.approvedReceipt, "X keeps its approval");
 });
 
+test("two repos of one build finishing at once each keep the finding in the other", async () => {
+  const id = "pair-other";
+  const env = owner(id);
+  const [x, y] = [real(repo("pair-other-x")), real(repo("pair-other-y"))];
+  const file = ".agents/skills/demo/a.ts";
+  writeFileSync(join(x, file), "export const a = 2;\n");
+  writeFileSync(join(y, file), "export const a = 3;\n");
+  const dir = join(HOME, ".cache/workbench/threads", id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "worktrees"), `${x}\t${x}\twork\n${y}\t${y}\twork\n`);
+  for (const d of [x, y]) assert.match(begin(env, d).out, /RECEIPT=review/);
+  const inOther = (d: string): string => `[must-fix] ${d}::${file}:1: a is wrong — witness: 1 → 2`;
+  const finish = (d: string, bug: string): string[] => [
+    "finish",
+    "--repo",
+    d,
+    "--rc",
+    "0",
+    "--result",
+    result(`pair-other-${Math.random()}`, [bug]),
+  ];
+  const { a, b, afterB } = await interleave(env, id, finish(x, inOther(y)), finish(y, inOther(x)));
+  assert.match(b.out, /^APPROVED=0$/m, b.err);
+  assert.match(a.out, /^APPROVED=0$/m, a.err);
+  const after = record(id);
+  bothKept(after, x, y, afterB);
+  for (const [d, other] of [
+    [x, y],
+    [y, x],
+  ] as const) {
+    const receipt = after.repos[d].receipt as { blocking: string[]; otherTrees: Record<string, { tree: string }> };
+    assert.deepEqual(receipt.blocking, [inOther(other)]);
+    assert.equal(receipt.otherTrees[other]?.tree, snap(other));
+  }
+});
+
 test("two writers for two repos under one owner keep both entries: mark against begin", async () => {
   const id = "pair-mark";
   const env = owner(id);
@@ -2908,9 +3344,18 @@ const lockOf = (id: string): string => join(ownerFolder(id), "review.json.lock")
 /** Hold the owner's record lock from another process until the returned release is called. */
 async function holdLock(id: string): Promise<() => Promise<void>> {
   mkdirSync(ownerFolder(id), { recursive: true });
-  // -o: the sleep does not inherit the lock, so killing flock alone releases it.
-  const c = spawn("flock", ["-o", "-x", lockOf(id), "sleep", "60"], { stdio: "ignore", detached: true });
-  await until("the suite to hold the lock", () => spawnSync("flock", ["-n", lockOf(id), "true"]).status === 1);
+  // --no-fork: flock becomes the cat that holds the lock, so killing it releases the lock; it
+  // holds until killed, with no lifetime of its own to free the lock under a slow run.
+  const c = spawn("flock", ["--no-fork", "-x", lockOf(id), "cat"], {
+    stdio: ["pipe", "ignore", "ignore"],
+    detached: true,
+  });
+  try {
+    await until("the suite to hold the lock", () => spawnSync("flock", ["-n", lockOf(id), "true"]).status === 1);
+  } catch (e) {
+    if (c.pid !== undefined) process.kill(-c.pid, "SIGKILL"); // it holds until killed
+    throw e;
+  }
   return async () => {
     if (c.pid !== undefined) process.kill(-c.pid, "SIGKILL");
     await new Promise<void>((ok) => (c.exitCode !== null || c.signalCode !== null ? ok() : c.on("exit", () => ok())));
@@ -3037,7 +3482,7 @@ test("a follow-up keeps an earlier check of a declared item nothing it names has
     edit(d, [A]);
     return { d, env: owner(name), report, declare };
   };
-  const all = (status: string) => ["E1", "D1", "P1", "P2"].map((id) => ({ id, status, evidence: ["x"] }));
+  const all = ["E1", "D1", "P1", "P2"];
   const first = (o: ReturnType<typeof mk>, unchecked?: string): string => {
     const b = begin(o.env, o.d, "range", ["--report", o.report]);
     assert.equal(b.rc, 0, b.err);
@@ -3052,13 +3497,19 @@ test("a follow-up keeps an earlier check of a declared item nothing it names has
       result(
         `fu-${Math.random()}`,
         [],
-        all("checked").map((item) => (item.id === unchecked ? { ...item, status: "unchecked" } : item)),
+        all.map((id) => ({ id, status: id === unchecked ? "unchecked" : "checked", evidence: ["x"] })),
       ),
     );
     assert.equal(f.out, unchecked ? "APPROVED=0" : "APPROVED=1", f.err);
     return snap(o.d);
   };
-  const followUp = (o: ReturnType<typeof mk>, since: string, expected: string[], status = "unchecked"): R => {
+  const followUp = (
+    o: ReturnType<typeof mk>,
+    since: string,
+    expected: string[],
+    status = "unchecked",
+    vendor = "grok/grok-4",
+  ): R => {
     const b = begin(o.env, o.d, "since", ["--since", since, "--report", o.report]);
     assert.equal(b.rc, 0, b.err);
     const file = b.out.match(/^ITEMS_FILE=(.*)$/m)![1];
@@ -3079,7 +3530,8 @@ test("a follow-up keeps an earlier check of a declared item nothing it names has
       result(
         `fu-${Math.random()}`,
         [],
-        all(status).filter((item) => expected.includes(item.id)),
+        expected.map((id) => ({ id, status, evidence: ["x"] })),
+        vendor,
       ),
     );
   };
@@ -3104,14 +3556,111 @@ test("a follow-up keeps an earlier check of a declared item nothing it names has
   assert.equal(m.out, "APPROVED=0");
   assert.match(m.err, /did not check D1/);
   assert.doesNotMatch(m.err, /did not check P2/);
-  // A changed declaration carries nothing over.
+  // Another item's declaration can change without invalidating the recorded run.
   const redeclared = mk("fu-redeclared");
   const t3 = first(redeclared);
   redeclared.declare(", and its default");
   edit(redeclared.d, [B]);
-  const r = followUp(redeclared, t3, ["E1", "D1", "P1", "P2"]);
-  assert.equal(r.out, "APPROVED=0");
-  assert.match(r.err, /did not check P1/);
+  const r = followUp(redeclared, t3, ["E1", "D1", "P1", "@review-declaration"], "checked");
+  assert.equal(r.out, "APPROVED=1", r.err);
+  // A new writer can reuse independent checks, unless that writer did the original check.
+  const writers = mk("fu-writers");
+  writers.env.POLICY_CHAIN_AUTHOR_VENDORS = "claude";
+  const t4 = first(writers);
+  writers.env.POLICY_CHAIN_AUTHOR_VENDORS = "claude,codex";
+  edit(writers.d, [B]);
+  const independent = followUp(writers, t4, ["E1", "D1", "P1"], "checked", "gemini/gemini");
+  assert.equal(independent.out, "APPROVED=1", independent.err);
+  const t5 = snap(writers.d);
+  writers.env.POLICY_CHAIN_AUTHOR_VENDORS = "claude,codex,grok";
+  edit(writers.d, [B], 3);
+  const stale = followUp(writers, t5, ["E1", "D1", "P1", "P2"], "unchecked", "gemini/gemini");
+  assert.equal(stale.out, "APPROVED=0");
+  assert.match(stale.err, /did not check P2/);
+});
+
+test("changing two claims sends those claims and the declaration back, and keeps 14 reviewed runs", () => {
+  const name = "fu-fourteen";
+  const d = repo(name);
+  const wb = repo(`${name}-records`);
+  const env = owner(name);
+  const report = join(wb, "projects/p/specs/001-x/report.md");
+  mkdirSync(dirname(report), { recursive: true });
+  const evidence = "projects/p/specs/001-x/red-green.log";
+  writeFileSync(join(wb, evidence), "red, then green\n");
+  const claims = Array.from({ length: 16 }, (_, i) => ({
+    id: `C${i + 1}`,
+    claim: `rejects input ${i + 1}`,
+    negativeTest: { trigger: `input ${i + 1}`, expected: "rejected", evidence: [evidence], repo: wb },
+  }));
+  const declare = () =>
+    writeFileSync(
+      report,
+      `<!-- review-coverage:v1 -->\n${JSON.stringify({
+        base: "HEAD",
+        scope: ".agents/skills/demo",
+        entryPoints: [],
+        dependencies: [],
+        claims,
+      })}\n<!-- /review-coverage -->\n`,
+    );
+  const finish = (label: string, ids: string[]) =>
+    run(
+      env,
+      "finish",
+      "--repo",
+      d,
+      "--rc",
+      "0",
+      "--result",
+      result(
+        `${name}-${label}`,
+        [],
+        ids.map((id) => ({ id, status: "checked", evidence: [`read ${id}`] })),
+      ),
+    );
+  declare();
+  edit(d, [A]);
+  assert.equal(begin(env, d, "range", ["--report", report]).rc, 0);
+  const first = finish(
+    "initial",
+    claims.map(({ id }) => id),
+  );
+  assert.equal(first.out, "APPROVED=1", first.err);
+  const t = snap(d);
+  edit(d, [B]);
+  claims[14].claim += " without retrying";
+  claims[15].negativeTest.expected = "rejected with a reason";
+  declare();
+
+  const b = begin(env, d, "since", ["--since", t, "--report", report]);
+  assert.equal(b.rc, 0, b.err);
+  const { items } = JSON.parse(readFileSync(b.out.match(/^ITEMS_FILE=(.*)$/m)![1], "utf8"));
+  assert.deepEqual(
+    items.map(({ id }: { id: string }) => id),
+    ["C15", "C16", "@review-declaration"],
+    "only the two edited claims and the changed declaration need review",
+  );
+  const incomplete = finish("no-declaration", ["C15", "C16"]);
+  assert.equal(incomplete.out, "APPROVED=0");
+  assert.match(incomplete.err, /not reviewed: the coverage declaration/);
+  assert.doesNotMatch(incomplete.err, /reported nothing for C\d+/);
+  const saved = record(name).repos[real(d)].receipt?.items as { id: string; carriedFrom?: string }[];
+  assert.deepEqual(
+    saved.filter((i) => i.carriedFrom).map((i) => i.id),
+    claims.slice(0, 14).map((i) => i.id),
+  );
+
+  const retry = begin(env, d, "since", ["--since", snap(d), "--report", report]);
+  assert.equal(retry.rc, 0, retry.err);
+  const retryPrompt = JSON.parse(readFileSync(retry.out.match(/^ITEMS_FILE=(.*)$/m)![1], "utf8"));
+  assert.deepEqual(retryPrompt.changedCoverage, [`coverage declaration ${report}`]);
+  assert.deepEqual(
+    retryPrompt.items.map(({ id }: { id: string }) => id),
+    ["@review-declaration"],
+  );
+  const complete = finish("declaration", ["@review-declaration"]);
+  assert.equal(complete.out, "APPROVED=1", complete.err);
 });
 
 test("an undeclared companion file whose folder cannot be read is not taken as deleted: it stays a gap", () => {
@@ -3159,7 +3708,7 @@ test("a writer may answer only under the user's recorded reviewer override, nami
 // code-review.ts writes a round's ideas (improvements nobody asked for) and its
 // notes (findings outside this build's change) beside the findings; neither
 // holds the build, each is printed for the report's § Not built, and a later
-// round keeps them. A receipt saved before 2026-11-22 called them deferred.
+// round keeps them. An older receipt called them deferred.
 test("ideas and notes never hold the build, are printed, and survive a clean round; a saved deferral is an idea", () => {
   const d = repo("ideas-notes");
   const env = owner("ideas-notes");
@@ -3192,12 +3741,228 @@ test("ideas and notes never hold the build, are printed, and survive a clean rou
   begin(env, d, "since", ["--since", t2]);
   const r2 = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("in2", []));
   assert.match(r2.out, /^APPROVED=1$/m, r2.err);
-  assert.match(r2.out, /^IDEA: \[idea\] \.agents\/skills\/demo\/a\.ts: show the count too$/m, "a later clean round keeps the idea");
+  assert.match(
+    r2.out,
+    /^IDEA: \[idea\] \.agents\/skills\/demo\/a\.ts: show the count too$/m,
+    "a later clean round keeps the idea",
+  );
   assert.match(r2.out, /^NOTED: \[must-fix\] other\/b\.ts:4: another project's bug$/m, "and the note");
 });
 
+// ── Closing rounds ──
+// A closing round's new bug its repairs did not cause is LATE: printed with its
+// id for the builder to fix with a test, kept across rounds, never holding.
+test("a closing round's late bugs are printed with their ids, kept, and never hold the build", () => {
+  const LATEBUG =
+    "[must-fix] .agents/skills/demo/a.ts:1: a rare zip layout is skipped — witness: __MACOSX/a.pdf → not read";
+  const d = repo("late");
+  const env = owner("late");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(begin(env, d, "range").rc, 0);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("lt0", [])).out, "APPROVED=1");
+  const t1 = snap(d);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 3;\n");
+  begin(env, d, "since", ["--since", t1]);
+  const f1 = join(TMP, "lt1.json");
+  writeFileSync(f1, JSON.stringify({ vendor: "grok/grok-4", findings: [], coverage: [], shown: [], late: [LATEBUG] }));
+  const r1 = run(env, "finish", "--repo", d, "--rc", "0", "--result", f1);
+  assert.match(r1.out, /^APPROVED=1$/m, `a late bug does not hold the build: ${r1.err}`);
+  const id = `F${createHash("sha256").update(LATEBUG.replace(/\s+/g, " ").trim()).digest("hex").slice(0, 6)}`;
+  assert.ok(r1.out.split("\n").includes(`LATE: ${id} ${LATEBUG}`), `printed with its id: ${r1.out}`);
+  const t2 = snap(d);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 4;\n");
+  begin(env, d, "since", ["--since", t2]);
+  const r2 = run(env, "finish", "--repo", d, "--rc", "0", "--result", result("lt2", []));
+  assert.match(r2.out, /^APPROVED=1$/m, r2.err);
+  assert.ok(r2.out.split("\n").includes(`LATE: ${id} ${LATEBUG}`), "a later round keeps it");
+});
+
+// ── The last fix, proven by tests ──
+// After the final review and every closing round, a fix no review is left to
+// read lands when a test passes on it and fails with the reviewed code put back.
+test("prove approves the last fix after closing rounds only on a test that fails without it", () => {
+  const BUG = "[must-fix] .agents/skills/demo/a.ts:1 REGRESSION: a gave 4 before these repairs and now gives 3";
+  const d = repo("prove");
+  const env = owner("prove");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(begin(env, d, "range").rc, 0);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pv0", [])).out, "APPROVED=1");
+  const t1 = snap(d);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 3;\n");
+  begin(env, d, "since", ["--since", t1]);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pv1", [BUG])).out, "APPROVED=0");
+  // A fix elsewhere does not prove the finding at a.ts, whatever its test says.
+  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 2;\n");
+  // The repair of the last closing round's finding, with its test.
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 4;\n");
+  writeFileSync(join(d, ".agents/skills/demo/a.test.ts"), "// reads a.ts\n");
+  const proves = `grep -q "a = 4" .agents/skills/demo/a.ts`;
+  const prove = (...tests: string[]): R => run(env, "prove", "--repo", d, ...tests.flatMap((t) => ["--test", t]));
+
+  const early = prove(`${fid(BUG)}=${proves}`);
+  assert.equal(early.rc, 1, "refused before the final review");
+  assert.match(early.err, /after the final review/);
+  const dir = join(TMP, "rounds-prove");
+  const counter = readdirSync(dir).find((n) => !n.includes(".")) as string;
+  writeFileSync(join(dir, `${counter}.final`), "2026-11-27T00:00:00Z\n");
+  writeFileSync(join(dir, `${counter}.closing`), "3\n");
+
+  const none = prove("Fabcdef=true");
+  assert.equal(none.rc, 1);
+  assert.match(none.err, new RegExp(`no test names ${fid(BUG)}`));
+  const weak = prove(`${fid(BUG)}=true`);
+  assert.equal(weak.rc, 1, "a test that passes on the reviewed code proves nothing");
+  assert.match(weak.err, /does not fail on the reviewed code/);
+  assert.equal(
+    readFileSync(join(d, ".agents/skills/demo/a.ts"), "utf8"),
+    "export const a = 4;\n",
+    "the fix is restored",
+  );
+  const red = prove(`${fid(BUG)}=false`);
+  assert.equal(red.rc, 1, "a test that fails on the fix proves nothing");
+  assert.match(red.err, /does not pass on the fixed code/);
+  const writes = prove(`${fid(BUG)}=printf 'export const a = 9\\n' > .agents/skills/demo/a.ts; exit 1`);
+  assert.equal(writes.rc, 1, writes.out);
+  const kept = "refs/workbench/prove-backup";
+  assert.equal(git(d, "show", `${kept}:.agents/skills/demo/a.ts`), "export const a = 4;", "a test cannot erase the fix");
+  assert.equal(readFileSync(join(d, ".agents/skills/demo/a.ts"), "utf8"), "export const a = 9\n", "what it wrote is left");
+  git(d, "update-ref", "-d", kept);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 4;\n");
+  const obstructed = prove(`${fid(BUG)}=mv .agents/skills .agents/saved-skills && ln -s absent .agents/skills; exit 1`);
+  assert.equal(obstructed.rc, 1, obstructed.out);
+  assert.match(obstructed.err, /backup is kept in refs\/workbench\/prove-backup/);
+  assert.equal(git(d, "show", "refs/workbench/prove-backup:.agents/skills/demo/a.ts"), "export const a = 4;");
+  rmSync(join(d, ".agents/skills"));
+  renameSync(join(d, ".agents/saved-skills"), join(d, ".agents/skills"));
+
+  // A proof interrupted with the reviewed code put back is undone by the next.
+  // The interruption is real: the test kills prove once the reviewed code is back.
+  prove(`${fid(BUG)}=if grep -q "a = 3" .agents/skills/demo/a.ts; then kill -9 $PPID; fi; true`);
+  assert.equal(
+    readFileSync(join(d, ".agents/skills/demo/a.ts"), "utf8"),
+    "export const a = 3;\n",
+    "the kill left it swapped",
+  );
+  const resumed = prove(`${fid(BUG)}=false`);
+  assert.match(resumed.err, /restored the fixed code an interrupted proof had left out/);
+  assert.equal(readFileSync(join(d, ".agents/skills/demo/a.ts"), "utf8"), "export const a = 4;\n", "the fix is back");
+  // The fix must touch the file its finding names.
+  const elsewhere = run(env, "prove", "--repo", d, "--test", `${fid(BUG)}=${proves}`);
+  assert.equal(elsewhere.rc, 0, elsewhere.err);
+  const ok = elsewhere;
+  assert.equal(ok.rc, 0, ok.err);
+  assert.match(ok.out, /^APPROVED=1$/m);
+  assert.match(ok.out, new RegExp(`^PROVEN: ${fid(BUG)} — fails on the reviewed code, passes now`, "m"));
+  assert.match(ok.out, /^UNREVIEWED: \.agents\/skills\/demo\/a\.ts$/m);
+  assert.doesNotMatch(ok.out, /UNREVIEWED: \.agents\/skills\/demo\/a\.test\.ts/, "a test file is not unreviewed code");
+  assert.equal(
+    readFileSync(join(d, ".agents/skills/demo/a.ts"), "utf8"),
+    "export const a = 4;\n",
+    "the fix is restored",
+  );
+  assert.equal(run(env, "check", "--owner", "prove", d).rc, 0, "the close accepts the proven receipt");
+  writeFileSync(join(d, ".agents/skills/demo/b.ts"), "export const b = 9;\n");
+  assert.equal(run(env, "check", "--owner", "prove", d).rc, 1, "an edit after the proof is unreviewed again");
+});
+
+test("prove reads the last completed round past a refused one, and needs the fix in the finding's file", () => {
+  const BUG = "[must-fix] .agents/skills/demo/b.ts:1 REGRESSION: b gave 1 before these repairs and now gives 0";
+  const d = repo("prove-refused");
+  const env = owner("prove-refused");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(begin(env, d, "range").rc, 0);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pr0", [])).out, "APPROVED=1");
+  const t1 = snap(d);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 3;\n");
+  begin(env, d, "since", ["--since", t1]);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pr1", [BUG])).out, "APPROVED=0");
+  const dir = join(TMP, "rounds-prove-refused");
+  const counter = readdirSync(dir).find((n) => !n.includes(".")) as string;
+  writeFileSync(join(dir, `${counter}.final`), "2026-11-27T00:00:00Z\n");
+  writeFileSync(join(dir, `${counter}.closing`), "3\n");
+  // A fourth closing round is refused after begin: its attempt stays incomplete.
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 4;\n");
+  begin(env, d, "since", ["--since", snap(d)]);
+  const r = run(env, "prove", "--repo", d, "--test", `${fid(BUG)}=grep -q "a = 4" .agents/skills/demo/a.ts`);
+  assert.equal(r.rc, 1);
+  assert.doesNotMatch(r.err, /no completed review/, "the completed round before the refused one is read");
+  assert.match(r.err, /does not change the file the finding names \(\.agents\/skills\/demo\/b\.ts\)/);
+});
+
+test("prove accepts a caller's regression fixed in the changed file it says caused it", () => {
+  const BUG =
+    "[must-fix] .agents/skills/demo/b.ts:1 REGRESSION: b gave 1 before these repairs and now gives 0, caused by .agents/skills/demo/a.ts:1";
+  const d = repo("prove-caller");
+  const env = owner("prove-caller");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(begin(env, d, "range").rc, 0);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pc0", [])).out, "APPROVED=1");
+  const t1 = snap(d);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 3;\n");
+  begin(env, d, "since", ["--since", t1]);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pc1", [BUG])).out, "APPROVED=0");
+  const dir = join(TMP, "rounds-prove-caller");
+  const counter = readdirSync(dir).find((n) => !n.includes(".")) as string;
+  writeFileSync(join(dir, `${counter}.final`), "2026-11-27T00:00:00Z\n");
+  writeFileSync(join(dir, `${counter}.closing`), "3\n");
+  // The break shows in b.ts, which nobody edited; the repair is in a.ts, which caused it.
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 4;\n");
+  const r = run(env, "prove", "--repo", d, "--test", `${fid(BUG)}=grep -q "a = 4" .agents/skills/demo/a.ts`);
+  assert.doesNotMatch(r.err, /does not change the file the finding names/, "a fix in the causing file was refused");
+  assert.equal(r.rc, 0, r.err);
+  assert.match(r.out, new RegExp(`^PROVEN: ${fid(BUG)} — fails on the reviewed code, passes now`, "m"));
+});
+
+// Merging the trunk brings in another session's landed file, which the proof
+// must not refuse as more than the fix.
+test("prove leaves a file a trunk merge brought in alone, and calls only the fix unreviewed", () => {
+  const BUG = "[must-fix] .agents/skills/demo/a.ts:1 REGRESSION: a gave 4 before these repairs and now gives 3";
+  const origin = join(TMP, "prove-merge-origin.git");
+  spawnSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  const d = repo("prove-merge");
+  git(d, "remote", "add", "origin", origin);
+  git(d, "push", "-q", "origin", "main");
+  git(d, "fetch", "-q", "origin");
+  git(d, "checkout", "-qb", "build");
+  const env = owner("prove-merge");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
+  assert.equal(begin(env, d, "range").rc, 0);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pm0", [])).out, "APPROVED=1");
+  const t1 = snap(d);
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 3;\n");
+  begin(env, d, "since", ["--since", t1]);
+  assert.equal(run(env, "finish", "--repo", d, "--rc", "0", "--result", result("pm1", [BUG])).out, "APPROVED=0");
+  const dir = join(TMP, "rounds-prove-merge");
+  const counter = readdirSync(dir).find((n) => !n.includes(".")) as string;
+  writeFileSync(join(dir, `${counter}.final`), "2026-11-27T00:00:00Z\n");
+  writeFileSync(join(dir, `${counter}.closing`), "3\n");
+  // Another session lands b.ts on the trunk; the build merges it in.
+  const other = join(TMP, "prove-merge-other");
+  spawnSync("git", ["clone", "-q", origin, other]);
+  git(other, "config", "user.email", "o@o");
+  git(other, "config", "user.name", "o");
+  writeFileSync(join(other, ".agents/skills/demo/b.ts"), "export const b = 7;\n");
+  git(other, "commit", "-qam", "other session");
+  git(other, "push", "-q", "origin", "HEAD:main");
+  git(d, "fetch", "-q", "origin");
+  git(d, "merge", "-q", "--no-edit", "origin/main");
+  writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 4;\n");
+  // The red run leaves b.ts as merged; a test that needs the old b.ts would pass there.
+  const cmd = `grep -q "a = 4" .agents/skills/demo/a.ts && grep -q "b = 7" .agents/skills/demo/b.ts`;
+  const r = run(env, "prove", "--repo", d, "--test", `${fid(BUG)}=${cmd}`);
+  assert.equal(r.rc, 0, r.err);
+  assert.match(r.out, /^UNREVIEWED: \.agents\/skills\/demo\/a\.ts$/m);
+  assert.doesNotMatch(
+    r.out,
+    /UNREVIEWED: \.agents\/skills\/demo\/b\.ts/,
+    "the merged file is not this build's unreviewed code",
+  );
+  assert.match(r.out, /^MERGED: \.agents\/skills\/demo\/b\.ts — landed on the trunk by another session$/m);
+});
+
 test("a follow-up's verdicts decide: none keeps a blocker open, disproved closes it with its evidence, open twice is STILL OPEN", () => {
-  const BUG = "[must-fix] .agents/skills/demo/a.ts:1: reads the bathroom digit as bedrooms — witness: 2 bd 1 ba → 1 bedroom";
+  const BUG =
+    "[must-fix] .agents/skills/demo/a.ts:1: reads the bathroom digit as bedrooms — witness: 2 bd 1 ba → 1 bedroom";
   const d = repo("verdicts");
   const env = owner("verdicts");
   writeFileSync(join(d, ".agents/skills/demo/a.ts"), "export const a = 2;\n");
@@ -3212,12 +3977,301 @@ test("a follow-up's verdicts decide: none keeps a blocker open, disproved closes
   const none = step("vd1", null, 3);
   assert.equal(none.out, "APPROVED=0", "shown with no verdict, it stays open: an omission is not a judgment");
   const open1 = step("vd2", "open", 4);
-  assert.equal(open1.out, "APPROVED=0", "judged open, it stays open");
+  assert.match(open1.out, /^APPROVED=0$/m, "judged open, it stays open");
   assert.doesNotMatch(open1.out, /STILL OPEN/, "once is a repair that missed");
+  assert.match(
+    open1.out,
+    new RegExp(`^OPEN: ${fid(BUG)} — the reviewer: read the repair$`, "m"),
+    "the build sees why it stays open",
+  );
   const open2 = step("vd3", "open", 5);
   assert.match(open2.out, new RegExp(`^STILL OPEN: ${fid(BUG)} `, "m"), "twice in a row: change the approach");
   assert.match(open2.out, /change the approach/);
   const gone = step("vd4", "disproved", 6);
   assert.match(gone.out, /^APPROVED=1$/m, gone.err);
   assert.match(gone.out, new RegExp(`^DISPROVED: ${fid(BUG)} .*reads the bathroom digit.* — read the repair$`, "m"));
+});
+
+// ── A finding is read as the changed file it names ──
+// A reviewer may cite `evidence/line-lengths.ts` for a changed file deep under
+// projects/; noted as another session's, the finding would be lost while the
+// receipt said approved. The rows below are the supported spellings.
+const T = "/w/trees";
+const CC = `${T}/mcp-tickets.example.tech-1db4f373/2171`;
+const other = (root: string, files: string[], shared = ""): OtherRepo => ({
+  root,
+  names: [...root.split("/").slice(-2), ...(shared ? [shared] : [])],
+  files,
+});
+const ctx = (change: string[], o: Partial<ResolveContext> = {}): ResolveContext => ({
+  change: new Set(change),
+  repo: `${T}/workbench/t3code-1`,
+  names: ["workbench", "t3code-1"],
+  repos: [],
+  unread: [],
+  exists: () => false,
+  ...o,
+});
+/** What becomes of <line>: held as this text, or noted. */
+function fate(line: string, c: ResolveContext): { held?: string; noted?: string } {
+  const r = sortFindings([resolveFinding(line, c)], c.change && buildChange(c.change, c.repos), []);
+  return { ...(r.kept[0] ? { held: r.kept[0] } : {}), ...(r.noted[0] ? { noted: r.noted[0] } : {}) };
+}
+const DEEP = "projects/x/specs/002-y/evidence/line-lengths.ts";
+const SAID = " the page is left out — witness: a → b";
+
+test("a full path is held as written, by itself or beside another changed file", () => {
+  const l = `[must-fix] .agents/skills/demo/f.ts:8:${SAID}`;
+  assert.deepEqual(fate(l, ctx([".agents/skills/demo/f.ts", "a/skills/demo/f.ts"])), { held: l });
+});
+
+test("a ./ path is held with its full path", () => {
+  assert.deepEqual(fate(`[must-fix] ./skills/demo/f.ts:8:${SAID}`, ctx([".agents/skills/demo/f.ts"])), {
+    held: `[must-fix] .agents/skills/demo/f.ts:8:${SAID}`,
+  });
+});
+
+test("the ending of one changed path, a bare name included, is held with the full path", () => {
+  assert.deepEqual(fate(`[must-fix] evidence/line-lengths.ts:134:${SAID}`, ctx([DEEP])), {
+    held: `[must-fix] ${DEEP}:134:${SAID}`,
+  });
+  assert.deepEqual(fate(`[should-fix] store.ts:680-2:${SAID}`, ctx(["apps/f/src/lib/store.ts", "apps/f/x.ts"])), {
+    held: `[should-fix] apps/f/src/lib/store.ts:680-2:${SAID}`,
+  });
+});
+
+test("a backticked location keeps its backticks, a markdown link becomes its text, a name with a space is quoted", () => {
+  const c = ctx([DEEP, "docs/my notes/plan b.md"]);
+  assert.deepEqual(fate(`[must-fix] \`line-lengths.ts:9\`${SAID}`, c), { held: `[must-fix] \`${DEEP}:9\`${SAID}` });
+  assert.deepEqual(fate(`[must-fix] [line-lengths.ts:9](/abs/line-lengths.ts:9):${SAID}`, c), {
+    held: `[must-fix] ${DEEP}:9:${SAID}`,
+  });
+  assert.deepEqual(fate(`[must-fix] \`plan b.md:3\`:${SAID}`, c), {
+    held: `[must-fix] \`docs/my notes/plan b.md:3\`:${SAID}`,
+  });
+  assert.deepEqual(fate(`[must-fix] x.md:3:${SAID}`, ctx(["my notes/x.md"])), {
+    held: `[must-fix] \`my notes/x.md:3\`:${SAID}`,
+  });
+});
+
+test("a path that fits several changed files is held and names each, and no trunk line is credited for it", () => {
+  const c = ctx(["apps/a/src/index.ts", "apps/b/src/index.ts", "apps/b/src/xindex.ts"]);
+  const l = `[must-fix] src/index.ts:9:${SAID}`;
+  const held = `${l} — the path fits several changed files: caused by apps/a/src/index.ts:9, caused by apps/b/src/index.ts:9`;
+  assert.deepEqual(fate(l, c), { held });
+  assert.equal(resolveFinding(held, c), held, "read twice, it is unchanged");
+  const trunk = new Map([["src/index.ts", new Map([[9, 'abcdef123456 "landed"']])]]);
+  assert.deepEqual(sortFindings([held], c.change, [], trunk).noted, []);
+  // A cause already named in full is not named twice.
+  const one = resolveFinding(`${l}, caused by apps/a/src/index.ts:2`, c);
+  assert.equal(one.split("caused by apps/a/src/index.ts").length, 2, one);
+  assert.match(one, /caused by apps\/b\/src\/index\.ts:9$/);
+});
+
+test("an ending is whole folders and names, and a longer path than the changed one is not one", () => {
+  const l = `[must-fix] demo/f.ts:8:${SAID}`;
+  assert.deepEqual(fate(l, ctx([".agents/skills/xdemo/f.ts"])), { noted: l });
+  const readme = `[must-fix] apps/x/README.md:3:${SAID}`;
+  assert.deepEqual(fate(readme, ctx(["README.md"], { exists: () => true })), { noted: readme });
+});
+
+test("a short path that is also an untouched file's exact path is held", () => {
+  assert.deepEqual(fate(`[must-fix] README.md:21:${SAID}`, ctx(["projects/h/README.md"], { exists: () => true })), {
+    held: `[must-fix] projects/h/README.md:21:${SAID}`,
+  });
+});
+
+test("an untouched file is held for a changed cause, by its short path too, and noted without one", () => {
+  const c = ctx([".agents/skills/demo/lib/retry.ts"], { exists: (p) => p === "src/caller.ts" });
+  assert.deepEqual(fate("[must-fix] src/caller.ts:5: double-sends — witness: a → b — caused by lib/retry.ts:2", c), {
+    held: "[must-fix] src/caller.ts:5: double-sends — witness: a → b — caused by .agents/skills/demo/lib/retry.ts:2",
+  });
+  assert.deepEqual(fate("[must-fix] src/caller.ts:5: double-sends, caused by `retry.ts`, caused by retry.ts:7.", c), {
+    held: "[must-fix] src/caller.ts:5: double-sends, caused by `.agents/skills/demo/lib/retry.ts`, caused by .agents/skills/demo/lib/retry.ts:7.",
+  });
+  const none = `[must-fix] src/untouched.ts:10:${SAID} — caused by src/also.ts:3`;
+  assert.deepEqual(fate(none, c), { noted: none });
+});
+
+test("a declared companion's file is held by its own path or its absolute one", () => {
+  const wb = `${T}/workbench/t3code-9`;
+  const f = "apps/intake/pipeline/src/lib/enquiry.ts";
+  const c = ctx([`${wb}::${f}`], { repo: `${T}/sales-a95/9`, names: ["sales-a95", "9"] });
+  const held = `[must-fix] ${wb}::${f}:1250:${SAID}`;
+  for (const cited of [f, `${wb}/${f}`, `${wb}::${f}`, `workbench/${f}`])
+    assert.deepEqual(fate(`[must-fix] ${cited}:1250:${SAID}`, c), { held }, cited);
+});
+
+test("another repo of the build is read by its name, an absolute path, or its own path alone", () => {
+  const nova = `${T}/crowded/wt-nova`;
+  const c = ctx(["lib/own.ts"], {
+    repos: [
+      other(CC, ["src/tools.ts", "tests/e2e/run.ts"], "mcp-tickets.example.tech"),
+      other(nova, ["src/styles/global.css"]),
+    ],
+  });
+  for (const [cited, want] of [
+    ["mcp-tickets.example.tech/src/tools.ts:146", `${CC}::src/tools.ts:146`],
+    ["mcp-tickets/src/tools.ts:931", `${CC}::src/tools.ts:931`],
+    ["mcp-tickets.example.tech::tests/e2e/run.ts:168", `${CC}::tests/e2e/run.ts:168`],
+    ["wt-nova/src/styles/global.css:402", `${nova}::src/styles/global.css:402`],
+    [`${CC}/src/tools.ts:80`, `${CC}::src/tools.ts:80`],
+    ["src/tools.ts:297", `${CC}::src/tools.ts:297`],
+    ["workbench/lib/own.ts:3", "lib/own.ts:3"],
+  ])
+    assert.deepEqual(fate(`[must-fix] ${cited}:${SAID}`, c), { held: `[must-fix] ${want}:${SAID}` }, cited);
+  for (const cited of ["mcp-tickets/src/untouched.ts:9", `${CC}/src/untouched.ts:9`, "/elsewhere/src/tools.ts:9"])
+    assert.deepEqual(fate(`[must-fix] ${cited}:${SAID}`, c), { noted: `[must-fix] ${cited}:${SAID}` }, cited);
+  // A cause may name the repo and no line, bare, quoted or at the end of a sentence.
+  const by = (cause: string): string => `[must-fix] .agents/skills/demo/caller.ts:5:${SAID}, caused by ${cause}`;
+  for (const [cause, want] of [
+    ["mcp-tickets::src/tools.ts", `${CC}::src/tools.ts:1`],
+    ["`mcp-tickets.example.tech::src/tools.ts`.", `\`${CC}::src/tools.ts:1\`.`],
+    ["(mcp-tickets::src/tools.ts)", `(${CC}::src/tools.ts:1)`],
+  ] as const)
+    assert.deepEqual(fate(by(cause), c), { held: by(want) }, cause);
+  for (const prose of ["std::vector", "the retry", "Makefile"])
+    assert.deepEqual(fate(by(prose), c), { noted: by(prose) }, "names no changed file");
+  // An extensionless changed file is named by its bare name too.
+  const make = ctx(["Makefile"], {
+    repos: [other(CC, ["Dockerfile", "src/my file.ts", "app/(shop)/page.tsx"], "mcp-tickets.example.tech")],
+  });
+  for (const [cause, want] of [
+    ["`mcp-tickets::src/my file.ts`", `\`${CC}::src/my file.ts:1\``],
+    ["(mcp-tickets::app/(shop)/page.tsx).", `(${CC}::app/(shop)/page.tsx:1).`],
+    ["[mcp-tickets::Dockerfile](/x/Dockerfile)", `${CC}::Dockerfile:1`],
+    ["mcp-tickets::Dockerfile", `${CC}::Dockerfile:1`],
+    ["`mcp-tickets/Dockerfile`", `\`${CC}::Dockerfile:1\``],
+    ["Dockerfile.", `${CC}::Dockerfile:1.`],
+    ["`Makefile`", "`Makefile:1`"],
+  ] as const)
+    assert.deepEqual(fate(by(cause), make), { held: by(want) }, cause);
+});
+
+test("a first folder that only looks like a repo's name does not hide a changed file of that ending", () => {
+  const c = ctx(["apps/mcp/run.ts"], { repos: [other(`${T}/mcp-docs-99/1`, ["src/x.ts"])] });
+  assert.deepEqual(fate(`[must-fix] mcp/run.ts:4:${SAID}`, c), { held: `[must-fix] apps/mcp/run.ts:4:${SAID}` });
+});
+
+test("seven repos with the same changed file: a name picks one, a cut name or none names each it fits", () => {
+  const run = "tests/e2e/run.ts";
+  const roots = ["tickets", "billing", "handbook", "docs", "metrics", "devices", "ledger"].map(
+    (n) => `${T}/mcp-${n}-1a/7`,
+  );
+  const c = ctx([".agents/skills/demo/f.ts"], { repos: roots.map((r) => other(r, [run])) });
+  assert.deepEqual(fate(`[must-fix] mcp-docs/${run}:1:${SAID}`, c), {
+    held: `[must-fix] ${roots[3]}::${run}:1:${SAID}`,
+  });
+  for (const cited of [run, `mcp/${run}`]) {
+    const { held = "" } = fate(`[must-fix] ${cited}:1:${SAID}`, c);
+    for (const r of roots)
+      assert.ok(held.includes(`caused by ${r}::${run}:1`), `${cited}: ${r} is missing from ${held}`);
+  }
+});
+
+test("a path that ends a changed file here and one in the other repo names both, each with a line", () => {
+  const c = ctx(["projects/h/README.md"], { repos: [other(CC, ["README.md"])], exists: () => true });
+  const l = `[must-fix] README.md:21:${SAID}`;
+  const several = " — the path fits several changed files: ";
+  assert.deepEqual(fate(l, c), {
+    held: `${l}${several}caused by ${CC}::README.md:21, caused by projects/h/README.md:21`,
+  });
+  assert.deepEqual(fate(l, ctx([".agents/skills/demo/f.ts"], { repos: c.repos, exists: () => true })), {
+    held: `[must-fix] ${CC}::README.md:21:${SAID}`,
+  });
+  // An untouched file here whose cause, written with no line, is in the other repo.
+  assert.deepEqual(
+    fate(
+      "[must-fix] .agents/skills/demo/g.ts:2: wrong — caused by src/tools.ts",
+      ctx(["a.ts"], { repos: [other(CC, ["src/tools.ts"])] }),
+    ),
+    {
+      held: `[must-fix] .agents/skills/demo/g.ts:2: wrong — caused by ${CC}::src/tools.ts:1`,
+    },
+  );
+});
+
+test("while part of the build cannot be read, a finding that fits nothing is kept open and says why", () => {
+  const c = ctx([".agents/skills/demo/f.ts"], { unread: ["the change in /w/x could not be read (git failed:\n no repo)"] });
+  const l = `[must-fix] src/untouched.ts:10:${SAID}`;
+  const held = `${l} — kept open: the change in /w/x could not be read (git failed: no repo)`;
+  assert.deepEqual(fate(l, c), { held });
+  assert.equal(resolveFinding(held, c), held, "read twice, it is unchanged");
+  const own = `[must-fix] f.ts:1:${SAID}`;
+  assert.deepEqual(fate(own, c), { held: `[must-fix] .agents/skills/demo/f.ts:1:${SAID}` });
+});
+
+test("what is not a located must-fix or should-fix is left as it is", () => {
+  const c = ctx([DEEP], { unread: ["the ledger could not be read (EISDIR)"] });
+  for (const l of [
+    "[must-fix] something is off",
+    "[must-fix] line-lengths.ts is wrong",
+    "[nit] line-lengths.ts:3: a name",
+    "[idea] line-lengths.ts:3: show the count",
+    "",
+  ])
+    assert.equal(resolveFinding(l, c), l);
+  const l = `[must-fix] line-lengths.ts:9:${SAID}`;
+  assert.equal(resolveFinding(l, { ...c, change: null }), l, "with no change list nothing is resolved");
+  assert.deepEqual(fate(l, ctx([])), { noted: l }, "an empty change holds nothing");
+  // An idea about sending is held as a should-fix, so its path is read too.
+  assert.match(
+    fate("[idea] line-lengths.ts:3: resend the email", c).held ?? "",
+    new RegExp(`^\\[should-fix\\] ${DEEP}:3: resend`),
+  );
+});
+
+// Citations of a build's own files, each against the changed paths that share
+// its file name.
+test("a citation of a build's own file is never set aside", () => {
+  const p = "projects/a/2026-01-01_site/specs";
+  const wb = `${T}/workbench/t3code-9`;
+  const wt = (n: string): string => `${T}/crowded/wt-${n}`;
+  const css = ["src/styles/global.css", ...["alto", "nova", "it"].map((n) => `${wt(n)}::src/styles/global.css`)];
+  const own: [string, string[]][] = [
+    ["evidence/line-lengths.ts", [`${p}/002-l/evidence/line-lengths.ts`]],
+    ["evidence/line-lengths.test.ts", [`${p}/002-l/evidence/line-lengths.test.ts`]],
+    ["marker-probe.ts", [`${p}/023-b/evidence/marker-probe.ts`]],
+    ["measure-header.ts", [`${p}/021-h/evidence/measure-header.ts`]],
+    ["research.md", ["projects/h/2026-12-02_fit/research.md"]],
+    ["probe.ts", [`${p}/003-t/probe.ts`]],
+    ["store.ts", ["apps/f/scanner/src/lib/store.ts"]],
+    ["card.ts", ["apps/f/scanner/src/lib/card.ts"]],
+    ["gather.ts", ["apps/f/scanner/scripts/gather.ts"]],
+    ["evidence/board-seed.test.ts", [`${p}/001-s/evidence/board-seed.test.ts`]],
+    ["evidence/board-walk.ts", [`${p}/001-s/evidence/board-walk.ts`]],
+    ["evidence/board-seed.ts", [`${p}/076-p/evidence/board-seed.ts`]],
+    ["live-check.ts", [`${p}/002-t/live-check.ts`]],
+    ["layout.ts", ["apps/h/display/src/layout.ts"]],
+    ["copy-parity.ts", [`${p}/056-c/copy-parity.ts`]],
+    ["copy-parity.test.ts", [`${p}/056-c/copy-parity.test.ts`]],
+    // A product's review citing the build's Workbench files by their own paths.
+    [`${p}/009-p/evidence/walk.ts.txt`, [`${wb}::${p}/009-p/evidence/walk.ts.txt`]],
+    ["apps/l/pipeline/src/lib/enquiry.ts", [`${wb}::apps/l/pipeline/src/lib/enquiry.ts`]],
+    [`${p}/068-n/evidence/sweep.mjs.txt`, [`${wb}::${p}/068-n/evidence/sweep.mjs.txt`]],
+    ["specs/072-t/evidence/cards.ts.txt", [`${wb}::${p}/072-t/evidence/cards.ts.txt`]],
+    ["evidence/round5-red.log", [`${wb}::${p}/056-c/evidence/round5-red.log`]],
+    ["tests/e2e/run.ts", [`${CC}::tests/e2e/run.ts`]],
+    // The cited path is longer than the changed one.
+    [`${CC}/tests/e2e/run.ts`, [`${CC}::tests/e2e/run.ts`]],
+    ["mcp-tickets.example.tech::tests/e2e/run.ts", [`${CC}::tests/e2e/run.ts`]],
+    ["wt-it/src/styles/global.css", css],
+    ["wt-alto/src/styles/global.css", css],
+    ["wt-nova/src/styles/global.css", css],
+  ];
+  const set = own.filter(([cited, change]) => fate(`[must-fix] ${cited}:9:${SAID}`, ctx(change)).held === undefined);
+  assert.deepEqual(set, []);
+  // Each names one file, and the one it was about.
+  for (const [cited, change] of own) {
+    const { held = "" } = fate(`[must-fix] ${cited}:9:${SAID}`, ctx(change));
+    const want = change.length === 1 ? change[0] : `${wt(cited.split("/")[0]?.slice(3) ?? "")}::src/styles/global.css`;
+    assert.equal(held, `[must-fix] ${want}:9:${SAID}`, cited);
+  }
+});
+
+test("in a closing round a regression kept open because part of the build could not be read holds", () => {
+  const why = " — kept open: the change in /w/b could not be read (gone)";
+  const broke = `[must-fix] src/tools.ts:1: REGRESSION: lost — witness: 1 → 0${why}`;
+  const other2 = `[must-fix] src/tools.ts:1: lost — witness: 1 → 0${why}`;
+  assert.deepEqual(closingFindings([broke, other2], new Set(["a.ts"]), []), { held: [broke], late: [other2] });
 });

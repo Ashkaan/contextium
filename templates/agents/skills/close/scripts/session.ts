@@ -63,6 +63,7 @@ import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 import { currentThread, loadSqlite, mainTables, t3Database } from "./t3-db.ts";
 import { isFile } from "./trunk.ts";
+import { isInstant } from "../../../packages/calendar-day/calendar-day.ts";
 
 export const PAGE_CHARS = 24_000;
 const TARGET_CHARS = 240;
@@ -204,7 +205,7 @@ function blocks(list: Item[]): string[] {
   let lastDay = "";
   for (const item of list) {
     const at = new Date(item.at);
-    const valid = !Number.isNaN(at.getTime());
+    const valid = isInstant(item.at);
     const d = valid ? day.format(at) : "";
     const header = d !== "" && d !== lastDay ? `═══ ${d} ═══\n` : "";
     if (d !== "") lastDay = d;

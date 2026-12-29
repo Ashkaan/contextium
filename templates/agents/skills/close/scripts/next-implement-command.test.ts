@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const GEN = join(dirname(fileURLToPath(import.meta.url)), "next-implement-command.ts");
 const TMP = mkdtempSync(join(tmpdir(), "next-implement-command-test-"));
@@ -29,7 +30,7 @@ function gen(d: string, env: Record<string, string> = {}): string {
   const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", GEN, d], {
     encoding: "utf8",
     env: { ...ENV, ...env },
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return r.stdout.replace(/\n+$/, "");
 }
@@ -150,6 +151,22 @@ test("rm-row-needs-planning", () => {
   const d = mkproj("2026-09-02_rm-plan", "active");
   mkroadmap(d, "| R1 | a | i | s | — | planned | — |");
   assert.equal(gen(d), "/project rm-plan");
+});
+
+
+// A reworded row whose build already reported carries an open question: planned again.
+test("rm-reworded-complete-spec-needs-planning", () => {
+  const d = mkproj("2026-09-02_rm-reworded", "active");
+  mkroadmap(
+    d,
+    "| R1 | a | i | s | — | in-progress | `specs/001-a/` |",
+    "| R2 | b | i | s | — | planned | `specs/002-b/` |",
+  );
+  spec(d, "001-a");
+  spec(d, "002-b");
+  writeFileSync(join(d, "specs/001-a/spec.md"), "# spec\n\n[NEEDS CLARIFICATION: R1 was reworded after its build.]\n");
+  writeFileSync(join(d, "specs/001-a/report.md"), "---\nspec: 001-a\nspec-status: complete\n---\n");
+  assert.equal(gen(d), "/implement rm-reworded r2\n/project rm-reworded");
 });
 
 // A manual row has no command: it is named, and never sends the close to /project.

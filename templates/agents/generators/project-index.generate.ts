@@ -20,6 +20,7 @@
 //   ... --compact --projects-dir DIR                                            # the same, from another projects/ tree
 //   ... --json [--projects-dir DIR]                                             # Active, Blocked and Monitoring rows as JSON, in index order
 
+import { exit, runToExit } from "../packages/cli-exit/cli-exit.ts";
 import { readdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
@@ -29,6 +30,7 @@ import process from "node:process";
 import { parseFrontmatter } from "./parse_frontmatter.ts";
 import { oneLineCell } from "./table_cell.ts";
 import { validateOutcome } from "./validate_outcome.ts";
+import type { summarizeRows } from "../skills/close/scripts/roadmap.ts";
 
 // ── Types (relocated from the retired project-index re-parser library) ──────
 
@@ -201,7 +203,7 @@ function discoverProjects(projectsDir: string): DiscoveryResult {
       .map((d) => d.name);
   } catch {
     console.error(`Error: cannot read ${projectsDir}`);
-    process.exit(1);
+    exit(1);
   }
 
   for (const domain of domains) {
@@ -446,9 +448,9 @@ export function buildReadme(projects: ProjectMeta[]): string {
     buildLegend(),
     `\n### ${STATUS_TO_SECTION.active} — in motion; work top-down by priority\n`,
     buildTable(active, { header: "Next Steps", field: "next" }),
-    `\n### ${STATUS_TO_SECTION.blocked} — external dependency; not actionable until it clears\n`,
+    `\n### ${STATUS_TO_SECTION.blocked} — work left; waits on someone, another project or a date\n`,
     buildTable(blocked, { header: "Blocked On", field: "blocked-on" }),
-    `\n### ${STATUS_TO_SECTION.monitor} — shipped; observation window; not actionable unless a signal fires\n`,
+    `\n### ${STATUS_TO_SECTION.monitor} — only verification left; not actionable unless a check fails\n`,
     buildTable(monitoring, { header: "Monitoring Until", field: "monitoring-until" }),
     `\n**Completed projects:** ${completedCount}`,
     "",
@@ -461,7 +463,7 @@ export function buildReadme(projects: ProjectMeta[]): string {
 
 // This stdout IS the /project reply — step-0.5-render-index pastes it verbatim.
 // So the shape is fixed here rather than left to the model to compose per call:
-// Active, Blocked and Monitoring all render as tables. The latter two used to
+// Active, Blocked and Monitoring all render as tables. Blocked and Monitoring used to
 // be one glyph-grouped roster line each; that became unreadable once those
 // buckets held dozens of projects. Status words are dropped — the section
 // heading already carries status.
@@ -493,13 +495,19 @@ function compactDesc(p: IndexedProject): string {
   return oneLineCell(p.description);
 }
 
-function compactTable(rows: IndexedProject[]): string[] {
+type CompactProject = IndexedProject & { progress?: ReturnType<typeof summarizeRows> };
+
+function compactTable(rows: CompactProject[]): string[] {
   if (rows.length === 0) return ["(none)", ""];
   return [
     "",
-    "| | Project | One-line |",
-    "|---|---|---|",
-    ...rows.map((p) => `|${priorityGlyph(p.priority)}| \`${oneLineCell(p.project)}\` | ${compactDesc(p)} |`),
+    "| | Project | One-line | Open rows | Next check |",
+    "|---|---|---|---:|---|",
+    ...rows.map((p) => {
+      const count = p.progress?.outstanding ?? "—";
+      const date = p.progress?.nextCheck || "—";
+      return `|${priorityGlyph(p.priority)}| \`${oneLineCell(p.project)}\` | ${compactDesc(p)} | ${count} | ${date} |`;
+    }),
     "",
   ];
 }
@@ -510,14 +518,23 @@ function compactHeading(label: string, count: number): string {
   return `**${label} — ${count}**`;
 }
 
-export function buildCompact(data: ProjectsIndexData): string {
+export async function buildCompact(data: ProjectsIndexData, projectsDir: string): Promise<string> {
+  const { listRows, summarizeRows } = await import("../skills/close/scripts/roadmap.ts");
+  const readProgress = (p: IndexedProject): CompactProject => {
+    const roadmap = join(projectsDir, dirname(p.linkPath), "ROADMAP.md");
+    const result = listRows(roadmap, undefined, { projectsRoot: null });
+    return { ...p, progress: summarizeRows(result) };
+  };
+  const active = data.active.map(readProgress);
+  const blocked = data.blocked.map(readProgress);
+  const monitoring = data.monitor.map(readProgress);
   return [
-    compactHeading(STATUS_TO_SECTION.active, data.active.length),
-    ...compactTable(data.active),
-    compactHeading(STATUS_TO_SECTION.blocked, data.blocked.length),
-    ...compactTable(data.blocked),
-    compactHeading(STATUS_TO_SECTION.monitor, data.monitor.length),
-    ...compactTable(data.monitor),
+    compactHeading(STATUS_TO_SECTION.active, active.length),
+    ...compactTable(active),
+    compactHeading(STATUS_TO_SECTION.blocked, blocked.length),
+    ...compactTable(blocked),
+    compactHeading(STATUS_TO_SECTION.monitor, monitoring.length),
+    ...compactTable(monitoring),
     compactHeading("Completed", data.completedCount),
   ].join("\n");
 }
@@ -574,7 +591,7 @@ export function compactDropLine(discoveryDrops: number, dropped: string[] = []):
   return `**${discoveryDrops} project(s) could not be read and are missing below${named}.**`;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   // `--projects-dir <dir>` reads the projects from a tree other than this
   // checkout: .agents/skills/project/scripts/render-index.ts points it at origin/main's
@@ -586,7 +603,7 @@ function main(): void {
     const v = argv[dirFlag + 1];
     if (!v) {
       console.error("--projects-dir flag requires a path");
-      process.exit(1);
+      exit(1);
     }
     projectsDir = v;
   }
@@ -612,13 +629,14 @@ function main(): void {
   if (argv.includes("--compact")) {
     const { data, dropLine } = viewOf();
     if (dropLine) process.stdout.write(`${dropLine}\n\n`);
-    process.stdout.write(buildCompact(data));
+    process.stdout.write(await buildCompact(data, projectsDir));
     if (dropLine) process.exitCode = 1;
     return;
   }
 
-  // --json: the same rows the compact view shows, in the same order, for a
-  // caller that acts on them (`/project triage` reads Blocked and Monitoring). A drop fails the run with its line on stderr and nothing on
+  // --json: the stored status buckets, in priority order, for callers that act
+  // on them (`/project triage` reads Blocked and Monitoring). A drop fails the
+  // run with its line on stderr and nothing on
   // stdout: a caller ranking projects must not rank an incomplete list.
   if (argv.includes("--json")) {
     const { data, dropLine } = viewOf();
@@ -642,7 +660,7 @@ function main(): void {
     const v = argv[outFlag + 1];
     if (!v) {
       console.error("--out flag requires a path");
-      process.exit(1);
+      exit(1);
     }
     outputPath = v;
   }
@@ -653,7 +671,7 @@ function main(): void {
   const refusal = refuseOutWithDrops(outputPath, discoveryDrops);
   if (refusal) {
     console.error(refusal);
-    process.exit(1);
+    exit(1);
   }
 
   const readme = buildReadme(projects);
@@ -680,5 +698,5 @@ function main(): void {
 }
 
 if (invokedDirectly()) {
-  main();
+  await runToExit(main, { drainOnReturn: false });
 }

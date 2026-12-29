@@ -5,12 +5,13 @@
 //   blocked    every Blocked project, by the wait that decides it (README
 //              `blocked-on:`): what it waits on, whose move that is, how long
 //              it has waited. The user's moves first, then date waits already
-//              past (nothing reopens them on its own; `unblock` does), then
-//              other people, then other projects, then date waits still to
-//              come.
-//   monitored  every Monitoring project, by its earliest watch (README
-//              `monitoring-until:`): what the watch is waiting to see, when it
-//              ends, how long is left. Lapsed first.
+//              past (an `until` whose day came, which nothing reopens on its
+//              own — `unblock` does — or a result that was due), then other
+//              people, then other projects, then date waits still to come.
+//   monitored  every Monitoring project (finished work, only verification
+//              checks left), by its earliest check (README
+//              `monitoring-until:`). Lapsed first. Work still waiting on a
+//              dated result is Blocked, so it is in `blocked`.
 //   mine       every step waiting on the user across Active, Blocked and
 //              Monitoring projects: each open `blocked:` row whose wait names
 //              the user, then each Active project's ready `manual` rows, one line
@@ -51,7 +52,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "../../../generators/parse_frontmatter.ts";
-import { listRows, releaseDate, watchDate } from "../../close/scripts/roadmap.ts";
+import { datedCheck, listRows, releaseDate, watchDate } from "../../close/scripts/roadmap.ts";
 import { Exit, exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -132,8 +133,7 @@ export function waitText(status: string): string {
 
 /** The text a watch row is waiting to see: its Status after the date, else its Sub-feature. */
 export function watchText(row: Row): string {
-  const after = (row[1] ?? "").replace(/^blocked:\s*\d{4}-\d{2}-\d{2}\s*/i, "").trim();
-  return after !== "" ? after : (row[4] ?? "");
+  return datedCheck(row[1] ?? "")?.what || row[4] || "";
 }
 
 const isOpen = (status: string) => !/^(done|absorbed by|closed:)/i.test(status.trim());
@@ -170,10 +170,10 @@ function sinceOf(root: string, file: string, needle: string): string {
   return r.status === 0 ? r.stdout.trim() : "";
 }
 
-function rowsOf(root: string, p: Project): { rows: Row[]; deps: ReturnType<typeof listRows>["deps"] } {
+function rowsOf(root: string, p: Project): ReturnType<typeof listRows> {
   const r = listRows(join(root, p.rel, "ROADMAP.md"), undefined, { projectsRoot: root });
   if (!r.ok) throw new Error(`${p.rel}/ROADMAP.md: ${r.messages.join("; ") || "unreadable"}`);
-  return { rows: r.rows, deps: r.deps };
+  return r;
 }
 
 function table(header: string[], lines: string[][]): string[] {
@@ -196,13 +196,18 @@ function blocked(root: string, projects: Project[], today: string, owner: string
       const at = rows.findIndex((r) => r[0] === p.decidingId);
       const row = rows[at] ?? rows.find((r) => /^blocked:/i.test(r[1] ?? "") && watchDate(r[1] ?? "") === "");
       const status = row?.[1] ?? "";
-      const until = releaseDate(status);
+      // A dated result still owed (`blocked: <date> <what>`) sorts by its date
+      // like an `until`.
+      const due = watchDate(status);
+      const until = releaseDate(status) || due;
       const openDep = at >= 0 ? deps[at]?.find((d) => d.state === "open" && d.project !== "") : undefined;
       let whose: (typeof BLOCKED_ORDER)[number];
       let what: string;
       if (until !== "") {
-        whose = until <= today ? "date passed" : "date";
-        what = `until ${short(until)}: ${waitText(status)}`;
+        // An `until` can be reopened on its day, so that day is already past it; a
+        // result due today is not late until tomorrow, as check-staleness counts it.
+        whose = (due !== "" ? due < today : until <= today) ? "date passed" : "date";
+        what = due !== "" ? `${short(due)}: ${watchText(row as Row)}` : `until ${short(until)}: ${waitText(status)}`;
       } else if (!/^blocked:/i.test(status) && openDep) {
         whose = "project";
         what = `waits on ${openDep.text}`;
@@ -234,7 +239,7 @@ function blocked(root: string, projects: Project[], today: string, owner: string
       items.map((i, n) => [String(n + 1), i.p.slug, i.id, cell(i.what), whoseCell(i), age(i.since, today)]),
     ),
     "",
-    "Answer by number: `unblock`, `until <date>`, `done`, `drop`, or a new wait.",
+    "Answer by number: `unblock`, `until <date>`, `extend <date>`, `done`, `drop`, or a new wait.",
   ];
 }
 
@@ -244,7 +249,8 @@ function monitored(root: string, projects: Project[], today: string): string[] {
   const items = projects
     .filter((p) => p.status === "monitor")
     .map((p) => {
-      const { rows } = rowsOf(root, p);
+      const roadmap = rowsOf(root, p);
+      const { rows } = roadmap;
       const watches = rows.filter((r) => isOpen(r[1] ?? "") && watchDate(r[1] ?? "") !== "");
       const row =
         watches.find((r) => r[0] === p.decidingId) ??
@@ -259,17 +265,17 @@ function monitored(root: string, projects: Project[], today: string): string[] {
       };
     })
     .sort((a, b) => (a.ends || "9").localeCompare(b.ends || "9") || a.p.slug.localeCompare(b.p.slug));
-  if (items.length === 0) return ["**Monitoring — 0**"];
+  if (items.length === 0) return ["**Dated checks — 0**"];
   const left = (ends: string) => {
     if (ends === "") return "no end date";
     const d = daysBetween(today, ends);
-    return d < 0 ? `lapsed ${days(-d)}` : d === 0 ? "ends today" : days(d);
+    return d < 0 ? `lapsed ${days(-d)}` : d === 0 ? "due today" : days(d);
   };
   return [
-    `**Monitoring — ${items.length}**`,
+    `**Dated checks — ${items.length}**`,
     "",
     ...table(
-      ["#", "Project", "Row", "Watching for", "Ends", "Left"],
+      ["#", "Project", "Row", "Checking for", "Check date", "Left"],
       items.map((i, n) => [
         String(n + 1),
         i.p.slug,

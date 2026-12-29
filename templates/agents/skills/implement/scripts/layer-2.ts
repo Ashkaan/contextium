@@ -137,7 +137,7 @@ function headToStderr(buf: Buffer): void {
 }
 
 // The unit that owns a repo-relative path: its package, else its
-// integrations/<name> or packages/<name> folder, else its project
+// apps/<name>, integrations/<name> or packages/<name> folder, else its project
 // (projects/<domain>/<slug>), else "". Markdown, a file directly under a
 // project's domain folder, and the other records folders own no tests.
 function unitOf(file: string): string {
@@ -152,7 +152,9 @@ function unitOf(file: string): string {
     d = posix.dirname(d);
   }
   if (project !== undefined) return project;
-  const m = /^((?:integrations|packages)\/[^/]+)\/./.exec(file);
+  // No manifest: an app, integration or package folder still owns its tests,
+  // run in place, or a whole app's suite would run under no gate.
+  const m = /^((?:apps|integrations|packages)\/[^/]+)\/./.exec(file);
   return m?.[1] ?? "";
 }
 

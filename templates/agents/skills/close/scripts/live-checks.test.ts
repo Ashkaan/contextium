@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "live-checks.ts");
 const tmp = mkdtempSync(join(tmpdir(), "live-checks-test-"));
@@ -19,7 +20,7 @@ function sut(args: string[], env: Record<string, string> = {}): Res {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SUT, ...args], {
     encoding: "utf8",
     env: { ...process.env, HOME: join(tmp, "home"), ...env },
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: r.stdout.trim(), err: r.stderr };
 }

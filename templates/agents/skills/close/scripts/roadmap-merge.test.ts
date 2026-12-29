@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "roadmap-merge.ts");
 const TMP = mkdtempSync(join(tmpdir(), "roadmap-merge-test-"));
@@ -41,7 +42,7 @@ function driver(...args: string[]): number | null {
   return spawnSync(process.execPath, ["--experimental-strip-types", SUT, ...args], {
     cwd: TOP,
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   }).status;
 }
 /** Runs the driver on TMP/<name>.{o,a,b}: the status, and ours afterwards. */

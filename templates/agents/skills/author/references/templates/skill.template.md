@@ -1,6 +1,6 @@
 ---
 name: {{name}}
-description: TODO third person, what this skill does AND when to fire it (trigger phrases included) — the model's invocation trigger, at most 1,024 characters; caveats and history go in the body
+description: TODO one sentence of what it does and when to fire it (AGENTS.md § Skill shape)
 # allowed-tools: TODO one space-separated string, only if the skill's own commands would otherwise prompt every run
 # metadata:
 #   peers: "TODO the references, scripts and dispatched skills/agents the body loads, space-separated"

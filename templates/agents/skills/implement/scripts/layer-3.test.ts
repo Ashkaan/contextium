@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "layer-3.ts");
@@ -36,7 +37,7 @@ function run(
     encoding: "utf8",
     env,
     cwd: opts.cwd,
-    timeout: 60000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: r.stdout, all: `${r.stdout}${r.stderr}` };
 }

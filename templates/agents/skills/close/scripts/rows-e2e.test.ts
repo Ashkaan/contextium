@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, "../../../../..");
@@ -83,7 +84,7 @@ function sh(cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.Process
     env: o.env ?? ENV,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    timeout: 300_000,
+    timeout: CHILD_LIMIT_MS,
   });
   const out = o.merge ? `${r.stdout}${r.stderr}` : r.stdout;
   return { rc: r.status, out: (out ?? "").replace(/\n+$/, ""), err: r.stderr ?? "" };
@@ -221,6 +222,7 @@ test("two sessions start, one row each", { skip }, () => {
 
 // build — the task, the report, the close's project step.
 function build(wt: string, n: number, spec: string): void {
+  assert.ok(wt, `R${n} has a worktree to build in`); // "" would write notes/ into the folder the test runs from
   mkdirSync(join(wt, "notes"), { recursive: true });
   writeFileSync(join(wt, `notes/r${n}.txt`), `r${n}\n`);
   writeFileSync(

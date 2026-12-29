@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --experimental-strip-types
 // check-scripts.ts — hold every script under .agents/ (the skills, checks,
 // generators and hooks) to "carries a test, and the test RUNS it", before a
-// close commits it.
+// close pushes it.
 //
 // WHY. A script with no test is changed blind, and a test that imports or
 // sources its subject instead of running it breaks the day the program changes
@@ -67,6 +67,23 @@
 //        `z` counts). `status --porcelain` is outside (d): a reader of its paths
 //        must use `-z` itself, and its other uses only test emptiness. Literal
 //        arguments only: a `-z` held in a variable is not seen.
+//   (e)  no TEST file under ROOTS — a `*.test.*`, or a `.ts` under a `tests/`
+//        segment — sets its own number as a time limit. A busy machine makes a
+//        correct program slow, and a test that judges it by its own 30 s fails
+//        builds that are right, so every test uses the one hang limit in
+//        .agents/packages/test-limits. A number is a limit when it is a `timeout:`
+//        value (a fallback such as `opts.timeout ?? 120_000` included), a
+//        `timeout` parameter's default, the N of `Date.now() + N`, the delay of
+//        a `setTimeout` whose callback rejects or kills, or the bound of a
+//        one-line `for` loop that awaits a delay; a name in one of the first
+//        four is read at the declaration its scope sees in the same file.
+//        Comments and strings are blanked first. Each side of a choice (`??`,
+//        `?:`, `Math.min`) is read on its own; a multiple of
+//        `CHILD_LIMIT_MS` passes, and so does a number with `// not a hang
+//        limit: <why>` on its line or alone on the line above (a wait that
+//        expects nothing, the tested code's own setting, a browser or network
+//        deadline). A repo without that package has no shared limit to use, so
+//        (e) does not run there.
 //
 // WHAT IS A SCRIPT, for (a), (b) and (d). Under ROOTS below: every `*.sh`; every
 // `.ts`, `.mjs`, `.js` or `.py` whose first line starts `#!` or whose parent
@@ -92,8 +109,9 @@
 // A comment that mentions the file matches neither shape.
 //
 // WHAT IT SCANS. With no arguments: parts (a) and (d) over the scripts changed in this
-// worktree since HEAD, staged or not, plus untracked ones — land.ts calls it
-// BEFORE its `git add -A`; a changed or deleted `*.test.*` selects its paired
+// worktree since HEAD, staged or not, plus untracked ones, so a hand run
+// sees a script before it is committed (land.ts calls it after the commit, on
+// the merged tree); a changed or deleted `*.test.*` selects its paired
 // subject (removing a script's only test is refused); a subject no longer on
 // disk is skipped. Part (b) over EVERY test in the universe whose text
 // imports or sources its own subject, changed or not. Part (c) over every file
@@ -1728,6 +1746,813 @@ function partD(p: string): void {
   }
 }
 
+// ── Part (e): a test's own fixed time limit ──────────────────────────────
+
+// A test that gives a program it started its own number of milliseconds fails
+// when a busy machine makes that program slow. Tests use the one hang limit in
+// .agents/packages/test-limits.
+const LIMIT_FIX =
+  "use CHILD_LIMIT_MS from .agents/packages/test-limits/test-limits.ts, or mark the line `// not a hang limit: <why>`";
+const SHARED_LIMIT = "CHILD_LIMIT_MS";
+const NOT_A_HANG_LIMIT = /\/\/\s*not a hang limit:\s*\S/;
+// A number in any form a test writes one: `30_000`, `1.5`, `3e4`, `0x7530`.
+// A number is any token starting with a digit (or `.` and a digit) that
+// Number() reads, separators removed: `30_000`, `.5e5`, `3e0_2`, `0x7530`.
+const NUMBER_TEXT = String.raw`(?:\d|\.\d)(?:[eE][+-]\d|[\w.])*`;
+const isNumberToken = (s: string): boolean => Number.isFinite(Number(s.replace(/_/g, "")));
+/** <s> as a number token: whole, or the part before a `+` or `-` that is not
+ *  an exponent's sign (`0x1e+3` is `0x1e`, then `+ 3`); null when neither reads. */
+const numberToken = (s: string): string | null => {
+  if (isNumberToken(s)) return s;
+  const cut = s.search(/[+-]/);
+  return cut > 0 && isNumberToken(s.slice(0, cut)) ? s.slice(0, cut) : null;
+};
+const NUMERIC_RE = new RegExp(String.raw`^${NUMBER_TEXT}`);
+const NUMERIC = {
+  exec: (s: string): RegExpExecArray | null => {
+    const m = NUMERIC_RE.exec(s);
+    const tok = m === null ? null : numberToken(m[0]);
+    if (m === null || tok === null) return null;
+    m[0] = tok;
+    return m;
+  },
+};
+// A number anywhere in a limit expression: `opts.timeout ?? 120_000`.
+const NUMERIC_IN_RE = new RegExp(String.raw`(?<![\w$.])${NUMBER_TEXT}`, "g");
+const NUMERIC_IN = {
+  exec: (s: string): RegExpExecArray | null => {
+    for (const m of s.matchAll(NUMERIC_IN_RE)) {
+      const tok = numberToken(m[0]);
+      if (tok !== null) {
+        m[0] = tok;
+        return m as RegExpExecArray;
+      }
+    }
+    return null;
+  },
+};
+// The head of a count-bounded loop: `for (let i = 0; i < 50 …; i++)`.
+const COUNTED_LOOP = new RegExp(
+  String.raw`\bfor\s*\(\s*(?:let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*0\s*;\s*\1\s*<=?\s*(${NUMBER_TEXT})(?![\w$])[^;]*;[^)]*\)`,
+  "g",
+);
+// What a guard does when its timer fires: fail the wait, or end the program.
+// (An abort fired at the code under test, even with an Error, is no guard.)
+const GUARD_ACTS = /\breject\s*\(|\bkill\s*\(|\bthrow\b|\bfail\s*\(|^(?:[\w$.]+\.)?(?:reject|kill|fail)$/;
+// What stands before a function that is a `new Promise` executor.
+const EXECUTOR_OF = /\bnew\s+Promise\s*(?:<[^()]*>)?\s*\(\s*(?:async\s*)?(?:function\b[^(]*)?$/;
+// What stands before a `function` that is a value, not a declaration.
+const FUNCTION_VALUE = /(?:[=(,:[?&|!>]|\b(?:return|new|void|await|yield))\s*(?:async\s*)?$/;
+// A delay a poll awaits: `setTimeout`, or a call named for waiting (`wait`, `sleep`, `delay`, `pause`).
+const DELAY_CALL = /(?<![\w$])(?:setTimeout|[A-Za-z_$]*(?:[Ww]ait|[Ss]leep|[Dd]elay|[Pp]ause)[\w$]*)\s*\(/;
+// Where a function's parameter list opens: `function f(`, `const f = (`,
+// `const f = async (`, a method `f(…) {`, or a property `f: async (…) =>`.
+const FUNCTION_HEAD =
+  /\bfunction\b\s*\*?\s*([A-Za-z_$][\w$]*)?\s*(?:<[^>()]*>)?\s*\(|(?<![\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:async\s*)?(?:<[^>()]*>)?\s*\(|^[ \t]*(?:(?:async|static|public|private|protected)\s+)*([A-Za-z_$][\w$]*)\s*\((?=[^()]*(?:\([^()]*\)[^()]*)*\)\s*(?::[^{;\n]+)?\{)|(?<![\w$.])([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?\(/gm;
+const NOT_A_METHOD = new Set(["if", "for", "while", "switch", "catch", "with", "return", "function"]);
+
+/** Does this repo hold the shared limit part (e) points at? One without it is outside (e). */
+function hasSharedLimit(): boolean {
+  return isFile(".agents/packages/test-limits/test-limits.ts");
+}
+
+/** A test file: `*.test.*`, or a `.ts` under a `tests/` segment. */
+function isTestFile(p: string): boolean {
+  if (`/${p}/`.includes("/node_modules/")) return false;
+  if (!/\.(?:ts|tsx|mts)$/.test(p)) return false;
+  return basename(p).includes(".test.") || `/${p}`.includes("/tests/");
+}
+
+/** The items between <from> and <to> split at top-level commas, each with its
+ *  trimmed span. */
+function itemSpans(
+  code: string,
+  from: number,
+  to: number,
+  literals: Map<number, TsLiteral>,
+): { start: number; end: number }[] {
+  const spans: { start: number; end: number }[] = [];
+  const take = (s: number, e: number): void => {
+    while (s < e && /\s/.test(code.charAt(s))) s += 1;
+    while (e > s && /\s/.test(code.charAt(e - 1))) e -= 1;
+    if (s < e) spans.push({ start: s, end: e });
+  };
+  let item = from;
+  for (let k = from; k < to; ) {
+    const lit = literals.get(k);
+    const c = code.charAt(k);
+    if (lit !== undefined) k = lit.end;
+    else if (c === "(" || c === "[" || c === "{") k = closeAt(code, k, literals);
+    else if (c === ",") {
+      take(item, k);
+      k += 1;
+      item = k;
+    } else k += 1;
+  }
+  take(item, to);
+  return spans;
+}
+
+interface Param {
+  name: string;
+  /** where its default value starts, when it has one */
+  defaultAt?: number;
+}
+interface FunctionShape {
+  name?: string;
+  /** a method or property helper's object, called as `<owner>.<name>(…)` (or `this.`) */
+  member?: { owner?: string; from: number; to: number };
+  /** the offset of the parameter list's `(`, or of a bare `x =>` parameter */
+  open: number;
+  /** just past the function's body */
+  end: number;
+  params: Param[];
+  /** every name its parameters bind, destructured ones included */
+  binds: string[];
+  /** a `function <name>`: where it stands, and whether it is a value there */
+  named?: { at: number; value: boolean };
+}
+
+/** Every function in <code> with its parameters, for resolving a limit that
+ *  arrives as a parameter. */
+/** Where a function's body starts once its parameter list closes at <close>:
+ *  its `{`, or the expression after `=>`; null when it has none. A return
+ *  type's own brackets (`Promise<{ code: number }>`, `: { a: 1 }`) are skipped. */
+function bodyStart(
+  code: string,
+  masked: string,
+  close: number,
+  literals: Map<number, TsLiteral>,
+): { at: number; arrow: boolean } | null {
+  let angle = 0;
+  let prev = ")";
+  for (let k = close; k < masked.length; k++) {
+    const c = masked.charAt(k);
+    if (/\s/.test(c)) continue;
+    if (c === "=" && masked.charAt(k + 1) === ">") {
+      if (angle === 0) {
+        let s = k + 2;
+        while (s < masked.length && /\s/.test(masked.charAt(s))) s += 1;
+        return { at: s, arrow: true };
+      }
+      k += 1;
+    } else if (c === "<") angle += 1;
+    else if (c === ">") angle -= 1;
+    else if (c === "(" || c === "[") k = closeAt(code, k, literals) - 1;
+    else if (c === "{") {
+      if (angle === 0 && !/[:|&,]/.test(prev)) return { at: k, arrow: false };
+      k = closeAt(code, k, literals) - 1;
+    } else if (angle === 0 && (c === ";" || c === "," || c === ")" || c === "}")) return null;
+    prev = masked.charAt(k);
+  }
+  return null;
+}
+
+/** The offset of the innermost `{` whose block holds <at>, or -1 at top level. */
+function enclosingBlock(masked: string, at: number): number {
+  let depth = 0;
+  for (let k = at - 1; k >= 0; k--) {
+    const c = masked.charAt(k);
+    if (c === "}") depth += 1;
+    else if (c === "{") {
+      if (depth === 0) return k;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+/** Where a name declared at <at> can be read: from its block's `{` to the
+ *  block's end, a `for (…)` head's through its body, or -1 to the file's end. */
+function declarationScope(
+  code: string,
+  masked: string,
+  at: number,
+  literals: Map<number, TsLiteral>,
+): { from: number; to: number } {
+  let depth = 0;
+  for (let k = at - 1; k >= 0; k--) {
+    const c = masked.charAt(k);
+    if (c === ")" || c === "]" || c === "}") depth += 1;
+    else if (c === "(" || c === "[" || c === "{") {
+      if (depth > 0) {
+        depth -= 1;
+        continue;
+      }
+      const to = closeAt(code, k, literals);
+      if (c !== "(") return { from: k, to };
+      const body = to + Math.max(0, masked.slice(to).search(/\S/));
+      if (masked.charAt(body) === "{") return { from: k, to: closeAt(code, body, literals) };
+      return { from: k, to: body + masked.slice(body).search(/[;\n]|$/) };
+    }
+  }
+  return { from: -1, to: masked.length };
+}
+
+/** The names a declaration binds, its target starting at <at>: a name, or each
+ *  one a destructuring pattern declares. A property's key and a default's value
+ *  are read, not declared. */
+function boundNames(code: string, masked: string, at: number, literals: Map<number, TsLiteral>): string[] {
+  if (!/[[{]/.test(masked.charAt(at))) return /^[A-Za-z_$][\w$]*/.exec(masked.slice(at, at + 200)) ?? [];
+  return itemSpans(code, at + 1, closeAt(code, at, literals) - 1, literals).flatMap(({ start, end }) => {
+    const item = masked.slice(start, end);
+    const key = masked.charAt(at) === "{" ? /^\s*(?:[\w$]+|\[[^\]]*\]|"[^"]*"|'[^']*')\s*:/.exec(item)?.[0] : undefined;
+    const target =
+      start + (key?.length ?? 0) + (/^\s*(?:\.\.\.)?\s*/.exec(item.slice(key?.length ?? 0))?.[0].length ?? 0);
+    return boundNames(code, masked, target, literals);
+  });
+}
+
+/** The expression starting at <at>, the same length as its source: it ends at
+ *  a `,`, `;` or closing bracket outside any bracket of its own, at a `=>` (a
+ *  function is no number), or at the end of a line it does not carry over. Grouping parentheses and `Math.min` / `Math.max`
+ *  are read whole. In any other bracket only the start of the first item is kept
+ *  and the rest blanked: a call's later arguments are no part of its result. */
+function expressionAt(code: string, masked: string, at: number, literals: Map<number, TsLiteral>): string {
+  let out = "";
+  let k = at;
+  while (k < masked.length) {
+    const c = masked.charAt(k);
+    const lit = literals.get(k);
+    let next = k + 1;
+    if (lit !== undefined) next = lit.end;
+    else if (/[([{]/.test(c)) {
+      next = closeAt(code, k, literals);
+      const before = masked.slice(at, k);
+      if (c !== "(" || (/[\w$)\]>]\s*$/.test(before) && !/\bMath\.(?:min|max)\s*$/.test(before))) {
+        const inside = masked.slice(k + 1, next);
+        const kept = inside.slice(0, inside.search(/[,;)}\]\n]|$/));
+        out += (c + kept).padEnd(next - k);
+        k = next;
+        continue;
+      }
+      // Each item of the group by the same rule, so a call inside it still shows
+      // only its first argument; a function inside it is no number.
+      out += c;
+      for (let j = k + 1; j < next; ) {
+        const item = expressionAt(code, masked, j, literals);
+        out += item;
+        j += item.length;
+        if (masked.startsWith("=>", j)) {
+          out = out.padEnd(out.length + next - 1 - j);
+          j = next - 1;
+        }
+        if (j < next) out += masked.charAt(j++);
+      }
+      k = next;
+      continue;
+    } else if (/[,;)}\]]/.test(c) || masked.startsWith("=>", k)) break;
+    else if (c === "\n") {
+      if (!carriesOver(masked, at, k)) break;
+    }
+    out += masked.slice(k, next);
+    k = next;
+  }
+  return out;
+}
+
+/** Just past the expression starting at <at>: a `,`, `;` or closing bracket
+ *  outside its own brackets, or the end of a line it does not carry over. */
+function expressionEnd(code: string, masked: string, at: number, literals: Map<number, TsLiteral>): number {
+  let k = at;
+  while (k < masked.length) {
+    const c = masked.charAt(k);
+    const lit = literals.get(k);
+    if (lit !== undefined) k = lit.end;
+    else if (/[([{]/.test(c)) k = closeAt(code, k, literals);
+    else if (/[,;)}\]]/.test(c)) break;
+    else if (c === "\n" && !carriesOver(masked, at, k)) break;
+    else k += 1;
+  }
+  return k;
+}
+
+/** Does the expression that began at <at> go on past the line end at <k>? */
+function carriesOver(masked: string, at: number, k: number): boolean {
+  return /[-+*/%?:&|<>=]\s*$/.test(masked.slice(at, k)) || /^\s*[-+*/%?:&|<>.]/.test(masked.slice(k, k + 400));
+}
+
+interface Operator {
+  at: number;
+  op: string;
+}
+/** The operators between <from> and <to> outside any bracket: `?`, `:`,
+ *  `??`, `||`, `&&`, a comparison as `<`, and binary arithmetic as `+`. */
+function operatorsIn(
+  code: string,
+  masked: string,
+  from: number,
+  to: number,
+  literals: Map<number, TsLiteral>,
+): Operator[] {
+  const found: Operator[] = [];
+  let operand = false; // is there a left side for a binary operator?
+  for (let k = from; k < to; ) {
+    const c = masked.charAt(k);
+    const rest = masked.slice(k, Math.min(to, k + 80));
+    const token = literals.has(k)
+      ? (literals.get(k)?.end ?? k + 1) - k
+      : /[([{]/.test(c)
+        ? closeAt(code, k, literals) - k
+        : (NUMERIC.exec(rest)?.[0].length ?? /^(?:[\w$]+|\?\.(?!\d)|\.)/.exec(rest)?.[0].length ?? 0);
+    if (token > 0) {
+      operand = true;
+      k += token;
+      continue;
+    }
+    const op = /^(?:\?\?|\|\||&&|[=!]==?|[<>]=?|[?:]|[-+*/%])/.exec(rest)?.[0];
+    if (op !== undefined) {
+      const kind = /^[-+*/%]$/.test(op) ? "+" : /[<>=]/.test(op) ? "<" : op;
+      if (kind !== "+" || operand) found.push({ at: k, op: kind });
+      operand = false;
+    }
+    k += op?.length ?? 1;
+  }
+  return found;
+}
+
+/** What a limit expression can come to: the fixed numbers and the names among
+ *  its operands, and whether it is otherwise the shared limit or a multiple. */
+interface LimitRead {
+  shared: boolean;
+  numbers: { at: number; text: string; leads: boolean }[];
+  names: { at: number; name: string }[];
+}
+
+/** Reads the limit expression between <from> and <to>, each operand on its
+ *  own. <expr> is `expressionAt(<base>)`, which blanks what is no operand. */
+function readLimit(
+  src: { code: string; masked: string; literals: Map<number, TsLiteral>; expr: string; base: number },
+  from: number,
+  to: number,
+): LimitRead {
+  const { code, masked, literals } = src;
+  while (from < to && /\s/.test(masked.charAt(from))) from += 1;
+  while (to > from && /\s/.test(masked.charAt(to - 1))) to -= 1;
+  /** One of <spans>, whichever the program picks. */
+  const anyOf = (spans: [number, number][]): LimitRead => {
+    const reads = spans.map(([a, b]) => readLimit(src, a, b));
+    const numbers = reads.flatMap((r) => r.numbers);
+    return {
+      shared: numbers.length === 0 && reads.some((r) => r.shared),
+      numbers,
+      names: reads.flatMap((r) => r.names),
+    };
+  };
+  if (from >= to) return { shared: false, numbers: [], names: [] };
+  if (masked.charAt(from) === "(" && closeAt(code, from, literals) === to) return readLimit(src, from + 1, to - 1);
+  const ops = operatorsIn(code, masked, from, to, literals);
+  const ask = ops.find((o) => o.op === "?");
+  if (ask !== undefined) {
+    let depth = 0;
+    const colon = ops.find((o) => {
+      if (o.at > ask.at && o.op === "?") depth += 1;
+      return o.at > ask.at && o.op === ":" && depth-- === 0;
+    });
+    // The condition is no operand: `n > 5 ? a : b` is <a> or <b>.
+    if (colon !== undefined)
+      return anyOf([
+        [ask.at + 1, colon.at],
+        [colon.at + 1, to],
+      ]);
+  }
+  const choices = ops.filter((o) => /^(?:\?\?|\|\||&&)$/.test(o.op));
+  if (choices.length > 0) {
+    const spans: [number, number][] = [];
+    let start = from;
+    for (const o of choices) {
+      if (o.op !== "&&") spans.push([start, o.at]); // the left of `&&` is a condition
+      start = o.at + 2;
+    }
+    return anyOf([...spans, [start, to]]);
+  }
+  const sums = ops.filter((o) => o.op === "+");
+  if (sums.length > 0 && !ops.some((o) => o.op === "<")) {
+    const edges = [from - 1, ...sums.map((o) => o.at), to];
+    const terms = edges.slice(1).map((end, i) => readLimit(src, (edges[i] ?? 0) + 1, end));
+    if (terms.some((r) => r.shared)) return { shared: true, numbers: [], names: [] };
+    const first = terms.findIndex((r) => r.numbers.length > 0);
+    const number = terms[first]?.numbers[0];
+    const numbers = number === undefined ? [] : [{ ...number, leads: number.leads && first === 0 }];
+    return { shared: false, numbers, names: [] };
+  }
+  const pick = /^Math\s*\.\s*(min|max)\s*(?=\()/.exec(masked.slice(from, to));
+  if (pick !== null && closeAt(code, from + pick[0].length, literals) === to) {
+    const args = itemSpans(code, from + pick[0].length + 1, to - 1, literals);
+    // A floor under the shared limit never shortens it.
+    if (pick[1] === "max" && args.some((a) => readLimit(src, a.start, a.end).shared))
+      return { shared: true, numbers: [], names: [] };
+    return anyOf(args.map((a) => [a.start, a.end]));
+  }
+  const text = src.expr.slice(from - src.base, to - src.base);
+  if (new RegExp(`(?<![\\w$])${SHARED_LIMIT}(?![\\w$])`).test(text)) return { shared: true, numbers: [], names: [] };
+  const num = NUMERIC_IN.exec(text);
+  if (num !== null)
+    return {
+      shared: false,
+      numbers: [{ at: from + num.index, text: num[0], leads: num.index === 0 }],
+      names: [],
+    };
+  const name = /^([A-Za-z_$][\w$]*)\s*(?:!|(?:as|satisfies)\s[^]*)?$/.exec(text)?.[1];
+  return { shared: false, numbers: [], names: name === undefined ? [] : [{ at: from, name }] };
+}
+
+/** The name a `{` block is assigned to: `const h = {` → `h`. */
+function assignedName(masked: string, at: number): string | undefined {
+  const before = masked.slice(Math.max(0, at - 200), at);
+  return (
+    /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*$/.exec(before)?.[1] ??
+    /\bclass\s+([A-Za-z_$][\w$]*)[^{;]*$/.exec(before)?.[1]
+  );
+}
+
+function functionShapes(code: string, masked: string, literals: Map<number, TsLiteral>): FunctionShape[] {
+  const shapes: FunctionShape[] = [];
+  /** The names the parameters in <spans> bind, a modifier or `...` before one skipped. */
+  const bindsOf = (spans: { start: number; end: number }[]): string[] =>
+    spans.flatMap(({ start, end }) => {
+      const lead = /^(?:(?:public|private|protected|readonly|override)\s+|\.\.\.\s*)*/.exec(masked.slice(start, end));
+      return boundNames(code, masked, start + (lead?.[0].length ?? 0), literals);
+    });
+  const bodyEnd = (at: number): number =>
+    masked.charAt(at) === "{" ? closeAt(code, at, literals) : expressionEnd(code, masked, at, literals);
+  for (const m of masked.matchAll(FUNCTION_HEAD)) {
+    const name = m[1] ?? m[2] ?? m[3] ?? m[4];
+    if (m[3] !== undefined && NOT_A_METHOD.has(m[3])) continue;
+    const open = (m.index ?? 0) + m[0].length - 1;
+    if (masked.charAt(open) !== "(") continue;
+    const close = closeAt(code, open, literals);
+    const body = bodyStart(code, masked, close, literals);
+    // An arrow needs `=>` after its parameters (and any return type).
+    if ((m[2] !== undefined || m[4] !== undefined) && body?.arrow !== true) continue;
+    const end = body === null ? close : bodyEnd(body.at);
+    const params: Param[] = [];
+    const spans = itemSpans(code, open + 1, close - 1, literals);
+    for (const span of spans) {
+      const text = masked.slice(span.start, span.end);
+      const p = /^(?:\.\.\.)?([A-Za-z_$][\w$]*)\??\s*(?::[^=]*)?(=\s*)?/.exec(text);
+      if (p === null) {
+        params.push({ name: "" });
+        continue;
+      }
+      params.push(
+        p[2] === undefined ? { name: p[1] ?? "" } : { name: p[1] ?? "", defaultAt: span.start + p[0].length },
+      );
+    }
+    const member =
+      m[3] !== undefined || m[4] !== undefined
+        ? (() => {
+            const block = enclosingBlock(masked, open);
+            return {
+              owner: assignedName(masked, block),
+              from: block,
+              to: block === -1 ? masked.length : closeAt(code, block, literals),
+            };
+          })()
+        : undefined;
+    const at = m.index ?? 0;
+    const named =
+      m[1] === undefined ? undefined : { at, value: FUNCTION_VALUE.test(masked.slice(Math.max(0, at - 40), at)) };
+    shapes.push({ name, member, open, end, params, binds: bindsOf(spans), named });
+  }
+  // Every other arrow function: a callback's parameters hide outer names too.
+  const known = new Set(shapes.map((fn) => fn.open));
+  for (const m of masked.matchAll(/\(|(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>\s*/g)) {
+    const open = m.index ?? 0;
+    if (m[1] !== undefined) {
+      const params = [{ name: m[1] }];
+      shapes.push({ open, end: bodyEnd(open + m[0].length), params, binds: [m[1]] });
+      continue;
+    }
+    const before = masked.slice(Math.max(0, open - 40), open).trimEnd();
+    if (known.has(open) || (/[\w$)\]?]$/.test(before) && !/\b(?:async|return|yield|default)$/.test(before))) continue;
+    const close = closeAt(code, open, literals);
+    if (!/^\s*(?:=>|:)/.test(masked.slice(close, close + 200))) continue;
+    const body = bodyStart(code, masked, close, literals);
+    if (body?.arrow !== true) continue;
+    const spans = itemSpans(code, open + 1, close - 1, literals);
+    const params = spans.map(({ start, end }) => ({
+      name: /^[A-Za-z_$][\w$]*/.exec(masked.slice(start, end))?.[0] ?? "",
+    }));
+    shapes.push({ open, end: bodyEnd(body.at), params, binds: bindsOf(spans) });
+  }
+  return shapes;
+}
+
+/** The limit parameters a module's functions take, as `<name>#<index>`, by
+ *  path: a test that imports one of them passes it a limit. */
+const moduleLimitParams = new Map<string, Set<string>>();
+function limitParamsOf(path: string): Set<string> {
+  let found = moduleLimitParams.get(path);
+  if (found === undefined) {
+    moduleLimitParams.set(path, new Set()); // an import cycle reads as none
+    const text = readText(path);
+    found = text === null ? new Set() : scanLimits(path, text).limitParams;
+    moduleLimitParams.set(path, found);
+  }
+  return found;
+}
+
+/** A module only tests use: a test file or fixture, or a `packages/test-*` helper. */
+function isTestSide(path: string): boolean {
+  return isTestFile(path) || /(?:^|\/)fixtures\//.test(path) || /(?:^|\/)packages\/test-[^/]+\//.test(path);
+}
+
+/** A relative import `import { a, b as c } from "./m.ts"`: each name as the
+ *  importing file calls it, with the module's own name for it and its path. */
+function relativeImports(
+  p: string,
+  code: string,
+  literals: Map<number, TsLiteral>,
+): { local: string; remote: string; path: string }[] {
+  const out: { local: string; remote: string; path: string }[] = [];
+  for (const m of code.matchAll(/\bimport\s+(?:type\s+)?\{([^}]*)\}\s*from\s*(?=["'])/g)) {
+    const lit = literals.get((m.index ?? 0) + m[0].length);
+    if (lit === undefined || !/^\.\.?\//.test(lit.value) || !/\.(?:ts|mts|tsx)$/.test(lit.value)) continue;
+    const path = normalize(join(dirname(p), lit.value));
+    for (const part of (m[1] ?? "").split(",")) {
+      const names = /^\s*(?:type\s+)?([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(part);
+      if (names === null) continue;
+      out.push({ remote: names[1] ?? "", local: names[2] ?? names[1] ?? "", path });
+    }
+  }
+  return out;
+}
+
+function partE(p: string): void {
+  const text = readText(p);
+  if (text === null) return;
+  const { flagged, lineOf } = scanLimits(p, text, true);
+  for (const [at, literal] of [...flagged].sort((a, b) => a[0] - b[0])) {
+    violation(`${p}:${lineOf(at)}`, "e", `fixed time limit ${literal} — ${LIMIT_FIX}`);
+  }
+}
+
+/** Every fixed limit in <text> (offset → its number), and the limit
+ *  parameters its functions take. With <follow>, a number passed where a
+ *  relatively imported helper takes its limit counts too. */
+function scanLimits(
+  p: string,
+  text: string,
+  follow = false,
+): { flagged: Map<number, string>; lineOf: (off: number) => number; limitParams: Set<string> } {
+  const { code, literals } = tsLex(text);
+  // Comments are already blanked; blank the inside of every string too, so a
+  // fixture string that holds `timeout: 30_000` is not this file's limit.
+  const chars = code.split("");
+  for (const lit of literals.values()) {
+    for (let k = lit.start + 1; k < lit.end - 1; k++) if (chars[k] !== "\n") chars[k] = " ";
+  }
+  const masked = chars.join("");
+  // The comments alone, so a why-comment counts only where it is one: a
+  // string that reads `// not a hang limit: …` excuses nothing.
+  const comments = text
+    .split("")
+    .map((c, k) => (c === "\n" || code.charAt(k) !== c ? c : " "))
+    .join("")
+    .split("\n");
+  const starts = [0];
+  for (let k = text.indexOf("\n"); k !== -1; k = text.indexOf("\n", k + 1)) starts.push(k + 1);
+  const lineOf = (off: number): number => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if ((starts[mid] ?? 0) <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const shapes = functionShapes(code, masked, literals);
+  // Every scope that binds each name — a declaration's block, a function's
+  // parameters — and each plain declaration's value.
+  const scopes = new Map<string, { from: number; to: number }[]>();
+  const values = new Map<string, { at: number; from: number }[]>();
+  const add = <T>(map: Map<string, T[]>, name: string, item: T): void => {
+    const list = map.get(name);
+    if (list === undefined) map.set(name, [item]);
+    else list.push(item);
+  };
+  for (const d of masked.matchAll(/(?<![\w$.])(?:const|let|var|class)\b\s*/g)) {
+    const at = (d.index ?? 0) + d[0].length;
+    const names = boundNames(code, masked, at, literals);
+    if (names.length === 0) continue;
+    // A var belongs to the whole function around it, not to its block.
+    const fn = d[0].startsWith("var")
+      ? shapes.filter((f) => f.open < at && at < f.end).sort((a, b) => b.open - a.open)[0]
+      : undefined;
+    const scope = !d[0].startsWith("var")
+      ? declarationScope(code, masked, d.index ?? 0, literals)
+      : fn === undefined
+        ? { from: -1, to: masked.length }
+        : { from: fn.open, to: fn.end };
+    for (const name of names) add(scopes, name, scope);
+    const value = /^([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=(?![=>])/.exec(masked.slice(at, at + 1000));
+    if (value !== null) add(values, value[1] ?? "", { at: at + value[0].length, from: scope.from });
+  }
+  for (const c of masked.matchAll(/(?<![\w$.])catch\s*\(\s*/g)) {
+    const at = (c.index ?? 0) + c[0].length;
+    const scope = declarationScope(code, masked, at, literals);
+    for (const name of boundNames(code, masked, at, literals)) add(scopes, name, scope);
+  }
+  for (const fn of shapes) {
+    for (const name of fn.binds) add(scopes, name, { from: fn.open, to: fn.end });
+    if (fn.name === undefined || fn.named === undefined) continue;
+    // A function that is a value is named only inside itself.
+    const scope = fn.named.value
+      ? { from: fn.open - 1, to: fn.end }
+      : declarationScope(code, masked, fn.named.at, literals);
+    add(scopes, fn.name, scope);
+  }
+  /** Where the scope <name> is read from at <at> opens: the nearest one around
+   *  it that binds the name; undefined when none does. */
+  const readFrom = (name: string, at: number): number | undefined => {
+    let nearest: number | undefined;
+    for (const { from, to } of scopes.get(name) ?? [])
+      if (from < at && at < to && (nearest === undefined || from > nearest)) nearest = from;
+    return nearest;
+  };
+  const flagged = new Map<number, string>();
+  const flag = (at: number, literal: string): void => {
+    // A zero limit looks once and waits for nothing.
+    if (Number(literal.replace(/_/g, "")) === 0) return;
+    const line = lineOf(at);
+    if (NOT_A_HANG_LIMIT.test(comments[line - 1] ?? "")) return;
+    // On the line above it counts only alone: after code it speaks of that code.
+    const above = code.slice(starts[line - 2] ?? 0, starts[line - 1]);
+    if (NOT_A_HANG_LIMIT.test(comments[line - 2] ?? "") && above.trim() === "") return;
+    flagged.set(at, literal);
+  };
+  // A helper's parameter that carries a limit, as `<name>#<index>`: a number
+  // its callers pass there is a limit too.
+  const limitParams = new Set<string>();
+  const seenParams = new Set<string>();
+  const seenValues = new Set<string>();
+  /** <from>: where the scope that holds the helper opens (its object's, for a member). */
+  interface Helper {
+    name: string;
+    index: number;
+    from: number | undefined;
+    member?: FunctionShape["member"];
+  }
+  const pending: Helper[] = [];
+  /** The limit expression starting at <at>, each operand read on its own: a
+   *  number is flagged; a name is read at the declaration its scope sees, and a
+   *  parameter at its default and at each number its callers pass.
+   *  With <waitsOnly> (a `Date.now() +` sum, which is as often a date the code
+   *  under test reads) a parameter counts only in a helper that waits. With
+   *  <declared> (a declaration's value or a default) only a number the operand
+   *  starts with counts. */
+  const limitAt = (at: number, waitsOnly = false, declared = false): void => {
+    let s = at;
+    while (s < masked.length && /\s/.test(masked.charAt(s))) s += 1;
+    const expr = expressionAt(code, masked, s, literals);
+    // The sum with `Date.now()` ends where a looser operator starts.
+    const looser =
+      waitsOnly && !declared
+        ? operatorsIn(code, masked, s, s + expr.length, literals).find((o) => o.op !== "+")
+        : undefined;
+    const read = readLimit({ code, masked, literals, expr, base: s }, s, looser?.at ?? s + expr.length);
+    for (const num of read.numbers) if (num.leads || !declared) flag(num.at, num.text);
+    for (const { at: used, name } of read.names) nameAt(used, name, waitsOnly);
+  };
+  /** The limit <name>, read at <at>. */
+  const nameAt = (at: number, name: string, waitsOnly: boolean): void => {
+    const from = readFrom(name, at);
+    const owner = shapes.find((fn) => fn.open === from && fn.params.some((q) => q.name === name));
+    if (owner === undefined) {
+      for (const value of values.get(name) ?? []) {
+        const key = `${value.at}#${waitsOnly}`;
+        if (value.from !== from || seenValues.has(key)) continue;
+        seenValues.add(key);
+        limitAt(value.at, waitsOnly, true);
+      }
+      return;
+    }
+    if (waitsOnly) {
+      const body = masked.slice(owner.open, owner.end);
+      if (!/\bawait\b/.test(body) || !DELAY_CALL.test(body)) return;
+    }
+    const index = owner.params.findIndex((q) => q.name === name);
+    if (seenParams.has(`${owner.open}#${index}`)) return;
+    seenParams.add(`${owner.open}#${index}`);
+    const defaultAt = owner.params[index]?.defaultAt;
+    if (defaultAt !== undefined) limitAt(defaultAt, false, true);
+    if (owner.name === undefined) return;
+    const held = owner.member === undefined ? owner.name : owner.member.owner;
+    const scope = held === undefined ? undefined : readFrom(held, owner.member?.from ?? owner.open);
+    // Only a file's own top-level function can be imported.
+    if (owner.member === undefined && scope === -1) limitParams.add(`${owner.name}#${index}`);
+    pending.push({ name: owner.name, index, from: scope, member: owner.member });
+  };
+  /** Is <name>, read at <at>, the reject a `new Promise` executor binds? */
+  const isReject = (name: string, at: number): boolean => {
+    const from = readFrom(name, at);
+    const fn = shapes.find((q) => q.open === from);
+    return fn?.params[1]?.name === name && EXECUTOR_OF.test(masked.slice(Math.max(0, fn.open - 200), fn.open));
+  };
+  for (const m of masked.matchAll(/(?<![\w$])timeout\s*:/g)) limitAt((m.index ?? 0) + m[0].length);
+  // A parameter or variable named `timeout` given a number: `timeout = 60_000`.
+  for (const m of masked.matchAll(/(?<![\w$.])timeout\s*(?::\s*number\s*)?=(?![=>])/g))
+    limitAt((m.index ?? 0) + m[0].length);
+  for (const m of masked.matchAll(/\bDate\.now\(\)\s*\+/g)) limitAt((m.index ?? 0) + m[0].length, true);
+  const races = [...masked.matchAll(/\bPromise\.race\s*\(/g)].map((m) => {
+    const open = (m.index ?? 0) + m[0].length - 1;
+    return { from: open, to: closeAt(code, open, literals) };
+  });
+  // A timer's promise raced by its name, later in the block that declares it,
+  // is raced too: a same-named variable in another test's block is not it.
+  const racedIn = (name: string, at: number): boolean => {
+    const open = enclosingBlock(masked, at);
+    const close = open === -1 ? masked.length : closeAt(code, open, literals);
+    const named = new RegExp(`(?<![\\w$.])${name.replace(/\$/g, "\\$")}(?![\\w$])`);
+    const declares = new RegExp(`(?<![\\w$.])(?:const|let|var)\\s+${name.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+    const blocks = new Set([...masked.matchAll(declares)].map((d) => enclosingBlock(masked, d.index ?? 0)));
+    // The race reads the declaration of its nearest block that declares the name.
+    const resolves = (from: number): number => {
+      for (let b = enclosingBlock(masked, from); ; b = enclosingBlock(masked, b)) {
+        if (blocks.has(b) || b === -1) return b;
+      }
+    };
+    return races.some((r) => r.to <= close && named.test(masked.slice(r.from, r.to)) && resolves(r.from) === open);
+  };
+  for (const m of masked.matchAll(/(?<![\w$.])setTimeout\s*\(/g)) {
+    const start = m.index ?? 0;
+    const open = start + m[0].length - 1;
+    const [fn, delay] = itemSpans(code, open + 1, closeAt(code, open, literals) - 1, literals);
+    if (fn === undefined || delay === undefined) continue;
+    const act = masked.slice(fn.start, fn.end);
+    let around = -1;
+    let promiseName: string | undefined;
+    let promiseAt = 0;
+    for (const pm of masked
+      .slice(0, start)
+      .matchAll(/\bnew\s+Promise\s*(?:<[^>()]*>)?\s*\(\s*(?:async\s*)?(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>/g)) {
+      const at = (pm.index ?? 0) + pm[0].indexOf("(");
+      if (closeAt(code, at, literals) > start && at > around) {
+        around = at;
+        promiseName = assignedName(masked, pm.index ?? 0);
+        promiseAt = pm.index ?? 0;
+      }
+    }
+    // The promise's reject, whatever it is named, called by the callback or handed over as it.
+    const rejects = [...act.matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)].some((q) => isReject(q[0], fn.start + q.index));
+    // A timer raced against the work is a deadline, whatever it settles with.
+    const raced =
+      races.some((r) => r.from < start && start < r.to) ||
+      (promiseName !== undefined && racedIn(promiseName, promiseAt));
+    if (!GUARD_ACTS.test(act) && !rejects && !raced) continue;
+    limitAt(delay.start);
+  }
+  for (const m of masked.matchAll(COUNTED_LOOP)) {
+    const head = m.index ?? 0;
+    const after = head + m[0].length;
+    const lead = masked.slice(after).search(/\S/);
+    const first = lead === -1 ? after : after + lead;
+    // The loop's body: its block, or the one statement on the line.
+    const body =
+      masked.charAt(first) === "{"
+        ? masked.slice(first, closeAt(code, first, literals))
+        : masked.slice(first, masked.indexOf("\n", first) === -1 ? masked.length : masked.indexOf("\n", first));
+    if (!/\bawait\b/.test(body) || !DELAY_CALL.test(body)) continue;
+    const bound = numberToken(m[2] ?? "");
+    if (bound === null) continue;
+    flag(head + m[0].indexOf(bound, m[0].indexOf(";")), bound);
+  }
+  if (follow) {
+    for (const imp of relativeImports(p, code, literals)) {
+      // Only a test-side helper: a limit the code under test takes is its own setting.
+      if (!isTestSide(imp.path)) continue;
+      for (const key of limitParamsOf(imp.path)) {
+        const [name, index] = key.split("#");
+        if (name === imp.remote) pending.push({ name: imp.local, index: Number(index), from: undefined });
+      }
+    }
+  }
+  // A number a caller passes where a helper takes its limit.
+  for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
+    // A plain helper is called bare; a method or property helper on its own
+    // object (`h.until(…)`, or `this.until(…)`), never another object's method.
+    const esc = (s: string): string => s.replace(/\$/g, "\\$");
+    const receiver =
+      next.member === undefined
+        ? "(?<![\\w$.])"
+        : `(?<![\\w$.])(?:${next.member.owner === undefined ? "" : `${esc(next.member.owner)}|`}this)\\s*\\.\\s*`;
+    const call = new RegExp(`${receiver}${esc(next.name)}\\s*\\(`, "g");
+    for (const c of masked.matchAll(call)) {
+      const open = (c.index ?? 0) + c[0].length - 1;
+      if (shapes.some((fn) => fn.open === open)) continue;
+      if (/^this\s*\./.test(c[0])) {
+        if (next.member !== undefined && !(next.member.from < open && open < next.member.to)) continue;
+      } else if (readFrom(next.member === undefined ? next.name : (next.member.owner ?? ""), open) !== next.from)
+        continue;
+      const arg = itemSpans(code, open + 1, closeAt(code, open, literals) - 1, literals)[next.index];
+      if (arg !== undefined) limitAt(arg.start);
+    }
+  }
+  return { flagged, lineOf, limitParams };
+}
+
 // ── Modes ────────────────────────────────────────────────────────────────
 
 function git(args: string[], quietErr: boolean): { ok: boolean; out: string } {
@@ -1754,6 +2579,10 @@ function chdirOrExit(dir: string): void {
 
 function run(argv: string[], targets: string[]): number {
   const seen = new Set<string>();
+  const tests: string[] = [];
+  const addTest = (p: string): void => {
+    if (inRoots(p) && isTestFile(p) && isFile(p) && !tests.includes(p)) tests.push(p);
+  };
   const addTarget = (p: string): void => {
     if (seen.has(p)) return;
     seen.add(p);
@@ -1784,8 +2613,11 @@ function run(argv: string[], targets: string[]): number {
       if (arg.startsWith("./")) arg = arg.slice(2);
       if (isDir(arg)) {
         for (const p of universe()) if (p.startsWith(`${arg}/`) || p === arg) addTarget(p);
+        const under = arg === "." ? "" : `${arg.replace(/\/+$/, "")}/`;
+        for (const p of worktreeFiles()) if (p.startsWith(under)) addTest(p);
       } else if (isFile(arg)) {
         if (isScript(arg)) addTarget(arg);
+        addTest(arg);
       } else {
         die(`check-scripts: no such file or directory: ${arg}`);
       }
@@ -1797,6 +2629,7 @@ function run(argv: string[], targets: string[]): number {
     for (const p of universe()) addTarget(p);
     for (const p of targets) if (partA(p)) partB(p);
     for (const p of targets) partD(p);
+    for (const p of worktreeFiles()) addTest(p);
   } else {
     const repoRoot = toplevel(false);
     if (repoRoot === undefined) die("check-scripts: not inside a git work tree");
@@ -1818,6 +2651,7 @@ function run(argv: string[], targets: string[]): number {
     const others = git(["ls-files", "-z", "--others", "--exclude-standard"], false);
     if (!others.ok) die("check-scripts: git ls-files failed");
     for (const path of `${diff.out}${others.out}`.split("\0")) {
+      if (path !== "") addTest(path);
       if (path === "" || !inRoots(path)) continue;
       if (basename(path).includes(".test.")) {
         for (const p of subjectsOfTest(path)) addTarget(p);
@@ -1833,6 +2667,9 @@ function run(argv: string[], targets: string[]): number {
     // did not change, so the changed set cannot scope it.
     for (const p of universe()) partB(p);
   }
+
+  // Part (e) in every mode, over the test files the mode selects.
+  if (hasSharedLimit()) for (const p of tests.sort(byteCompare)) partE(p);
 
   // Part (c) in every mode: a file's tier can move when another file changes.
   partC();

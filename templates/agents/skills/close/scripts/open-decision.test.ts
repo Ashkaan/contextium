@@ -31,6 +31,12 @@ describe("openDecisionWord", () => {
   it("reads past code spans and URLs, and passes an act or a date", () => {
     assert.equal(openDecisionWord("the vendor fixes `GET /x?y=1`", false), null);
     assert.equal(openDecisionWord("see https://example.com/a?b=c", false), null);
+    assert.equal(
+      openDecisionWord("2026-12-26 the site check held, example.com /blog/how-to-choose-the-best/: edit it", false),
+      null,
+      "a site path is an address, not a choice",
+    );
+    assert.equal(openDecisionWord("choose a/b or /c/ first", false), "choose", "words outside a path still count");
     assert.equal(openDecisionWord("the user sends the drafted message", true), null);
     assert.equal(openDecisionWord("2026-11-01", false), null);
     assert.equal(openDecisionWord("", true), null);

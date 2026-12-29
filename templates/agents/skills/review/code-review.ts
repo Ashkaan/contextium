@@ -61,19 +61,23 @@
 //        stops the loop and approves. Distinct from the empty-diff exit 1 below,
 //        which means a FULL review was pointed at the wrong tree.
 //   5    `--since` only: the fix loop hit the MAX_ROUNDS ceiling, or `--final`
-//        already ran once in this loop
-//        Also not a failure — the caller stops
-//        the loop and reports what is still open. Session-keyed (the
-//        worktree stands in when no session id is set); see the ceiling block in
-//        the --since branch.
+//        already ran once in this loop, or every closing round has run, or the
+//        round counter cannot be read. Also not a failure — stderr names the
+//        next step (audit-dedupe.ts nextLoopStep): `--final`, a closing round,
+//        `prove`, or restoring the counter. Session-keyed (outside T3 the
+//        close's thread id stands in, so the cap holds on every harness); see
+//        the ceiling block in the --since branch. Also a round no review
+//        follows (the last closing round, a round past the ceiling on the
+//        user's approval) held until the close's checks pass on its content,
+//        with `verify.ts --before-review` named as the step.
 //   3    No independent reviewer: the chain reached a CLAUDE slot, or (on the
 //        shipped table) every vendor in the row was unavailable. Contextium:
 //        the caller runs the implement-audit-reviewer agent in a FRESH context
 //        and records `implement-audit: claude-fallback (fresh context, NOT
 //        independent) …` — a completed but weaker review, never a clean
 //        independent pass. See below.
-//   124  Chain exhausted and the last slot's failure was a timeout. The caller
-//        treats it exactly like 1.
+//   124  The chain ended on a timeout without a verdict. The caller can retry
+//        from the last completed review without spending another round.
 //
 // FALLBACK IS AUTOMATIC. Before it, a
 // primary that was absent, non-zero, or hung ended the review at exit 1/124 with
@@ -92,10 +96,11 @@
 // --fallback-review, so a weaker review is never mistaken for an independent
 // one; no review at all is worse than a weaker one that says so.
 //
-// CODE_REVIEW_LOOP_ID is the stable audit-owner id across fresh T3 review
-// children; set before snapshots and preserve through every round. It does not
-// identify the author. Without it the owner is the session (audit-dedupe.ts
-// reviewOwner: the T3 task in T3 Code, the close's thread id elsewhere).
+// CODE_REVIEW_LOOP_ID is the stable audit-owner id, the calling thread's own
+// T3 id in the ordinary case; set before snapshots and preserve through every
+// round. It does not identify the author. Without it the owner is the session
+// (audit-dedupe.ts reviewOwner: the T3 task in T3 Code, the close's thread id
+// elsewhere).
 //
 // CODEX_BIN / GROK_BIN / CLAUDE_BIN override the vendor binaries so the failure paths
 // (absent, non-zero, hang, empty) are testable against stubs without touching
@@ -133,14 +138,32 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { authorizedBy } from "./authorized-by.ts";
+import { authorizedBy, quotedReviewWords } from "./authorized-by.ts";
 import { realpathSync } from "node:fs";
 import { exit, runToExit } from "../../packages/cli-exit/cli-exit.ts";
+import { NO_SCRATCH_LS, stageAll } from "../close/scripts/git-scratch.ts";
 import { inT3ReviewContext } from "../close/scripts/t3-db.ts";
 import {
+  asKeyIn,
   type Bucket,
+  baselineDelta,
+  branchBase,
+  buildChange,
   canonicalRepo,
+  counterKey,
   findingFiles,
+  hunksOf,
+  incomingParents,
+  mapLine,
+  mergeBaseline,
+  type OtherRepos,
+  resolveFinding,
+  snapshotOf,
+  spotOf,
+  type TrunkImport,
+  trunkImportedLines,
+  trunkNoted,
+  trunkWriter,
   isRecord,
   isWorkbench,
   loopKey,
@@ -149,13 +172,20 @@ import {
   readSpend,
   readState,
   reviewOwner,
+  CLOSING_ROUNDS,
+  closeChecks,
+  closeChecksStep,
+  closingFindings,
   findingId,
+  nextLoopStep,
+  roundCeiling,
   sortFindings,
   VERDICTS,
   roundDirs,
   writeSpend,
 } from "../implement-audit/scripts/audit-dedupe.ts";
 import {
+  DEFAULT_REVIEW_SLOT_TIMEOUT_S,
   policyRunChain,
   reviewAuthorVendors,
   runClaudeReview,
@@ -177,45 +207,88 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 // let a long loop keep rewriting under review instead of repairing; a fix
 // round reviews the repairs, and a loop that needs more than three of them is
 // rewriting, not repairing. A first review read in pieces counts once.
-const MAX_ROUNDS = 3;
-// CODE_REVIEW_MAX_ROUNDS may only LOWER it (2..MAX_ROUNDS-1), so a test suite can
-// walk a short loop; a value that would raise it, or is not a whole number, is
-// ignored, so no caller can buy rounds with it.
-const LOWERED = Number(process.env.CODE_REVIEW_MAX_ROUNDS);
-const CEILING = Number.isInteger(LOWERED) && LOWERED >= 2 && LOWERED < MAX_ROUNDS ? LOWERED : MAX_ROUNDS;
+// The number is MAX_ROUNDS in audit-dedupe.ts, beside CLOSING_ROUNDS, so that
+// `prove` names the same next step these refusals do. CODE_REVIEW_MAX_ROUNDS
+// may only lower it (roundCeiling).
+const CEILING = roundCeiling();
+
+// ── Closing rounds ──
+// After the final review a build used to land only on a review that found
+// nothing new, and reviewers find about one new must-fix a round however deep
+// the loop runs, so builds sat waiting on the user for "one more review".
+// Now, once the final review has run, a round with a receipt is a closing
+// round: it gives a verdict on each bug already found and may hold the build
+// on a new one only when these repairs broke it (closingFindings in
+// audit-dedupe.ts). Every other new bug is LATE: fixed with a test seen
+// failing first, never re-reviewed. Each closing round re-reviews only
+// smaller repairs, so the open list shrinks; three is a backstop, past which
+// the build proves its last fix with a test (audit-dedupe.ts prove).
+// A merge loop (CODE_REVIEW_BUCKET=merge) ends the same way: without closing
+// rounds, a merge review's last should-fix, its fix and test ready, could be
+// closed only by the user's approval past the ceiling.
+const MAX_CLOSING = CLOSING_ROUNDS;
+
+// ── The close's checks before the last review ──
+// A round no review follows — the last closing round, or a round the user
+// approved past the ceiling — runs only on content the close's checks passed
+// (audit-dedupe.ts closeChecks says why). A held round exits 5 with the step
+// named and spends nothing.
+function closeChecksBeforeLastRound(repoRoot: string, what: string): void {
+  const checks = closeChecks(repoRoot);
+  if ("ok" in checks && checks.ok) return;
+  if ("unknown" in checks) {
+    err(`[code-review] the close's checks could not be read (${checks.unknown}); ${what} runs without them`);
+    return;
+  }
+  err(`Error: no review follows ${what}, and the close's checks have not passed on this content:`);
+  for (const l of checks.lines) err(`  ${l}`);
+  err(`Next: ${closeChecksStep(checks.thread)}, then run this round again. No round was spent.`);
+  exit(5);
+}
 
 // ── The owner's approval past the ceiling ──
 // implement-audit step-4 and the refusals below tell a build to ask the user to
 // authorize spending past the allowance, and without this nothing could carry
-// the answer: a trunk merge that moved a reviewed file would leave a finished
-// change unable to land after the user said yes. CODE_REVIEW_PAST_CEILING_BY
-// carries it: the user's own words quoted with their name and the date
-// ("<words>" — <name>, <YYYY-MM-DD>; authorized-by.ts). It lets a round past
-// the ceiling run, and every round it lets run is recorded, with the words, in
-// `<counter>.authorized` beside the counter, which is never reset.
+// their answer. CODE_REVIEW_PAST_CEILING_BY carries it: their own words quoted
+// with their name and the date ("<words>" — <name>, <YYYY-MM-DD>;
+// authorized-by.ts). It lets a round past the ceiling run, or a piece past the
+// fourth, and each is recorded, with the words, in `<counter>.authorized` beside
+// the counter, which is never reset.
 const PAST_CEILING_BY = (process.env.CODE_REVIEW_PAST_CEILING_BY ?? "").trim();
-// Words that ask to land or close are the close's override
-// (CLOSE_REVIEW_OVERRIDDEN_BY, .agents/skills/close/SKILL.md § 1), never another round:
-// "land it now" must not buy rounds past the ceiling. Only the user's quoted
-// words are read, not the build's note of the choice they made.
-export function asksToLand(words: string): boolean {
-  const quoted = /["“]([^"”]+)["”]/.exec(words);
-  return /\b(?:land|close|ship)/i.test(quoted ? (quoted[1] as string) : words);
-}
-export const pastCeilingApproval = (words: string): boolean => authorizedBy(words) && !asksToLand(words);
-function landWordsRefusal(): void {
-  if (authorizedBy(PAST_CEILING_BY) && asksToLand(PAST_CEILING_BY))
-    err(
-      "The user's words ask to land, not for another review: land under the close's override (CLOSE_REVIEW_OVERRIDDEN_BY, .agents/skills/close/SKILL.md § 1).",
-    );
-}
-function recordPastCeiling(repoRoot: string, bucket: Bucket, round: number): void {
-  const key = loopKey(repoRoot, bucket);
+// No program can tell what free text means, so every word must be on this list,
+// which holds approval and the review's own words and none that refuse, and one
+// must name the review. An answer with any other word is refused: quote the part
+// that approves, or ask with a choice in these words. A landing instruction or a
+// request for the normal final pass cannot spend an extra round. The close
+// validates its waiver separately.
+const APPROVING = new Set(
+  (
+    "yes yeah ok okay sure please approved go ahead and then also with to for on of in from the a an this that these those " +
+    "it them all both each every one two three four five six seven eight nine ten more another again once twice extra next " +
+    "remaining rest other full whole review reviews reviewed reviewing round rounds piece pieces read reading check checks " +
+    "checking recheck do run start finish complete continue keep going fix fixes fixed fixing repair repairs bug bugs " +
+    "finding findings change changes changed file files code test tests spec release publish now today tonight tomorrow later"
+  ).split(" "),
+);
+const NAMES_REVIEW = /\b(?:review(?:s|ed|ing)?|rounds?|pieces?|read(?:ing)?|(?:re)?check(?:s|ing)?)\b/i;
+export const pastCeilingApproval = (words: string): boolean => {
+  const said = quotedReviewWords(words);
+  return (
+    authorizedBy(words) &&
+    NAMES_REVIEW.test(said) &&
+    !said.includes("?") &&
+    (said.toLowerCase().match(/[\p{L}\p{N}'’]+/gu) ?? []).every((w) => APPROVING.has(w) || /^[1-9]\d*$/.test(w)) &&
+    !/\bfinal\b|\blast\s+review\b/i.test(said)
+  );
+};
+function recordPastCeiling(repoRoot: string, bucket: Bucket, n: number, what: "round" | "piece" = "round"): void {
+  const key = counterKey(repoRoot, bucket);
   if (key === "") return;
   const { dir } = roundDirs(bucket);
   mkdirSync(dir, { recursive: true });
-  appendFileSync(`${dir}/${key}.authorized`, `${new Date().toISOString()} round ${round}: ${PAST_CEILING_BY}\n`);
-  err(`[code-review] round ${round} past the round-${CEILING} ceiling, authorized: ${PAST_CEILING_BY}`);
+  appendFileSync(`${dir}/${key}.authorized`, `${new Date().toISOString()} ${what} ${n}: ${PAST_CEILING_BY}\n`);
+  const limit = what === "round" ? `the round-${CEILING} ceiling` : "the four-piece limit";
+  err(`[code-review] ${what} ${n} past ${limit}, authorized: ${PAST_CEILING_BY}`);
 }
 
 // ── THE REVIEWER OVERRIDE ──
@@ -338,6 +411,8 @@ function logicalCwd(): string {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  const requestedReviewer = process.env.CODE_REVIEW_VENDOR?.trim() || undefined;
+  delete process.env.CODE_REVIEW_VENDOR;
   // Every caller names the review's owner and the work's original authors, a
   // scripted one too: evals/caller-contract.eval.ts sets its own loop id and
   // names its fixture's author "human", since no model wrote that diff
@@ -347,12 +422,16 @@ async function main(): Promise<void> {
     argv[0] === "--snapshot" || argv[0] === "--since" || argv[0] === "--fixture" || argv.length === 2 || isPiece;
   if (needsReviewContext && inT3ReviewContext() && !process.env.CODE_REVIEW_LOOP_ID?.trim()) {
     err(
-      "Error: CODE_REVIEW_LOOP_ID is required in T3; preserve the audit owner's id across snapshots and review children.",
+      "Error: CODE_REVIEW_LOOP_ID is required in T3; pass the audit owner's id on every snapshot and review round (.agents/skills/review/SKILL.md § Where things are found).",
     );
     exit(2);
   }
 
   if (needsReviewContext && argv[0] !== "--snapshot") {
+    if (requestedReviewer && REVIEWER_OVERRIDE_BY) {
+      err("Error: CODE_REVIEW_VENDOR cannot be combined with CODE_REVIEW_REVIEWER_OVERRIDE_BY.");
+      exit(2);
+    }
     const authors = reviewAuthorVendors();
     if ("error" in authors) {
       err(`policy-chain: ${authors.error}`);
@@ -366,9 +445,13 @@ async function main(): Promise<void> {
   // POLICY_CHAIN_SLOT_TIMEOUT_S wins — writing the walker's own knob and having it
   // silently overwritten here is the kind of "I set it and nothing happened" that
   // makes a timeout look un-tunable.
-  process.env.POLICY_CHAIN_SLOT_TIMEOUT_S =
-    process.env.POLICY_CHAIN_SLOT_TIMEOUT_S || process.env.CODEX_REVIEW_TIMEOUT_S || "900";
-  const SLOT_TIMEOUT = process.env.POLICY_CHAIN_SLOT_TIMEOUT_S;
+  const configuredSlotTimeout = process.env.POLICY_CHAIN_SLOT_TIMEOUT_S || process.env.CODEX_REVIEW_TIMEOUT_S;
+  const configuredSlotMs = Math.round(Number(configuredSlotTimeout) * 1000);
+  const SLOT_TIMEOUT =
+    configuredSlotTimeout && Number.isFinite(configuredSlotMs) && configuredSlotMs > 0
+      ? configuredSlotTimeout
+      : DEFAULT_REVIEW_SLOT_TIMEOUT_S;
+  process.env.POLICY_CHAIN_SLOT_TIMEOUT_S = SLOT_TIMEOUT;
   // A diff past this budget is REFUSED, not truncated — reviewing a silent slice
   // of a change while reporting a clean pass is the failure this gate prevents.
   const MAX_DIFF_BYTES = Number(process.env.CODEX_REVIEW_MAX_DIFF_BYTES || "400000");
@@ -466,7 +549,7 @@ async function main(): Promise<void> {
       }
       // A failed add leaves the temp index at HEAD's tree; writing it anyway
       // would snapshot "no edits" and let `--since` report a false converged.
-      if (run(["add", "-A"], "ignore").status !== 0) return null;
+      if (!stageAll(REPO_ROOT, { index: idx })) return null;
       const w = run(["write-tree"], "inherit", "pipe");
       if (w.status !== 0) return null;
       return chomp(w.stdout ?? "");
@@ -589,6 +672,12 @@ async function main(): Promise<void> {
   /** `--since <tree> --final`: the one review past the ceiling. */
 
   let FINAL = false;
+  /** A round after the final review that only rechecks bugs already found (MAX_CLOSING). */
+  let CLOSING = false;
+  /** The last closing round: no review is left for a fix it would ask for. */
+  let LAST_CLOSING = false;
+  /** The files this follow-up round's diff changed: where a closing round's regression must sit. */
+  let ROUND_FILES = new Set<string>();
   /** A first full review: marked spent once a vendor has answered it. */
   let spendReview: () => void = () => {};
   let FIXTURE_DIR = "";
@@ -670,8 +759,25 @@ async function main(): Promise<void> {
   // change (sortFindings): neither holds the build; both go to its report.
   let IDEAS: string[] = [];
   let NOTED: string[] = [];
+  /** A closing round's new bugs its repairs did not cause: fixed with a test, never re-reviewed. */
+  let LATE: string[] = [];
   /** The build's whole change, from the receipt; null when unknown (no filter). */
   let CHANGE_FILES: Set<string> | null = null;
+  /** The build's other worktrees and their changes, from the receipt (audit-dedupe.ts otherRepos). */
+  let OTHERS: OtherRepos = { names: [], repos: [], unread: [] };
+  /** The open findings about those worktrees, and the files changed there since the last review read them. */
+  let OPEN_ELSEWHERE = new Set<string>();
+  let MOVED_ELSEWHERE: string[] = [];
+  /** The tree each open finding was reported against, by its line: where its line number holds. */
+  let OPEN_FINDINGS_AT: Record<string, string> = {};
+  /** The same for declared companions: by finding line, then root, the companion's tree. */
+  let OPEN_FINDINGS_IN: Record<string, Record<string, string>> = {};
+  /** Open findings this round found at a line the trunk's import wrote: noted, and closed in the receipt. */
+  const RELEASED: string[] = [];
+  /** Per repo (canonical root), what attributing a line to the trunk's import needs; empty without a baseline. */
+  const TRUNK = new Map<string, TrunkImport>();
+  /** The trunk commit that wrote each finding spot (set by a follow-up round with a baseline). */
+  let trunkLinesAt: (spots: { file: string; line: number }[]) => Map<string, Map<number, string>> = () => new Map();
   /**
    * The builder's evidence that an open finding is not a bug, by its id:
    * CODE_REVIEW_REBUTTAL_FILE, one `<id>: <evidence>` line each. A round can
@@ -700,11 +806,54 @@ async function main(): Promise<void> {
         openFindings?: unknown;
         changedCoverage?: unknown;
         changeFiles?: unknown;
+        openFindingsAt?: unknown;
+        openFindingsIn?: unknown;
+        otherRepos?: unknown;
+        openElsewhere?: unknown;
+        movedElsewhere?: unknown;
       };
       if (v.changeFiles !== undefined) {
         if (!Array.isArray(v.changeFiles) || !v.changeFiles.every((x) => typeof x === "string"))
           throw new Error("changeFiles must be a list of strings");
         CHANGE_FILES = new Set(v.changeFiles as string[]);
+      }
+      const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((y) => typeof y === "string");
+      for (const k of ["openElsewhere", "movedElsewhere"] as const)
+        if (v[k] !== undefined && !strings(v[k])) throw new Error(`${k} must be a list of strings`);
+      OPEN_ELSEWHERE = new Set((v.openElsewhere as string[] | undefined) ?? []);
+      MOVED_ELSEWHERE = (v.movedElsewhere as string[] | undefined) ?? [];
+      if (v.otherRepos !== undefined) {
+        const o = v.otherRepos as OtherRepos | null;
+        if (
+          !strings(o?.names) ||
+          !strings(o?.unread) ||
+          !Array.isArray(o?.repos) ||
+          !o.repos.every((r) => typeof r?.root === "string" && strings(r.names) && strings(r.files))
+        )
+          throw new Error("otherRepos must hold names, unread and a list of {root, names, files}");
+        OTHERS = o;
+      }
+      if (v.openFindingsAt !== undefined) {
+        const at = v.openFindingsAt;
+        if (
+          typeof at !== "object" ||
+          at === null ||
+          Array.isArray(at) ||
+          !Object.values(at).every((x) => typeof x === "string")
+        )
+          throw new Error("openFindingsAt must map finding lines to trees");
+        OPEN_FINDINGS_AT = at as Record<string, string>;
+      }
+      if (v.openFindingsIn !== undefined) {
+        const at = v.openFindingsIn;
+        const isMap = (x: unknown): x is Record<string, unknown> =>
+          typeof x === "object" && x !== null && !Array.isArray(x);
+        if (
+          !isMap(at) ||
+          !Object.values(at).every((m) => isMap(m) && Object.values(m).every((t) => typeof t === "string"))
+        )
+          throw new Error("openFindingsIn must map finding lines to each companion's tree");
+        OPEN_FINDINGS_IN = at as Record<string, Record<string, string>>;
       }
       if (v.openFindings !== undefined) {
         if (!Array.isArray(v.openFindings) || !v.openFindings.every((x) => typeof x === "string"))
@@ -724,6 +873,9 @@ async function main(): Promise<void> {
       exit(2);
     }
   }
+  // What a finding is sorted against: this review's change and the build's other
+  // worktrees'. What a round's diff holds is still CHANGE_FILES alone.
+  const BUILD_CHANGE = CHANGE_FILES === null ? null : buildChange(CHANGE_FILES, OTHERS.repos);
   const FRAME_MAX = 64 * 1024;
   type Coverage = { id: string; status: "checked" | "unchecked"; evidence: string[] };
   type FrameVerdict = { id: string; verdict: string; evidence: string };
@@ -754,7 +906,7 @@ async function main(): Promise<void> {
     const wantKeys = SHOWN.length > 0 ? "coverage,findings,verdicts" : "coverage,findings";
     if (keys !== wantKeys) return { error: `the frame's keys are ${keys}, not ${wantKeys}` };
     // Every open finding the prompt listed gets exactly one verdict by its id:
-    // an omission is not a judgment (Codex's review, 2026-11-22).
+    // an omission is not a judgment.
     let verdicts: { id: string; verdict: string; evidence: string }[] = [];
     if (SHOWN.length > 0) {
       if (!Array.isArray(v.verdicts)) return { error: "verdicts is not an array" };
@@ -763,7 +915,8 @@ async function main(): Promise<void> {
       for (const x of v.verdicts) {
         if (!obj(x) || Object.keys(x).sort().join(",") !== "evidence,id,verdict")
           return { error: "a verdict is not exactly {id, verdict, evidence}" };
-        if (typeof x.id !== "string" || !ids.has(x.id)) return { error: `a verdict names an unknown finding ${String(x.id)}` };
+        if (typeof x.id !== "string" || !ids.has(x.id))
+          return { error: `a verdict names an unknown finding ${String(x.id)}` };
         if (got.has(x.id)) return { error: `${x.id} has two verdicts` };
         got.add(x.id);
         if (typeof x.verdict !== "string" || !(VERDICTS as readonly string[]).includes(x.verdict))
@@ -931,36 +1084,39 @@ the committed range PLUS uncommitted work; you are NOT reviewing a clean tree.`;
     {
       const spent = readSpend(REPO_ROOT, BUCKET);
       if (spent !== null && "unknown" in spent) {
-        err(`Error: ${spent.unknown} — treating this audit's review allowance as spent.`);
-        err("Restore the counter, or get the user's authorization to exceed the allowance; never reset it.");
+        err(`Error: ${nextLoopStep(spent, BUCKET, CEILING)}. This audit's review allowance is treated as spent.`);
         exit(5);
       }
       // A piece of the first review, while no fix round has run, is part of
-      // that one review: a set counts once, up to four pieces.
+      // that one review: a set counts once, up to four pieces, or
+      // as many as the user approves for a change too large for four.
       // Until then each piece spent a round, so a four-piece set used up the
       // whole fix allowance before the first repair.
       if (PIECE && spent !== null && spent.full && spent.rounds === 0) {
         const pieces = spent.pieces ?? 0;
-        if (pieces >= 3) {
+        const fifth = pieces >= 3;
+        if (fifth && !pastCeilingApproval(PAST_CEILING_BY)) {
           err("Error: a first review fits in four pieces, and this would be the fifth.");
-          err("Group the remaining files into the pieces you have, or review the fixes with --since.");
+          err("Group the remaining files into the pieces you have, or review the fixes with --since. A change");
+          err("over four pieces' size needs the user's approval to read the rest: CODE_REVIEW_PAST_CEILING_BY.");
           exit(5);
         }
         spendReview = () => {
           writeSpend(REPO_ROOT, BUCKET, { ...spent, pieces: pieces + 1 });
+          if (fifth) recordPastCeiling(REPO_ROOT, BUCKET, pieces + 2, "piece");
           err(`[code-review] piece ${pieces + 2} of the first review — the set counts as one review`);
         };
       } else if (spent !== null && (spent.full || spent.rounds > 0)) {
         const round = spent.rounds + 2;
         const approved = round > CEILING && pastCeilingApproval(PAST_CEILING_BY);
         if (round > CEILING && !approved) {
-          landWordsRefusal();
           err(`Error: a repeated full review would be round ${round}; the fix loop's ceiling is ${CEILING}.`);
-          err("A full review does not start a new loop for the same change. Review the fixes made");
-          err("since the last round with --since <tree> --final (once per loop), then report what is still open.");
+          err("A full review does not start a new loop for the same change; review the fixes since the last round.");
+          err(`Next: ${nextLoopStep(spent, BUCKET, CEILING)}.`);
           if (PIECE) err("A piece set fits in four pieces; the files no piece has read stay unreviewed.");
           exit(5);
         }
+        if (approved) closeChecksBeforeLastRound(REPO_ROOT, "a round past the ceiling");
         spendReview = () => {
           writeSpend(REPO_ROOT, BUCKET, { ...spent, rounds: spent.rounds + 1 });
           if (approved) recordPastCeiling(REPO_ROOT, BUCKET, round);
@@ -984,7 +1140,7 @@ the committed range PLUS uncommitted work; you are NOT reviewing a clean tree.`;
     // path never had this hole (its snapshot writes untracked files into a temp
     // index), so this is the two-arg form catching up. --exclude-standard keeps
     // build output and other gitignored noise out.
-    const allUntracked = gitPaths("ls-files", ["ls-files", "-z", "--others", "--exclude-standard"]);
+    const allUntracked = gitPaths("ls-files", ["ls-files", "-z", "--others", "--exclude-standard", ...NO_SCRATCH_LS]);
     // A piece keeps the changed paths its file names, compared as exact strings.
     const inPiece = (p: string): boolean => PIECE === null || PIECE.has(p);
     const changedFiles = allChanged.filter(inPiece);
@@ -1137,10 +1293,24 @@ ${diffBody}`;
     // An old /tmp ledger can disappear on restart. A completed independent
     // review already established that its stored pre-review tree was issued.
     const state = readState(reviewOwner());
+    let restartBase = "";
     if (!("corrupt" in state)) {
       const rs = state.state.repos[canonicalRepo(REPO_ROOT)];
       for (const r of [rs?.receipt, rs?.last, rs?.approvedReceipt])
         if (r?.status === "complete" && r.reviewer) known.add(r.tree);
+      // A standalone restart uses its proven trunk merge base as the clean
+      // snapshot. Review the full current diff with the normal follow-up budget.
+      const restart = rs?.receipt;
+      if (
+        restart?.restartedAfterLanding &&
+        restart.status === "incomplete" &&
+        restart.mode === "range" &&
+        restart.since === PREV_TREE &&
+        chomp(git(["rev-parse", "--verify", `${restart.base}^{tree}`], { quiet: true }).stdout) === PREV_TREE
+      ) {
+        known.add(PREV_TREE);
+        restartBase = restart.base;
+      }
     }
     if (process.env.CODE_REVIEW_LOOP_ID && known.size === 0) {
       err(
@@ -1166,11 +1336,14 @@ ${diffBody}`;
       exit(2);
     }
 
-    // An upstream-merge review reads only this branch's files and the covered
-    // ones that moved (audit-dedupe.ts mergeReviewPaths, handed over as
-    // CODE_REVIEW_PATHS_FILE). The rest of what the trunk imported is other
-    // sessions' reviewed work; diffing it made every review after merging a busy
-    // trunk too big to send. An empty
+    // An upstream-merge review reads only this build's work since its last
+    // review: what changed against the clean-merge baseline below, or, where
+    // none could be built, this branch's files and the covered ones that moved
+    // (audit-dedupe.ts mergeReviewPaths, handed over as CODE_REVIEW_PATHS_FILE).
+    // The rest of what the trunk imported, other rows' hunks in a shared file
+    // included, is other sessions' reviewed work; diffing it made every review
+    // after merging a busy trunk too big to send, and held one build on
+    // another's code. An empty
     // list reads nothing — git would read an empty pathspec file as "everything".
     const PATHS_FILE = process.env.CODE_REVIEW_BUCKET === "merge" ? (process.env.CODE_REVIEW_PATHS_FILE ?? "") : "";
     let only: string[] | null = null;
@@ -1184,6 +1357,184 @@ ${diffBody}`;
         exit(2);
       }
     }
+    // ── The clean-merge baseline ──
+    // When the delta since the last review holds a trunk merge, the receipt
+    // keeper hands over a baseline per repo (audit-dedupe.ts mergeBaseline,
+    // CODE_REVIEW_BASELINE_FILE): the last reviewed tree with only the trunk's
+    // import applied. This round diffs from it, so the reviewer reads this
+    // build's fixes and conflict resolutions and none of another row's hunks
+    // in a shared file; a file git could not merge as text is diffed from the
+    // last review as before. Each entry is recomputed here from the receipt
+    // the --since tree belongs to and refused (exit 2, nothing spent) unless it
+    // matches: a baseline is a narrower review, so it is never taken on trust.
+    const BASELINE_FILE = process.env.CODE_REVIEW_BASELINE_FILE ?? "";
+    let BASELINE: { tree: string; fallback: string[] } | null = null;
+    if (BASELINE_FILE !== "") {
+      const refuse = (why: string): never => {
+        err(`Error: CODE_REVIEW_BASELINE_FILE ${why} — no review ran.`);
+        return exit(2);
+      };
+      let entries: Record<string, Record<string, unknown>> = {};
+      try {
+        const v = JSON.parse(readFileSync(BASELINE_FILE, "utf8")) as unknown;
+        if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error("not a JSON object");
+        entries = v as Record<string, Record<string, unknown>>;
+      } catch (e) {
+        refuse(`could not be read: ${(e as Error).message}`);
+      }
+      const st = readState(reviewOwner());
+      if ("corrupt" in st) refuse(`cannot be checked: ${st.corrupt}`);
+      const rs = "state" in st ? st.state.repos[canonicalRepo(REPO_ROOT)] : undefined;
+      const prior = [rs?.last, rs?.approvedReceipt, rs?.receipt].find(
+        (r) => r?.status === "complete" && r.tree === PREV_TREE,
+      );
+      if (!prior) refuse(`names a baseline, but no completed review of ${PREV_TREE} is recorded`);
+      const self = canonicalRepo(REPO_ROOT);
+      for (const [root, e] of Object.entries(entries)) {
+        const at = `for ${root}`;
+        if (typeof e !== "object" || e === null) refuse(`${at} is not an object`);
+        const { prevTree, prevHead, prevMergeHead, incoming, tree, fallback } = e;
+        if (
+          typeof prevTree !== "string" ||
+          typeof prevHead !== "string" ||
+          typeof incoming !== "string" ||
+          typeof tree !== "string" ||
+          !(prevMergeHead === null || typeof prevMergeHead === "string") ||
+          !Array.isArray(fallback) ||
+          !fallback.every((x) => typeof x === "string")
+        )
+          refuse(`${at} does not hold prevTree, prevHead, prevMergeHead, incoming, tree and fallback`);
+        const primary = canonicalRepo(root) === self;
+        const companion = !primary && prior?.companionTrees?.[root] !== undefined;
+        if (!primary && !companion) refuse(`names ${root}, which is not the repo under review or a declared companion`);
+        const want = primary
+          ? { prevTree: prior?.tree, prevHead: prior?.head, prevMergeHead: prior?.mergeHead ?? null }
+          : {
+              prevTree: prior?.companionTrees?.[root],
+              prevHead: prior?.companionHeads?.[root],
+              prevMergeHead: prior?.companionMergeHeads?.[root] ?? null,
+            };
+        if (prevTree !== want.prevTree || prevHead !== want.prevHead || prevMergeHead !== want.prevMergeHead)
+          refuse(`${at} does not start from the last completed review's tree, HEAD and staged merge`);
+        if (!incomingParents(root, prevHead as string).includes(incoming as string))
+          refuse(`${at} names ${incoming}, which no trunk merge since the last review brought in`);
+        const again = mergeBaseline(
+          root,
+          prevTree as string,
+          prevHead as string,
+          prevMergeHead as string | null,
+          incoming as string,
+        );
+        if (again.tree === null) refuse(`${at} cannot be rebuilt: ${again.reason}`);
+        if (
+          again.tree !== tree ||
+          JSON.stringify([...(again.tree === null ? [] : again.fallback)].sort()) !==
+            JSON.stringify([...(fallback as string[])].sort())
+        )
+          refuse(`${at} does not match the baseline rebuilt from the review`);
+        if (again.tree === null) continue;
+        const now = primary ? nowTree : snapshotOf(root);
+        if (now === null) refuse(`${at}: the companion could not be snapshotted`);
+        TRUNK.set(canonicalRepo(root), {
+          repo: root,
+          prevTree: prevTree as string,
+          baselineTree: again.tree,
+          branchBase: branchBase(root, ""),
+          nowTree: now as string,
+          incoming: incoming as string,
+          base: again.base,
+          fallback: again.fallback,
+        });
+        if (primary) BASELINE = { tree: again.tree, fallback: again.fallback };
+      }
+      if (BASELINE) {
+        const b: { tree: string; fallback: string[] } = BASELINE;
+        if (only === null) only = baselineDelta(REPO_ROOT, PREV_TREE, b, nowTree);
+        err(
+          `[code-review] diffing from the clean-merge baseline ${b.tree.slice(0, 8)}: the trunk's own hunks are left out${b.fallback.length > 0 ? `; ${b.fallback.length} file(s) git could not merge as text are diffed from the last review` : ""}`,
+        );
+      }
+    }
+    /**
+     * The trunk commit that wrote each of <spots>, keyed as sortFindings looks
+     * a finding's file up (its change key, `./` dropped). Empty without a baseline.
+     */
+    trunkLinesAt = (spots: { file: string; line: number }[]): Map<string, Map<number, string>> => {
+      const out = new Map<string, Map<number, string>>();
+      if (TRUNK.size === 0) return out;
+      const byRepo = new Map<string, { key: string; file: string; line: number }[]>();
+      for (const s of spots) {
+        const key = spotKey(s.file);
+        const at = locate(key);
+        if (at) byRepo.set(at.root, [...(byRepo.get(at.root) ?? []), { key, file: at.file, line: s.line }]);
+      }
+      for (const [root, list] of byRepo) {
+        const t = TRUNK.get(root);
+        if (!t) continue;
+        const found = trunkImportedLines(t, list);
+        for (const s of list) {
+          const by = found.get(s.file)?.get(s.line);
+          if (by === undefined) continue;
+          let m = out.get(s.key);
+          if (!m) out.set(s.key, (m = new Map()));
+          m.set(s.line, by);
+        }
+      }
+      return out;
+    };
+    // ── Mapping a finding's spot to the repo its line is in ──
+    /** A spot's file as sortFindings looks it up: its change key, `./` dropped. */
+    function spotKey(file: string): string {
+      return asKeyIn(file, BUILD_CHANGE ?? new Set()).replace(/^\.\//, "");
+    }
+    /**
+     * The repo a spot key's line is in, and the path there: a companion key
+     * (`<root>::<path>`), an absolute path under a repo with a baseline (a
+     * companion file only its trunk moved is in no change, so it keeps its
+     * absolute spelling), else this repo. Null for an absolute path in none.
+     */
+    function locate(key: string): { root: string; file: string } | null {
+      const sep = key.indexOf("::");
+      if (sep >= 0) return { root: canonicalRepo(key.slice(0, sep)), file: key.slice(sep + 2) };
+      if (!key.startsWith("/")) return { root: canonicalRepo(REPO_ROOT), file: key };
+      for (const root of TRUNK.keys())
+        if (key.startsWith(`${root}/`)) return { root, file: key.slice(root.length + 1) };
+      return null;
+    }
+    // An open finding carried from an earlier round whose spot, mapped from
+    // the tree it was reported against to now through unchanged lines, is a
+    // line the trunk's import wrote is another row's code: it is noted, and
+    // the receipt closes it. One that does not map stays open.
+    if (TRUNK.size > 0 && OPEN_FINDINGS.length > 0) {
+      const moved: { finding: string; file: string; line: number; was: number }[] = [];
+      for (const f of OPEN_FINDINGS) {
+        // One about another worktree of the build closes by a verdict or a proof alone.
+        if (OPEN_ELSEWHERE.has(f)) continue;
+        const spot = spotOf(f);
+        const at = spot ? locate(spotKey(spot.file)) : null;
+        const t = at ? TRUNK.get(at.root) : undefined;
+        // Where its line number holds: this repo's tree, or the companion's, when it was reported.
+        const then =
+          at && (at.root === canonicalRepo(REPO_ROOT) ? OPEN_FINDINGS_AT[f] : OPEN_FINDINGS_IN[f]?.[at.root]);
+        if (!spot || !at || !t || !then) continue;
+        const h = hunksOf(t.repo, then, t.nowTree, at.file);
+        const line = h === null ? null : mapLine(spot.line, h, true);
+        if (line !== null) moved.push({ finding: f, file: spot.file, line, was: spot.line });
+      }
+      const lines = trunkLinesAt(moved);
+      for (const m of moved) {
+        // The trunk's answer is at the line's place now; the finding names it where it was.
+        const key = spotKey(m.file);
+        const label = lines.get(key)?.get(m.line);
+        const by =
+          label && trunkWriter(m.finding, key, m.was, BUILD_CHANGE, new Map([[key, new Map([[m.was, label]])]]));
+        if (!by) continue;
+        RELEASED.push(m.finding);
+        NOTED.push(trunkNoted(m.finding, by));
+        err(`[code-review] an open finding sits on a line the trunk's import wrote, noted: ${m.finding}`);
+      }
+      OPEN_FINDINGS = OPEN_FINDINGS.filter((f) => !RELEASED.includes(f));
+    }
     // ── A fix round does not re-review records ──
     // The build's write-up and the one-off scripts it saved as evidence are
     // records. Fix rounds that read them spend most of their blockers there:
@@ -1193,37 +1544,97 @@ ${diffBody}`;
     if (isWorkbench(REPO_ROOT)) {
       const named = findingFiles(OPEN_FINDINGS);
       const from = only ?? gitPaths("diff", ["diff", "-z", "--name-only", PREV_TREE, nowTree]);
-      const records = from.filter((p) => isRecord(p) && !named.has(p));
+      const records = from.filter((p) => isRecord(p, true) && !named.has(p));
       if (records.length > 0) {
         only = from.filter((p) => !records.includes(p));
         err(`[code-review] ${records.length} changed record(s) not re-reviewed: no open finding names them`);
       }
     }
+    // ── Another session's work merged in is not this build's ──
+    // A trunk merge counts as an integration (its own allowance and scope) only
+    // when it moves a file the approved review covered. One that moves none would
+    // be read here as this build's repair, and other sessions' work would carry
+    // the round past the size budget.
+    // The receipt names the build's whole change; a file outside it is left out.
+    // An upstream-merge review keeps its own path list.
+    // With a baseline the trunk's work is already in it, and what differs from
+    // it is the build's own, a conflict resolved to the trunk's side included:
+    // nothing is left out.
+    if (CHANGE_FILES !== null && process.env.CODE_REVIEW_BUCKET !== "merge" && BASELINE === null) {
+      const ours = CHANGE_FILES;
+      const from = only ?? gitPaths("diff", ["diff", "-z", "--name-only", PREV_TREE, nowTree]);
+      const theirs = from.filter((p) => !ours.has(p));
+      if (theirs.length > 0) {
+        only = from.filter((p) => ours.has(p));
+        err(
+          `[code-review] ${theirs.length} changed file(s) outside this build's change left out: work merged in from other sessions`,
+        );
+      }
+    }
     // `git diff` takes no pathspec file, so the paths follow `--` as literal
     // pathspecs (`:(literal)`, so a name holding `*` or `:` is not a pattern).
-    const scoped = only === null ? [] : ["--", ...only.map((p) => `:(literal)${p}`)];
-    const changedFiles =
-      only !== null && only.length === 0
-        ? []
-        : gitPaths("diff", ["diff", "-z", "--name-only", PREV_TREE, nowTree, ...scoped]);
-    const diffBody = only !== null && only.length === 0 ? "" : gitRead("diff", ["diff", PREV_TREE, nowTree, ...scoped]);
+    const literal = (list: string[]): string[] => ["--", ...list.map((p) => `:(literal)${p}`)];
+    const scoped = only === null ? [] : literal(only);
+    let changedFiles: string[];
+    let diffBody: string;
+    if (BASELINE !== null && only !== null) {
+      // From the baseline, except the files git could not merge as text,
+      // which are diffed from the last review as before.
+      const fb = new Set((BASELINE as { fallback: string[] }).fallback);
+      const parts = [
+        { from: (BASELINE as { tree: string }).tree, list: only.filter((p) => !fb.has(p)) },
+        { from: PREV_TREE, list: only.filter((p) => fb.has(p)) },
+      ].filter((x) => x.list.length > 0);
+      changedFiles = parts.flatMap((x) =>
+        gitPaths("diff", ["diff", "-z", "--name-only", x.from, nowTree, ...literal(x.list)]),
+      );
+      diffBody = parts
+        .map((x) => gitRead("diff", ["diff", x.from, nowTree, ...literal(x.list)]))
+        .filter((d) => d !== "")
+        .join("\n");
+    } else {
+      changedFiles =
+        only !== null && only.length === 0
+          ? []
+          : gitPaths("diff", ["diff", "-z", "--name-only", PREV_TREE, nowTree, ...scoped]);
+      diffBody = only !== null && only.length === 0 ? "" : gitRead("diff", ["diff", PREV_TREE, nowTree, ...scoped]);
+    }
 
     // Converged. Nothing was edited between the last review and this one, so there
     // is no new surface and another vendor call would re-read settled code — the
     // precise waste this mode exists to stop. Exit 4 says "stop the loop and
     // approve", which is a different claim from the exit 1 below.
     // A round that judges the builder's evidence runs even with no source
-    // change: a finding the builder disproves needs a review, not a code edit
-    // (Codex's review, 2026-11-22).
+    // change: a finding the builder disproves needs a review, not a code edit.
     if (diffBody === "" && CHANGED_COVERAGE.length === 0 && REBUTTALS.size === 0) {
       err("[code-review] nothing changed since the last round — the fix loop has converged.");
+      // A fix in another worktree of the build changes nothing here, so the
+      // round that judges it runs on the builder's evidence.
+      for (const f of OPEN_FINDINGS.filter((x) => OPEN_ELSEWHERE.has(x))) {
+        const key = [...findingFiles([f])].find((k) => k.startsWith("/") && k.includes("::") && !CHANGE_FILES?.has(k));
+        const where = key ? `in another worktree of this build (${key.slice(0, key.indexOf("::"))})` : "kept open";
+        err(`[code-review] still open, ${where}: ${findingId(f)} ${f}`);
+        err(
+          `Fix it there, then run this round again with the evidence: a file holding "${findingId(f)}: <what was fixed and the test that shows it>", given as validate.ts --rebuttal <file> (CODE_REVIEW_REBUTTAL_FILE).`,
+        );
+      }
       exit(4);
     }
 
+    const BUCKET: Bucket =
+      process.env.CODE_REVIEW_BUCKET === "merge" ? "merge" : process.env.CODE_REVIEW_BUCKET === "qa" ? "qa" : "build";
+    const spent = readSpend(REPO_ROOT, BUCKET);
     const diffBytes = bytes(diffBody);
     if (diffBytes > MAX_DIFF_BYTES) {
       err(`Error: follow-up diff is ${diffBytes} bytes, over the ${MAX_DIFF_BYTES}-byte budget.`);
       err("Refusing rather than reviewing a truncated slice.");
+      if (restartBase !== "") {
+        err(`Review the current change in pieces with ${restartBase} HEAD --slice <file>.`);
+        if (spent && "unknown" in spent)
+          err(`Restore the round counter before reviewing the pieces: ${spent.unknown}.`);
+        else if (spent && spent.rounds + 2 > CEILING && !pastCeilingApproval(PAST_CEILING_BY))
+          err("The ordinary review rounds are spent. The pieces need the user's dated authorization before review.");
+      }
       exit(1);
     }
 
@@ -1235,20 +1646,19 @@ ${diffBody}`;
     // the vendor calls were already spent. Round 1 is the two-arg full review, so
     // the Nth `--since` call is round N+1, and round CEILING + 1 is refused.
     //
-    // Keyed on `loopKey`: the session id (or the worktree when a harness sets
-    // none, so the cap holds on every harness) and the repo under review.
+    // Keyed on the session id and the repo, and the landing epoch (`counterKey`);
+    // outside T3 the close's thread id stands in for the session, so the cap
+    // holds on every harness.
     //
     // It counts rounds within ONE owner's fix loop on one repo. Nothing resets
     // it: not a repeated full review (see the two-arg branch), not a new
-    // executor child, not a content, scope or base change.
+    // executing thread or shell, not a content, scope or base change. A proven
+    // landing of the thread's earlier change starts a fresh epoch's counter for
+    // the next change (audit-dedupe.ts landingEpoch); the spent one stays as it is.
     // Spending lives with the receipt (audit-dedupe.ts): durable per owner and
     // repo, in the build bucket or, for /qa's edits, the qa bucket.
-    const BUCKET: Bucket =
-      process.env.CODE_REVIEW_BUCKET === "merge" ? "merge" : process.env.CODE_REVIEW_BUCKET === "qa" ? "qa" : "build";
-    const spent = readSpend(REPO_ROOT, BUCKET);
     if (spent !== null && "unknown" in spent) {
-      err(`Error: ${spent.unknown} — treating this audit's review allowance as spent.`);
-      err("Restore the counter, or get the user's authorization to exceed the allowance; never reset it.");
+      err(`Error: ${nextLoopStep(spent, BUCKET, CEILING)}. This audit's review allowance is treated as spent.`);
       exit(5);
     }
     if (spent !== null) {
@@ -1267,27 +1677,34 @@ ${diffBody}`;
           exit(2);
         }
         if (spent.final) {
-          err("Error: the final review already ran in this fix loop. Stop: fix what it found, then report");
-          err("what is still open in the implement-audit: trailer and the summary.");
+          err(`Error: the final review already ran in this fix loop; ${nextLoopStep(spent, BUCKET, CEILING)}.`);
           exit(5);
         }
         spendReview = () => {
           writeSpend(REPO_ROOT, BUCKET, { ...spent, final: true });
           err(`[code-review] final review past the round-${CEILING} ceiling — the loop ends after it`);
         };
+      } else if (round > CEILING && spent.final && RECEIPT && (spent.closing ?? 0) < MAX_CLOSING) {
+        // Before the user's past-ceiling words: an approval left in the environment
+        // must not turn the closing rounds back into open-ended reviews.
+        const n = (spent.closing ?? 0) + 1;
+        CLOSING = true;
+        LAST_CLOSING = n === MAX_CLOSING;
+        spendReview = () => {
+          writeSpend(REPO_ROOT, BUCKET, { ...spent, closing: n });
+          err(`[code-review] closing round ${n} of at most ${MAX_CLOSING}: rechecks the bugs already found`);
+        };
       } else if (round > CEILING && pastCeilingApproval(PAST_CEILING_BY)) {
+        closeChecksBeforeLastRound(REPO_ROOT, "a round past the ceiling");
         spendReview = () => {
           writeSpend(REPO_ROOT, BUCKET, { ...spent, rounds: prior + 1 });
           recordPastCeiling(REPO_ROOT, BUCKET, round);
         };
       } else if (round > CEILING) {
-        landWordsRefusal();
         err(
           `Error: the fix loop has reached the round-${CEILING} ceiling — another round mostly re-opens ground earlier rounds already touched.`,
         );
-        err(`Refusing round ${round}. Report what is still open in the implement-audit: trailer and the summary.`);
-        err("The third repair still gets its one review: --since <tree> --final, once per loop.");
-        err("A bug that review finds holds the change: tell the user exactly what still fails.");
+        err(`Refusing round ${round}: ${nextLoopStep(spent, BUCKET, CEILING)}.`);
         exit(5);
       } else {
         spendReview = () => {
@@ -1296,7 +1713,13 @@ ${diffBody}`;
         };
       }
     }
+    if (LAST_CLOSING) closeChecksBeforeLastRound(REPO_ROOT, "the last closing round");
 
+    // A declared companion file this round moved (`<root>::<path>`, from the
+    // receipt) is one of its files too, so a regression there holds the change
+    // rather than being filed LATE. So is a file a repair changed in another
+    // worktree of the build.
+    ROUND_FILES = new Set([...changedFiles, ...CHANGED_COVERAGE.filter((k) => k.includes("::")), ...MOVED_ELSEWHERE]);
     SUBJECT_LABEL = `fixes since ${PREV_TREE.slice(0, 8)}`;
     // The reviewer is told what it is looking at. Without this it reads a diff of
     // fixes as if it were fresh feature code, reports that the surrounding
@@ -1320,10 +1743,9 @@ there with "caused by <the changed file:line>". Do not hunt the rest of the
 file for something to say.
 
 If the repairs are correct, report no findings (NO_FINDINGS).`;
+    let openBlock = "";
     if (RECEIPT && OPEN_FINDINGS.length > 0) {
-      ROUND_NOTE = `${ROUND_NOTE}
-
-EARLIER FINDINGS STILL OPEN. The last review reported these. This round's
+      openBlock = `EARLIER FINDINGS STILL OPEN. The last review reported these. This round's
 frame has a third key, "verdicts", beside "findings" and "coverage": one entry
 per finding below, by its id, exactly once —
 {"id": "<id>", "verdict": "fixed" | "disproved" | "open", "evidence": "<what you read or traced>"}
@@ -1332,17 +1754,54 @@ per finding below, by its id, exactly once —
              outside the spec's supported inputs and gets the spec's fallback.
   open       it still fails: give the input and the wrong result it gets.
 Do not repeat an open finding as a finding line; its verdict keeps it open.
-${OPEN_FINDINGS.map((f) => {
+${
+  OPEN_FINDINGS.some((f) => f.includes("::"))
+    ? `A path written <folder>::<path> is that path in another worktree of this build:
+read it there, as it is now. The builder's text beside such a finding is the
+evidence of its fix there, or that it is not a bug.
+`
+    : ""
+}${OPEN_FINDINGS.map((f) => {
   const id = findingId(f);
   const r = REBUTTALS.get(id);
-  return `  ${id}  ${f}${r ? `\n          the builder's evidence that it is not a bug: ${r}` : ""}`;
+  const says = f.includes("::") ? "of the fix, or that it is not a bug" : "that it is not a bug";
+  return `  ${id}  ${f}${r ? `\n          the builder's evidence ${says}: ${r}` : ""}`;
 }).join("\n")}`;
+      ROUND_NOTE = `${ROUND_NOTE}
+
+${openBlock}`;
       SHOWN = OPEN_FINDINGS;
+    }
+    if (CLOSING) {
+      ROUND_NOTE = `THIS IS A CLOSING ROUND. The final review has run. This round
+rechecks the bugs already found; it does not look for new ones.
+
+Answer only these:
+  1. Give every earlier finding listed as still open its verdict (below).
+     "fixed" needs the repair to make the finding's own witness input give the
+     right result, with a test that feeds that input. "open" means that same
+     witness input still gives the wrong result; a different input that fails
+     is a new finding (item 3), not a reason to keep this one open.
+  2. Report a new bug only when these repairs broke behavior that worked
+     before them. Write it as
+     [must-fix] <changed file:line> REGRESSION: <input> gave <right result>
+     before these repairs and now gives <wrong result>
+     A break in an unchanged caller is written at the caller, ending with
+     "caused by <the changed file:line>" that broke it.
+  3. Do not look for other bugs. One you notice anyway is still reported, as
+     an ordinary finding line: it does not hold the change, and the builder
+     ${LAST_CLOSING ? "records it in the build's report, since no review is left for a fix" : "fixes it with a test before the next closing round"}.
+
+If the repairs close the findings and break nothing, report no findings
+(NO_FINDINGS).
+
+${openBlock}`;
     }
     if (FINAL) {
       ROUND_NOTE = `THIS IS THE FINAL REVIEW of this fix loop: the round-${CEILING} ceiling has been
-reached and no further round will run. Report only real bugs these repairs
-cause or expose: anything you report holds the change for the user.
+reached. Later rounds only recheck the bugs already found, so this is the last
+review that looks for new ones. Report only real bugs these repairs cause or
+expose: each holds the change until a later round judges it fixed.
 
 ${ROUND_NOTE}`;
     }
@@ -1351,7 +1810,7 @@ ${ROUND_NOTE}`;
     // diff's files would put the settled code back in front of the reviewer that
     // `--since` exists to keep out — the 34-round failure described at the top of
     // this file, arriving by a different door.
-    const blastPack = blastRadiusPack(changedFiles, diffBody, PREV_TREE);
+    const blastPack = blastRadiusPack(changedFiles, diffBody, (BASELINE as { tree: string } | null)?.tree ?? PREV_TREE);
     SUBJECT = `CHANGED FILES (since the last review round):
 ${changedFiles.join("\n") || "(none)"}
 ${blastPack ? `\n${blastPack}` : ""}
@@ -1489,8 +1948,7 @@ another session's code and does not count against this change.
 
 Improvements a user would expect that nobody asked for — a related case the
 spec missed, a better fallback, a clearer message — are [idea] lines: at most 5,
-outside the cap below. They never hold the change; they become its
-improvements row.
+outside the cap below. They are recorded for the builder to assess separately.
 
 OUTPUT CAP: at most 8 NEW findings, ranked by severity. If you have more than
 8, the top 8 displace the rest. An earlier finding this prompt lists as still
@@ -1663,6 +2121,11 @@ narration and no review output. Do the review and reply with ONLY ${
     const writeResult = (lines: string, coverage: Coverage[], attempt: number, verdicts: FrameVerdict[]): void => {
       if (!RECEIPT) return;
       try {
+        // validate.ts keeps this file in a folder of its own under the temp
+        // folder, which a process can empty while a reviewer runs; the chain
+        // survives that by asking the backup (policy-chain.ts), so the backup's
+        // verdict must not be lost here for want of the folder.
+        mkdirSync(dirname(RESULT_FILE), { recursive: true });
         writeFileSync(
           RESULT_FILE,
           `${JSON.stringify({
@@ -1674,6 +2137,8 @@ narration and no review output. Do the review and reply with ONLY ${
             verdicts,
             ideas: IDEAS,
             noted: NOTED,
+            late: LATE,
+            released: RELEASED,
           })}\n`,
         );
       } catch (e) {
@@ -1690,7 +2155,7 @@ narration and no review output. Do the review and reply with ONLY ${
         exit(2);
       }
       const bucket: Bucket = process.env.CODE_REVIEW_BUCKET === "qa" ? "qa" : "build";
-      const key = loopKey(REPO_ROOT, bucket);
+      const key = counterKey(REPO_ROOT, bucket);
       if (key !== "") {
         const { dir } = roundDirs(bucket);
         mkdirSync(dir, { recursive: true });
@@ -1712,7 +2177,11 @@ narration and no review output. Do the review and reply with ONLY ${
       // return, so one gate's contract cannot bleed onto another's answer.
       const RC = REVIEWER_OVERRIDE_BY
         ? claudeReview(PROMPT_FILE, RAW_OUT, REPO_ROOT, looksLikeAReview, SLOT_TIMEOUT)
-        : policyRunChain("adversarial-review", PROMPT_FILE, { out: RAW_OUT, validator: looksLikeAReview });
+        : policyRunChain("adversarial-review", PROMPT_FILE, {
+            out: RAW_OUT,
+            validator: looksLikeAReview,
+            reviewer: requestedReviewer,
+          });
 
       // 125: every vendor was alive and answered, and none produced a review. That
       // is exactly what the re-ask below is for. An unusable answer spends no round. A
@@ -1743,7 +2212,7 @@ narration and no review output. Do the review and reply with ONLY ${
       }
 
       if (RC === 124) {
-        err(`Error: every vendor in the chain timed out at ${SLOT_TIMEOUT}s per slot. Review did NOT complete.`);
+        err(`Error: the review chain ended on a timeout (${SLOT_TIMEOUT}s per slot). Review did NOT complete.`);
         exit(124);
       }
 
@@ -1759,13 +2228,31 @@ narration and no review output. Do the review and reply with ONLY ${
       // Ideas and findings outside this build's change never hold it; both
       // reach the receipt for the build's report (sortFindings).
       if (RECEIPT && count > 0) {
-        const sorted = sortFindings(findings.split("\n"), CHANGE_FILES, OPEN_FINDINGS);
+        // Each cited path is read as the changed file it names before anything
+        // matches on it, so a shortened one cannot pass as another session's.
+        const found = findings.split("\n").map((l) =>
+          resolveFinding(l, {
+            ...OTHERS,
+            change: CHANGE_FILES,
+            repo: canonicalRepo(REPO_ROOT),
+            exists: (p) => existsSync(join(REPO_ROOT, p)),
+          }),
+        );
+        const trunkLines = trunkLinesAt(found.flatMap((l) => spotOf(l) ?? []));
+        const sorted = sortFindings(found, BUILD_CHANGE, OPEN_FINDINGS, trunkLines);
         IDEAS = sorted.ideas;
-        NOTED = sorted.noted;
+        NOTED = [...NOTED.filter((n) => RELEASED.some((r) => n.startsWith(r))), ...sorted.noted];
         for (const l of NOTED) err(`[code-review] outside this build's change, noted: ${l}`);
         for (const l of IDEAS) err(`[code-review] an idea, not a bug: ${l}`);
-        findings = sorted.kept.length > 0 ? `${sorted.kept.join("\n")}\n` : "";
-        count = sorted.kept.length;
+        let kept = sorted.kept;
+        if (CLOSING) {
+          const closing = closingFindings(kept, ROUND_FILES, OPEN_FINDINGS);
+          LATE = closing.late;
+          for (const l of LATE) err(`[code-review] new in a closing round, fix it with a test: ${l}`);
+          kept = closing.held;
+        }
+        findings = kept.length > 0 ? `${kept.join("\n")}\n` : "";
+        count = kept.length;
       }
 
       if (count > 0) {

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "layer-1.ts");
 const TMP = mkdtempSync(join(tmpdir(), "layer-1-test-"));
@@ -52,7 +53,7 @@ function run(stdin: string, opts: { repo?: string; cwd?: string }): { rc: number
     input: stdin === "" ? "" : stdin.split("\n").map((f) => `${f}\0`).join(""),
     cwd: opts.cwd,
     env,
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status ?? -1, out: r.stdout, all: `${r.stdout}${r.stderr}` };
 }
@@ -161,7 +162,7 @@ test("case5c no-make-declared-target-fails-not-skips", () => {
     encoding: "utf8",
     input: "tools/gen/main.go\0",
     env: { ...process.env, CLAUDE_PROJECT_DIR: repo, PATH: empty },
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   assert.equal(r.status, 1, `${r.stdout}${r.stderr}`);
   assert.ok(r.stdout.includes("FAIL: layer-1 lint (tools/gen)"), `${r.stdout}${r.stderr}`);
@@ -279,7 +280,7 @@ test("case10 newline-named-file-is-one-path", { skip: noNpm }, () => {
     encoding: "utf8",
     input: "apps/a/nl\nhere.ts\0",
     env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
-    timeout: 120000,
+    timeout: CHILD_LIMIT_MS,
   });
   const all = `${r.stdout}${r.stderr}`;
   assert.equal(r.status, 0, all);

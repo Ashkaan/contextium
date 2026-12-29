@@ -24,6 +24,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -31,6 +32,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "write-root.sh");
@@ -132,7 +134,7 @@ interface Run {
 }
 
 function run(cwd: string, args: string[], env: Record<string, string> = E, script = SCRIPT): Run {
-  const r = spawnSync("bash", [script, ...args], { encoding: "utf8", cwd, env, timeout: 180_000 });
+  const r = spawnSync("bash", [script, ...args], { encoding: "utf8", cwd, env, timeout: CHILD_LIMIT_MS });
   return {
     rc: r.status,
     out: `${r.stdout}${r.stderr}`.replace(/\n+$/, ""),
@@ -484,8 +486,33 @@ test("thread.ts and trunk.ts are run through node, never the .sh", () => {
   const dir = join(root, ".agents/skills/close/scripts");
   mkdirSync(dir, { recursive: true });
   mkdirSync(join(root, ".agents/packages/cli-exit"), { recursive: true });
-  for (const f of ["write-root.sh", "harness.sh", "lock.sh", "thread.ts", "t3-db.ts", "trunk.ts"]) copyFileSync(join(HERE, f), join(dir, f));
-  copyFileSync(join(HERE, "../../../packages/cli-exit/cli-exit.ts"), join(root, ".agents/packages/cli-exit/cli-exit.ts"));
+  for (const f of [
+    "write-root.sh",
+    "harness.sh",
+    "lock.sh",
+    "thread.ts",
+    "t3-db.ts",
+    "trunk.ts",
+    "retired-title.ts",
+  ])
+    copyFileSync(join(HERE, f), join(dir, f));
+  copyFileSync(
+    join(HERE, "../../../packages/cli-exit/cli-exit.ts"),
+    join(root, ".agents/packages/cli-exit/cli-exit.ts"),
+  );
+  // t3-db.ts reads its thread times through the shared calendar check.
+  mkdirSync(join(root, ".agents/packages/calendar-day"), { recursive: true });
+  copyFileSync(
+    join(HERE, "../../../packages/calendar-day/calendar-day.ts"),
+    join(root, ".agents/packages/calendar-day/calendar-day.ts"),
+  );
+  // thread.ts reads the handoff note.
+  mkdirSync(join(root, ".agents/skills/implement/scripts"), { recursive: true });
+  copyFileSync(
+    join(HERE, "../../implement/scripts/handoff-note.ts"),
+    join(root, ".agents/skills/implement/scripts/handoff-note.ts"),
+  );
+
   const trap = join(TMP, "sh-ran");
   for (const stem of ["thread", "trunk"]) {
     writeFileSync(
@@ -599,4 +626,23 @@ test("a thread id with a colon gets a legal branch name", () => {
     ledger.includes(`\tsession/mcp-dddddddd-1111-2222-3333-666666666666\n`),
     `the ledger records that branch: ${ledger}`,
   );
+});
+
+// ── A satellite handed to a successor thread ──────
+
+test("a satellite moved into a successor's ledger is that successor's answer, not a new worktree", () => {
+  // The predecessor's satellite of LIB, adopted by the successor at resume:
+  // the ledger row moved; the path still carries the predecessor's id.
+  const succ = "cccccccc-1111-2222-3333-444444444444";
+  const moved = run(T3_WT, [LIB]).out;
+  assert.ok(existsSync(moved), moved);
+  const dir = join(FAKE_HOME, ".cache/workbench/threads", succ);
+  mkdirSync(dir, { recursive: true });
+  const shared = realpathSync(LIB);
+  writeFileSync(join(dir, "worktrees"), `${moved}\t${shared}\tt3/${TID}\n`);
+  const r = run(T3_WT, [LIB], { ...E, WORKBENCH_THREAD_ID: succ });
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.stdout, moved, "the successor writes in the satellite it adopted");
+  assert.ok(!existsSync(join(FAKE_HOME, ".cache/workbench/worktrees", basename(dirname(moved)), succ)));
+  assert.equal(readFileSync(join(dir, "worktrees"), "utf8").split("\n").filter(Boolean).length, 1);
 });

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "triage.ts");
 const tmp = mkdtempSync(join(tmpdir(), "triage-test-"));
@@ -33,7 +34,7 @@ function project(
   root: string,
   slug: string,
   fm: Record<string, string>,
-  rows: Array<[string, string, string, string, string]>,
+  rows: Array<[string, string, string, string, string, string?]>,
 ): void {
   const dir = join(root, "projects", "t", `2026-01-01_${slug}`);
   mkdirSync(dir, { recursive: true });
@@ -41,7 +42,9 @@ function project(
     .map(([k, v]) => `${k}: ${v}`)
     .join("\n");
   writeFileSync(join(dir, "README.md"), `---\n${front}\n---\n\n# P\n`);
-  const table = rows.map(([id, sub, dep, st, ss]) => `| ${id} | ${sub} | i | s | ${dep} | ${st} | ${ss} |`).join("\n");
+  const table = rows
+    .map(([id, sub, dep, st, ss, scope = "s"]) => `| ${id} | ${sub} | i | ${scope} | ${dep} | ${st} | ${ss} |`)
+    .join("\n");
   writeFileSync(join(dir, "ROADMAP.md"), `# Roadmap: ${slug}\n\n${HDR}\n${table}\n`);
 }
 
@@ -64,7 +67,7 @@ function run(root: string, ...args: string[]) {
     ["--experimental-strip-types", SUT, ...args, "--root", root, "--today", TODAY],
     {
       encoding: "utf8",
-      timeout: 60_000,
+      timeout: CHILD_LIMIT_MS,
     },
   );
   if (r.error) throw r.error;
@@ -91,6 +94,18 @@ const BLOCKED = repo((root, commit) => {
     ["R4", "d", "zeta-vendor R1", "planned", "—"],
   ]);
   project(root, "idle-active", { status: "active" }, [["R1", "a", "—", "planned", "—"]]);
+  // A dated result still owed is Blocked, sorted by its date.
+  project(root, "eta-due", { status: "blocked", "blocked-on": '"R6: 2026-11-05 the seller answers"' }, [
+    ["R6", "seller reply", "—", "blocked: 2026-11-05 the seller answers", "manual"],
+    ["R7", "act on it", "R6", "planned", "—"],
+  ]);
+  project(root, "theta-lapsed", { status: "blocked", "blocked-on": '"R1: 2026-10-29 the printer sends proof"' }, [
+    ["R1", "proof", "—", "blocked: 2026-10-29 the printer sends proof", "manual"],
+  ]);
+  // Due today is not late yet: check-staleness calls it overdue tomorrow.
+  project(root, "iota-today", { status: "blocked", "blocked-on": '"R2: 2026-10-31 the reply"' }, [
+    ["R2", "reply", "—", "blocked: 2026-10-31 the reply", "manual"],
+  ]);
   commit("2026-10-01");
   project(root, "delta-mine", { status: "blocked", "blocked-on": '"R5: Robin to sign the form"' }, [
     ["R5", "e", "—", "blocked: Robin to sign the \\| form", "manual"],
@@ -101,27 +116,40 @@ const BLOCKED = repo((root, commit) => {
 test("blocked: the user's moves first, then passed dates, others, projects, future dates; each with its wait", () => {
   const r = run(BLOCKED, "blocked");
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /^\*\*Blocked — 5\*\*\n\n\| # \| Project \| Row \| Waiting on \| Whose move \| Waiting \|\n/);
+  assert.match(r.out, /^\*\*Blocked — 8\*\*\n\n\| # \| Project \| Row \| Waiting on \| Whose move \| Waiting \|\n/);
   assert.deepEqual(rowsOf(r.out), [
     ["1", "delta-mine", "R5", "Robin to sign the \\| form", "you", "10 days"],
     ["2", "beta-passed", "R3", "until 10-30: the quote expired", "date passed 10-30", "30 days"],
-    ["3", "zeta-vendor", "R1", "the supplier's next firmware build", "others", "30 days"],
-    ["4", "gamma-dep", "R4", "waits on zeta-vendor R1", "project", "—"],
-    ["5", "alpha-later", "R2", "until 11-15: the quote", "date 11-15", "30 days"],
+    ["3", "theta-lapsed", "R1", "10-29: the printer sends proof", "date passed 10-29", "30 days"],
+    ["4", "zeta-vendor", "R1", "the supplier's next firmware build", "others", "30 days"],
+    ["5", "gamma-dep", "R4", "waits on zeta-vendor R1", "project", "—"],
+    ["6", "iota-today", "R2", "10-31: the reply", "date 10-31", "30 days"],
+    ["7", "eta-due", "R6", "11-05: the seller answers", "date 11-05", "30 days"],
+    ["8", "alpha-later", "R2", "until 11-15: the quote", "date 11-15", "30 days"],
   ]);
-  assert.match(r.out, /\nAnswer by number: `unblock`, `until <date>`, `done`, `drop`, or a new wait\.\n$/);
+  assert.match(
+    r.out,
+    /\nAnswer by number: `unblock`, `until <date>`, `extend <date>`, `done`, `drop`, or a new wait\.\n$/,
+  );
 });
 
 const MONITORED = repo((root, commit) => {
   project(root, "watch-soon", { status: "monitor", "monitoring-until": '"2026-11-01 — R1: soon"' }, [
-    ["R1", "soon-watch", "—", "blocked: 2026-11-01", "—"],
-    ["R2", "later", "—", "blocked: 2026-12-01 a second watch", "—"],
+    ["R1", "soon-watch", "—", "blocked: 2026-11-01", "—", "Verification only"],
+    ["R2", "later", "—", "blocked: 2026-12-01 a second watch", "—", "Verification only"],
   ]);
   project(root, "watch-lapsed", { status: "monitor", "monitoring-until": '"2026-10-30 — R7: x"' }, [
-    ["R7", "x", "—", "blocked: 2026-10-30 the first nightly run posts its report and a summary", "—"],
+    [
+      "R7",
+      "x",
+      "—",
+      "blocked: 2026-10-30 the first nightly run posts its report and a summary",
+      "—",
+      "Verification only",
+    ],
   ]);
   project(root, "watch-today", { status: "monitor", "monitoring-until": '"2026-10-31 — R1: t"' }, [
-    ["R1", "t", "—", "blocked: 2026-10-31 today's check", "—"],
+    ["R1", "t", "—", "blocked: 2026-10-31 today's check", "—", "Verification only"],
     ["R2", "done-one", "—", "done", "—"],
   ]);
   commit("2026-10-01");
@@ -132,10 +160,10 @@ test("monitored: lapsed first, what each watch waits for, the end and what is le
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(rowsOf(r.out), [
     ["1", "watch-lapsed", "R7", "the first nightly run posts its report and…", "2026-10-30", "lapsed 1 day"],
-    ["2", "watch-today", "R1", "today's check", "2026-10-31", "ends today"],
+    ["2", "watch-today", "R1", "today's check", "2026-10-31", "due today"],
     ["3", "watch-soon", "R1 (+1)", "soon-watch", "2026-11-01", "1 day"],
   ]);
-  assert.match(r.out, /^\*\*Monitoring — 3\*\*\n/);
+  assert.match(r.out, /^\*\*Dated checks — 3\*\*\n/);
 });
 
 const MINE = repo((root, commit) => {
@@ -187,7 +215,7 @@ test("nothing to show prints the heading with 0 and nothing else", () => {
     commit("2026-10-01");
   });
   assert.equal(run(root, "blocked").out, "**Blocked — 0**\n");
-  assert.equal(run(root, "monitored").out, "**Monitoring — 0**\n");
+  assert.equal(run(root, "monitored").out, "**Dated checks — 0**\n");
   assert.equal(run(root, "mine").out, "**Waiting on you — 0**\n");
 });
 
@@ -243,10 +271,13 @@ test("a long table through a slow pipe arrives whole, with its answer line", () 
       "-c",
       `"${process.execPath}" --experimental-strip-types "${SUT}" blocked --root "${root}" --today ${TODAY} | { sleep 1; cat; }`,
     ],
-    { encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 * 1024 },
+    { encoding: "utf8", timeout: CHILD_LIMIT_MS, maxBuffer: 64 * 1024 * 1024 },
   );
   assert.equal(rowsOf(r.stdout).length, N);
-  assert.match(r.stdout, /\nAnswer by number: `unblock`, `until <date>`, `done`, `drop`, or a new wait\.\n$/);
+  assert.match(
+    r.stdout,
+    /\nAnswer by number: `unblock`, `until <date>`, `extend <date>`, `done`, `drop`, or a new wait\.\n$/,
+  );
   assert.ok(Buffer.byteLength(r.stdout) > 64 * 1024, "the table outgrows one pipe buffer");
 });
 

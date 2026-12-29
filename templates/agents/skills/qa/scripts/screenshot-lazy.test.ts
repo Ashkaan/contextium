@@ -43,7 +43,10 @@ function lastPart(runDir: string): string {
   assert.ok(path, `no shot of / in ${runDir}`);
   return path;
 }
+// This suite's browsers keep their shared-memory files in TMPDIR, and Chromium can leave one at exit;
+// the suite, the programs it starts and their browsers all write in a folder it removes.
 const tmp = mkdtempSync(join(tmpdir(), "qa-lazy-"));
+process.env.TMPDIR = tmp;
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 // A 200x200 solid red PNG, made once with ImageMagick.

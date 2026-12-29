@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SUT = join(dirname(fileURLToPath(import.meta.url)), "parse-review-output.ts");
 
@@ -30,7 +31,7 @@ function runWith(args: string[], input: string) {
     // Node 22 prints a type-stripping warning on stderr, which these cases read.
     env: { ...process.env, NODE_NO_WARNINGS: "1" },
     input,
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   if (r.error) throw r.error;
   const lines = r.stdout.split("\n");
@@ -72,7 +73,10 @@ test("consensus: every finding resolved", () => {
 
 // ── 3. open: an [open] verdict, interleaved ───────────────────────────────
 test("open: a finding still open, interleaved", () => {
-  const r = run("[open] F1 the cap still lets a 3h hang through\n[resolved] F2\n[open] F3 the schema is still mirrored\n", "F1,F2,F3");
+  const r = run(
+    "[open] F1 the cap still lets a 3h hang through\n[resolved] F2\n[open] F3 the schema is still mirrored\n",
+    "F1,F2,F3",
+  );
   assert.equal(r.rc, 0, "an open finding exits 0 (the verdict is in the output, not the code)");
   assert.equal(r.line(1), "resolved-count: 1");
   assert.equal(r.line(2), "open-count: 2");

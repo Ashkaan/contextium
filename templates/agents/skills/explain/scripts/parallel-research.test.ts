@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SUT = join(HERE, "parallel-research.ts");
@@ -92,7 +93,7 @@ interface Run {
 function run(stubs: string, policy: string, ...args: string[]): Run {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", SUT, ...args], {
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: CHILD_LIMIT_MS,
     env: { PATH: `${stubs}${delimiter}${SYS}`, HOME: "/tmp", DEBATE_POLICY_JSON: policy },
   });
   return { rc: r.status, out: r.stdout, err: r.stderr };

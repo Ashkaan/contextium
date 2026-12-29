@@ -33,13 +33,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 // node:sqlite through a child Node that has it (tests/sqlite-child.ts): on
 // Node 22.5–22.12 it loads only behind a flag this suite cannot give itself.
 import { DatabaseSync } from "../close/scripts/tests/sqlite-child.ts";
 import { policyRunChain, spawnCapped, type Validator } from "./policy-chain.ts";
+import { CHILD_LIMIT_MS } from "../../packages/test-limits/test-limits.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = spawnSync("git", ["-C", SCRIPT_DIR, "rev-parse", "--show-toplevel"], {
@@ -131,13 +132,18 @@ writeFileSync(EMPTY_PROMPT, "");
 function mkstub(path: string, body: string): void {
   exe(path, `#!/usr/bin/env bash\nset -uo pipefail\n${body}\n`);
 }
+// A path as one bash word, whatever the temp folder's name holds (a space, an
+// apostrophe): every path a stub's source names goes through this.
+function shq(s: string): string {
+  return `'${s.replaceAll("'", "'\\''")}'`;
+}
 mkstub(`${TMP}/say-codex.sh`, 'echo "[must-fix] from codex"');
 mkstub(`${TMP}/say-grok.sh`, 'printf "{\\"text\\":\\"[must-fix] from grok\\"}\\n"');
 mkstub(
   `${TMP}/say-claude.sh`,
-  `printf '%s\\n' "$@" > '${TMP}/claude-argv.txt'; cat > '${TMP}/claude-stdin.txt'; echo '{"type":"result","is_error":false,"result":"[must-fix] from claude"}'`,
+  `printf '%s\\n' "$@" > ${shq(`${TMP}/claude-argv.txt`)}; cat > ${shq(`${TMP}/claude-stdin.txt`)}; echo '{"type":"result","is_error":false,"result":"[must-fix] from claude"}'`,
 );
-mkstub(`${TMP}/record-args.sh`, `printf '%s\\n' "$@" > '${TMP}/argv.txt'; echo '{"text":"ok"}'`);
+mkstub(`${TMP}/record-args.sh`, `printf '%s\\n' "$@" > ${shq(`${TMP}/argv.txt`)}; echo '{"text":"ok"}'`);
 mkstub(`${TMP}/no-trailing-newline.sh`, 'printf "[nit] last line with no newline"');
 mkstub(`${TMP}/say-slot.sh`, 'echo "[must-fix] slot=$WORKBENCH_REVIEW_SLOT"');
 mkstub(`${TMP}/echo-prompt-bytes.sh`, "wc -c < /dev/stdin");
@@ -209,6 +215,7 @@ test("review excludes each artifact author, including a primary or backup author
     ["grok", "codex"],
     ["claude, codex", "grok"],
     ["gemini", "codex"],
+    ["qwen", "codex"],
     ["human", "codex"],
   ]) {
     const r = run("adversarial-review", PROMPT, {
@@ -294,6 +301,12 @@ test("declared authors cannot omit the writing thread's recorded providers or re
   insert.run("mixed-writer", "codex", null);
   insert.run("mixed-writer", "grok", null);
   insert.run("unknown-writer", "unrecognized-model", null);
+  db.exec("create table orchestration_v2_projection_runs(thread_id text,provider text,payload_json text)");
+  db.prepare("insert into orchestration_v2_projection_runs values (?,?,?)").run(
+    "qwen-writer",
+    "local-qwen",
+    JSON.stringify({ modelSelection: { model: "local-qwen/qwen3.8:27b" } }),
+  );
   db.close();
   const base = { T3CODE_HOME: t3, CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` };
   for (const authors of ["human", "claude"]) {
@@ -327,6 +340,20 @@ test("declared authors cannot omit the writing thread's recorded providers or re
   });
   assert.equal(mixed.rc, 0, mixed.err);
   assert.equal(mixed.out, "[must-fix] from claude");
+  const qwenAsHuman = run("adversarial-review", PROMPT, {
+    ...base,
+    POLICY_CHAIN_AUTHOR_THREAD_ID: "qwen-writer",
+    POLICY_CHAIN_AUTHOR_VENDORS: "human",
+  });
+  assert.equal(qwenAsHuman.rc, 2, "a recorded Qwen writer cannot be relabelled human");
+  assert.match(qwenAsHuman.err, /recorded.*qwen/);
+  const qwen = run("adversarial-review", PROMPT, {
+    ...base,
+    POLICY_CHAIN_AUTHOR_THREAD_ID: "qwen-writer",
+    POLICY_CHAIN_AUTHOR_VENDORS: "qwen",
+  });
+  assert.equal(qwen.rc, 0, qwen.err);
+  assert.equal(qwen.out, "[must-fix] from codex");
   for (const id of ["unknown-writer", "missing-writer"]) {
     const bad = run("adversarial-review", PROMPT, {
       ...base,
@@ -457,7 +484,7 @@ test("7d — a slot that ignores TERM is KILLed at the cap, with what it started
   const pidFile = `${TMP}/term-child.pid`;
   mkstub(
     `${TMP}/ignore-term.sh`,
-    `bash -c 'trap "" TERM; printf "%s" $$ > "${pidFile}"; exec sleep 30' &\ntrap '' TERM\nsleep 8`,
+    `bash -c 'trap "" TERM; printf "%s" $$ > "$1"; exec sleep 30' _ ${shq(pidFile)} &\ntrap '' TERM\nsleep 8`,
   );
   const start = Date.now();
   const r = run("adversarial-review", PROMPT, {
@@ -518,7 +545,7 @@ test("7e — the cap outlives the leader: a descendant holding the stream is sto
 
   const pidFile = `${TMP}/bg-sleep.pid`;
   let start = Date.now();
-  const r = spawnCapped(100, "sh", ["-c", `sleep 3 & printf %s $! > "${pidFile}"; exit 0`], captured);
+  const r = spawnCapped(100, "sh", ["-c", `sleep 3 & printf %s $! > ${shq(pidFile)}; exit 0`], captured);
   let ms = Date.now() - start;
   const pid = Number(read(pidFile));
   const left = alive(pid);
@@ -659,6 +686,12 @@ test("16b/16c — the table is the one shipped beside the script", () => {
     copyFileSync(join(SCRIPT_DIR, "../close/scripts", f), `${TMP}/copy/a/close/scripts/${f}`);
   mkdirSync(`${TMP}/copy/packages/cli-exit`, { recursive: true });
   copyFileSync(join(SCRIPT_DIR, "../../packages/cli-exit/cli-exit.ts"), `${TMP}/copy/packages/cli-exit/cli-exit.ts`);
+  // t3-db.ts reads its thread times through the shared calendar check.
+  mkdirSync(`${TMP}/copy/packages/calendar-day`, { recursive: true });
+  copyFileSync(
+    join(SCRIPT_DIR, "../../packages/calendar-day/calendar-day.ts"),
+    `${TMP}/copy/packages/calendar-day/calendar-day.ts`,
+  );
   const code = `const m = await import(${JSON.stringify(`${TMP}/copy/a/b/policy-chain.ts`)}); const p = m.policyChainPolicyPath(); if (p === null) process.exit(2); process.stdout.write(p + "\\n");`;
   const env = { ...process.env };
   delete env.POLICY_JSON;
@@ -892,7 +925,7 @@ test("Contextium: a review row with every vendor unavailable falls back", () => 
   r = run("fb", PROMPT, { POLICY_JSON: FB, CODEX_BIN: `${STUBS}/stub-fail.ts`, GROK_BIN: `${STUBS}/stub-fail.ts` });
   rcIs("fallback row, every vendor failing: 3", 3, r.rc);
   r = run("fb", PROMPT, { POLICY_JSON: FB, CODEX_BIN: `${STUBS}/stub-hang.ts`, GROK_BIN: `${STUBS}/stub-hang.ts` });
-  rcIs("fallback row, every vendor timing out: 3", 3, r.rc);
+  rcIs("fallback row, every vendor timing out preserves 124", 124, r.rc);
   r = run(
     "fb",
     PROMPT,
@@ -1090,7 +1123,7 @@ test("the environment's validator never survives the call, and never reaches a v
   // every vendor CLI the walk spawns, and in any nested call. Stripped even when
   // the CALLER exported it, because documenting "do not export this" does not
   // stop anyone.
-  mkstub(`${TMP}/record-env.sh`, `env > '${TMP}/env.txt'; printf '{"text":"[must-fix] ok"}\\n'`);
+  mkstub(`${TMP}/record-env.sh`, `env > ${shq(`${TMP}/env.txt`)}; printf '{"text":"[must-fix] ok"}\\n'`);
   exe(`${TMP}/wants-finding.sh`, "#!/usr/bin/env bash\ngrep -q '^\\[' \"$1\"\n");
   rmSync(`${TMP}/env.txt`, { force: true });
   process.env.POLICY_CHAIN_VALIDATOR = `${TMP}/wants-finding.sh`;
@@ -1105,6 +1138,436 @@ test("the environment's validator never survives the call, and never reaches a v
   // Belt and braces: nothing below this line may inherit a shape test. The
   // code-review.ts cases run it as a SUBPROCESS, which would see one.
   delete process.env.POLICY_CHAIN_VALIDATOR;
+});
+
+// ── A slot whose working files vanish mid-run ─────────────────────────
+//
+// A process that empties the shared temp folder while a reviewer runs (a test
+// that removes its temp folder's parent, for one) used to make the walk throw
+// ENOENT reading the answer — no verdict, though another reviewer stood behind it.
+// Each case runs the walk with TMPDIR pointed at a fresh folder of its own, so
+// the walk's scratch folder, the caller's prompt and (where named) the caller's
+// output all live where a stub can wipe them. The wipe refuses any TMPDIR that
+// is not one of these folders.
+
+let lostSeq = 0;
+const LOST_PROMPT = `review this artifact ${randomBytes(6).toString("hex")}\n`;
+const WIPE = `case "$TMPDIR" in ${shq(TMP)}/lost-*) rm -rf "$TMPDIR"/* || exit 98 ;; *) echo "refusing to wipe $TMPDIR" >&2; exit 99 ;; esac`;
+const GROK_REC = `${TMP}/grok-prompt.rec`;
+const CLAUDE_REC = `${TMP}/claude-prompt.rec`;
+const RAN = `${TMP}/lost-stub-ran`;
+mkstub(`${TMP}/wipe-codex.sh`, `${WIPE}\necho "[must-fix] from codex"`);
+mkstub(`${TMP}/wipe-grok.sh`, `${WIPE}\nprintf '{"text":"[must-fix] from grok"}\\n'`);
+mkstub(
+  `${TMP}/record-grok.sh`,
+  `while [ $# -gt 0 ]; do [ "$1" = --prompt-file ] && cp "$2" ${shq(GROK_REC)}; shift; done\nprintf '{"text":"[must-fix] from grok"}\\n'`,
+);
+mkstub(
+  `${TMP}/record-claude.sh`,
+  `cat > ${shq(CLAUDE_REC)}\necho '{"type":"result","is_error":false,"result":"[must-fix] from claude"}'`,
+);
+mkstub(
+  `${TMP}/wipe-resolver.sh`,
+  `[ "$1" = codex ] && { ${WIPE}; }\ncase "$2" in "gpt-{v}-sol") echo gpt-6-sol ;; "grok-{v}") echo grok-4.7 ;; *) echo "$2" ;; esac`,
+);
+mkstub(
+  `${TMP}/wipe-dir-codex.sh`,
+  `case "$WIPE_DIR" in ${shq(TMP)}/own-out-*) rm -rf -- "$WIPE_DIR" || exit 98 ;; *) exit 99 ;; esac\necho "[must-fix] from codex"`,
+);
+mkstub(`${TMP}/mark-ran.sh`, `touch ${shq(RAN)}\necho "[must-fix] from codex"`);
+
+interface LostRun {
+  rc: number | undefined;
+  thrown: NodeJS.ErrnoException | undefined;
+  out: string;
+  chunks: Buffer;
+  err: string;
+  outFile: string | undefined;
+}
+function runLost(
+  kind: string,
+  env: Record<string, string | undefined>,
+  opts: { validator?: Validator; outFile?: string | true; removePrompt?: boolean; relativeTmp?: boolean } = {},
+): LostRun {
+  const dir = `${TMP}/lost-${++lostSeq}`;
+  mkdirSync(dir);
+  const prompt = `${dir}/prompt.txt`;
+  writeFileSync(prompt, LOST_PROMPT);
+  if (opts.removePrompt) rmSync(prompt);
+  const outFile = opts.outFile === true ? `${dir}/raw-out.txt` : opts.outFile;
+  const chunks: Buffer[] = [];
+  const err: string[] = [];
+  let rc: number | undefined;
+  let thrown: NodeJS.ErrnoException | undefined;
+  try {
+    rc = withEnv({ ...env, TMPDIR: opts.relativeTmp ? relative(process.cwd(), dir) : dir }, () =>
+      policyRunChain(kind, prompt, {
+        validator: opts.validator,
+        out: outFile,
+        sink: { out: (c) => chunks.push(Buffer.from(c)), err: (l) => err.push(`${l}\n`) },
+      }),
+    );
+  } catch (x) {
+    thrown = x as NodeJS.ErrnoException;
+  }
+  const raw = Buffer.concat(chunks);
+  return {
+    rc,
+    thrown,
+    out: raw.toString("utf8").replace(/\n+$/, ""),
+    chunks: raw,
+    err: err.join("").replace(/\n+$/, ""),
+    outFile,
+  };
+}
+const lostLines = (err: string): string[] => err.split("\n").filter((l) => l.includes("removed mid-run"));
+
+test("lost files (a) — Codex's answer is wiped mid-run; Grok answers on the original prompt (function validator)", () => {
+  rmSync(GROK_REC, { force: true });
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/wipe-codex.sh`, GROK_BIN: `${TMP}/record-grok.sh` },
+    { validator: wantsFinding },
+  );
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 0, r.err);
+  assert.equal(r.out, "[must-fix] from grok");
+  assert.equal(existsSync(GROK_REC) ? readFileSync(GROK_REC, "utf8") : "<grok got no prompt>", LOST_PROMPT);
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 1, r.err);
+  assert.match(lost[0], /codex's working files were removed mid-run \(.*\) — trying next slot$/);
+  assert.match(r.err, /answered: grok\/grok/);
+});
+
+test("lost files (b) — the same with no validator: banking no longer throws", () => {
+  rmSync(GROK_REC, { force: true });
+  const r = runLost("adversarial-review", { CODEX_BIN: `${TMP}/wipe-codex.sh`, GROK_BIN: `${TMP}/record-grok.sh` });
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 0, r.err);
+  assert.equal(r.out, "[must-fix] from grok");
+  assert.equal(existsSync(GROK_REC) ? readFileSync(GROK_REC, "utf8") : "<grok got no prompt>", LOST_PROMPT);
+  assert.equal(lostLines(r.err).length, 1, r.err);
+});
+
+test("lost files (c) — Grok first wipes its raw answer; Claude answers on the original prompt", () => {
+  rmSync(CLAUDE_REC, { force: true });
+  const r = runLost(
+    "adversarial-review",
+    {
+      POLICY_CHAIN_AUTHOR_VENDORS: "codex",
+      CODEX_BIN: `${TMP}/say-codex.sh`,
+      GROK_BIN: `${TMP}/wipe-grok.sh`,
+      CLAUDE_BIN: `${TMP}/record-claude.sh`,
+    },
+    { validator: wantsFinding },
+  );
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 0, r.err);
+  assert.equal(r.out, "[must-fix] from claude");
+  assert.equal(existsSync(CLAUDE_REC) ? readFileSync(CLAUDE_REC, "utf8") : "<claude got no prompt>", LOST_PROMPT);
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 1, r.err);
+  assert.match(lost[0], /grok's working files were removed mid-run .* — trying next slot$/);
+});
+
+test("lost files (d) — the scratch folder is wiped while Codex's model resolves; Grok answers", () => {
+  const r = runLost("adversarial-review", {
+    POLICY_CHAIN_RESOLVER: `${TMP}/wipe-resolver.sh`,
+    CODEX_BIN: `${TMP}/say-codex.sh`,
+    GROK_BIN: `${TMP}/say-grok.sh`,
+  });
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 0, r.err);
+  assert.equal(r.out, "[must-fix] from grok");
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 1, r.err);
+  assert.match(lost[0], /codex's working files were removed mid-run/);
+});
+
+test("lost files (e) — the only eligible slot loses its files: exhaustion, return 1, no throw", () => {
+  const r = runLost("adversarial-review", {
+    POLICY_CHAIN_AUTHOR_VENDORS: "grok,claude",
+    CODEX_BIN: `${TMP}/wipe-codex.sh`,
+  });
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 1, r.err);
+  assert.equal(r.out, "");
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 1, r.err);
+  assert.doesNotMatch(lost[0], /trying next slot/);
+  assert.match(r.err, /every vendor in the 'adversarial-review' chain failed or was unavailable/);
+});
+
+test("lost files (f) — a shape rejection, then a lost slot: 125, and the caller's output file exists, empty", () => {
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${STUBS}/stub-prose.ts`, GROK_BIN: `${TMP}/wipe-grok.sh` },
+    { validator: wantsFinding, outFile: true },
+  );
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 125, r.err);
+  assert.equal(lostLines(r.err).length, 1, r.err);
+  assert.ok(r.outFile !== undefined && existsSync(r.outFile), "the caller's output file was recreated");
+  assert.equal(readFileSync(r.outFile ?? "", "utf8"), "");
+});
+
+test("lost files (g) — the prompt is gone before the walk reads it: return 2, no vendor runs", () => {
+  rmSync(RAN, { force: true });
+  const r = runLost("adversarial-review", { CODEX_BIN: `${TMP}/mark-ran.sh` }, { removePrompt: true });
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 2, r.err);
+  assert.match(r.err, /prompt file not found/);
+  assert.equal(existsSync(RAN), false, "no stub ran");
+});
+
+test("lost files (h) — a validator's own bug still throws out of the walk", () => {
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: () => {
+        throw new Error("boom");
+      },
+    },
+  );
+  assert.equal(r.thrown?.message, "boom");
+  assert.equal(lostLines(r.err).length, 0);
+});
+
+test("lost files (i) — a validator's own missing dependency (outside the scratch folder) still throws", () => {
+  const dep = `${TMP}/no-such-validator-dependency.json`;
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    { validator: () => ({ rc: readFileSync(dep, "utf8") === "" ? 1 : 0, stderr: "" }) },
+  );
+  assert.equal(r.thrown?.code, "ENOENT");
+  assert.equal(r.thrown?.path, dep);
+  assert.equal(lostLines(r.err).length, 0);
+  // The same dependency named through the scratch folder (`<scratch>/../x`) is
+  // still outside it: the path is judged where it points, not how it is spelled.
+  let viaScratch = "";
+  const dotted = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: (f) => {
+        viaScratch = `${dirname(f)}/../no-such-validator-dependency.json`;
+        return { rc: readFileSync(viaScratch, "utf8") === "" ? 1 : 0, stderr: "" };
+      },
+    },
+  );
+  assert.equal(dotted.thrown?.code, "ENOENT", dotted.err);
+  assert.equal(dotted.thrown?.path, viaScratch);
+  assert.equal(lostLines(dotted.err).length, 0);
+  // A `..` after a symlink: the path reads as inside the scratch folder once
+  // normalised on paper, but the system follows the link first and looks
+  // somewhere else. Still the validator's own missing file, never a lost slot.
+  mkdirSync(`${TMP}/far/deep`, { recursive: true });
+  if (!existsSync(`${TMP}/hop`)) symlinkSync(`${TMP}/far/deep`, `${TMP}/hop`);
+  let viaLink = "";
+  const linked = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: (f) => {
+        const scratch = dirname(f);
+        viaLink = `${TMP}/hop/../${basename(dirname(scratch))}/${basename(scratch)}/missing.json`;
+        return { rc: readFileSync(viaLink, "utf8") === "" ? 1 : 0, stderr: "" };
+      },
+    },
+  );
+  assert.equal(linked.thrown?.code, "ENOENT", linked.err);
+  assert.equal(linked.thrown?.path, viaLink);
+  assert.equal(lostLines(linked.err).length, 0);
+  // A link INSIDE the scratch folder that points outside it: a missing file
+  // reached through it is not one of the walk's own files either.
+  let throughLink = "";
+  const inner = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: (f) => {
+        const link = `${dirname(f)}/link`;
+        if (!existsSync(link)) symlinkSync(`${TMP}/far/deep`, link);
+        throughLink = `${link}/missing.json`;
+        return { rc: readFileSync(throughLink, "utf8") === "" ? 1 : 0, stderr: "" };
+      },
+    },
+  );
+  assert.equal(inner.thrown?.code, "ENOENT", inner.err);
+  assert.equal(inner.thrown?.path, throughLink);
+  assert.equal(lostLines(inner.err).length, 0);
+});
+
+test("lost files (n) — the answer vanishes AND a failure of the caller's own: the caller's failure still throws", () => {
+  // The validator's own missing dependency, while the answer file was also
+  // removed under it: the walk puts the answer back and asks the validator
+  // again, and the dependency's error, with the answer in place, is the
+  // validator's own.
+  const dep = `${TMP}/no-such-validator-dependency.json`;
+  let wiped = false;
+  const a = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: (f) => {
+        if (!wiped) {
+          wiped = true;
+          rmSync(f);
+        }
+        return { rc: readFileSync(dep, "utf8") === "" ? 1 : 0, stderr: "" };
+      },
+    },
+  );
+  assert.equal(a.thrown?.code, "ENOENT", a.err);
+  assert.equal(a.thrown?.path, dep);
+  assert.equal(lostLines(a.err).length, 0);
+  // Delivery to the caller's own output folder, removed while the answer
+  // file was also gone: delivery is never a lost slot.
+  const own = `${TMP}/own-out-${++lostSeq}`;
+  mkdirSync(own);
+  let gone = false;
+  const b = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/wipe-dir-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh`, WIPE_DIR: own },
+    {
+      outFile: `${own}/raw.txt`,
+      validator: (f) => {
+        if (!gone) {
+          gone = true;
+          rmSync(f);
+        }
+        return { rc: 0, stderr: "" };
+      },
+    },
+  );
+  assert.equal(b.thrown?.code, "ENOENT", b.err);
+  assert.equal(b.thrown?.path, `${own}/raw.txt`);
+  assert.doesNotMatch(b.err, /answered:/);
+  assert.equal(lostLines(b.err).length, 0);
+});
+
+test("lost files (o) — the answer vanishes once, just before the validator opens it: a lost slot, and the backup answers", () => {
+  let first = true;
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: (f) => {
+        if (first) {
+          first = false;
+          rmSync(f);
+        }
+        return { rc: /^\[/m.test(readFileSync(f, "utf8")) ? 0 : 1, stderr: "" };
+      },
+    },
+  );
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 0, r.err);
+  assert.equal(r.out, "[must-fix] from grok");
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 1, r.err);
+  assert.match(lost[0], /codex's working files were removed mid-run/);
+});
+
+test("lost files (l) — the answer vanishes and the validator names it as <scratch>/./slot.out: still a lost slot", () => {
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+    {
+      validator: (f) => {
+        if (/say-codex/.test(process.env.CODEX_BIN ?? "") && readFileSync(f, "utf8").includes("from codex")) {
+          rmSync(f);
+          readFileSync(`${dirname(f)}/./${basename(f)}`, "utf8");
+        }
+        return { rc: 0, stderr: "" };
+      },
+    },
+  );
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  assert.equal(r.rc, 0, r.err);
+  assert.equal(r.out, "[must-fix] from grok");
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 1, r.err);
+  assert.match(lost[0], /codex's working files were removed mid-run/);
+});
+
+test("lost files (m) — a relative temp folder: the walk's own vanished answer is a lost slot, however it is spelled", () => {
+  // The answer is removed and then opened as the walk named it, and again
+  // through its absolute spelling: either way the walk's own file is gone.
+  for (const reopen of [(f: string) => f, (f: string) => resolve(f)]) {
+    const r = runLost(
+      "adversarial-review",
+      { CODEX_BIN: `${TMP}/say-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh` },
+      {
+        relativeTmp: true,
+        validator: (f) => {
+          assert.ok(!isAbsolute(f), `the walk's scratch path is relative here: ${f}`);
+          if (readFileSync(f, "utf8").includes("from codex")) {
+            rmSync(f);
+            readFileSync(reopen(f), "utf8");
+          }
+          return { rc: 0, stderr: "" };
+        },
+      },
+    );
+    assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+    assert.equal(r.rc, 0, r.err);
+    assert.equal(r.out, "[must-fix] from grok");
+    const lost = lostLines(r.err);
+    assert.equal(lost.length, 1, r.err);
+    assert.match(lost[0], /codex's working files were removed mid-run/);
+  }
+});
+
+test("lost files (j) — the caller's own output folder removed: delivery throws, and nothing claims an answer", () => {
+  const own = `${TMP}/own-out-${++lostSeq}`;
+  mkdirSync(own);
+  const r = runLost(
+    "adversarial-review",
+    { CODEX_BIN: `${TMP}/wipe-dir-codex.sh`, GROK_BIN: `${TMP}/say-grok.sh`, WIPE_DIR: own },
+    { outFile: `${own}/raw.txt` },
+  );
+  assert.equal(r.thrown?.code, "ENOENT", r.err);
+  assert.equal(r.thrown?.path, `${own}/raw.txt`);
+  assert.doesNotMatch(r.err, /answered:/);
+  assert.equal(lostLines(r.err).length, 0);
+});
+
+test("lost files (k) — the banked bytes keep the final-newline rule on both delivery paths", () => {
+  const unterminated = "[nit] last line with no newline";
+  const toSink = runLost("adversarial-review", { CODEX_BIN: `${TMP}/no-trailing-newline.sh` });
+  assert.equal(toSink.rc, 0, toSink.err);
+  assert.equal(toSink.chunks.toString("utf8"), `${unterminated}\n`);
+  const toFile = runLost("adversarial-review", { CODEX_BIN: `${TMP}/no-trailing-newline.sh` }, { outFile: true });
+  assert.equal(toFile.rc, 0, toFile.err);
+  assert.equal(readFileSync(toFile.outFile ?? "", "utf8"), `${unterminated}\n`);
+  const emptySink = runLost("adversarial-review", { CODEX_BIN: `${STUBS}/stub-empty.ts` });
+  assert.equal(emptySink.rc, 0, emptySink.err);
+  assert.equal(emptySink.chunks.length, 0);
+  const emptyFile = runLost("adversarial-review", { CODEX_BIN: `${STUBS}/stub-empty.ts` }, { outFile: true });
+  assert.equal(emptyFile.rc, 0, emptyFile.err);
+  assert.equal(readFileSync(emptyFile.outFile ?? "", "utf8"), "");
+});
+
+test("Contextium: a fallback row whose every slot loses its files falls back", () => {
+  // A lost slot is a failed slot, so a fresh-context row whose every reviewer
+  // lost its working files ends in the row's fallback, not a stack trace. Each
+  // slot is named lost first, so a stub that never ran cannot pass this.
+  const FB = `${TMP}/fallback-lost.json`;
+  writeFileSync(
+    FB,
+    `{ "rows": { "fb": { "mode": "single", "fallback": "fresh-context", "chain": [{ "vendor": "codex", "model": "codex", "tracks": "" }, { "vendor": "grok", "model": "grok", "tracks": "" }] } } }\n`,
+  );
+  const r = runLost("fb", { POLICY_JSON: FB, CODEX_BIN: `${TMP}/wipe-codex.sh`, GROK_BIN: `${TMP}/wipe-grok.sh` });
+  assert.equal(r.thrown, undefined, String(r.thrown?.stack));
+  const lost = lostLines(r.err);
+  assert.equal(lost.length, 2, r.err);
+  assert.match(lost[0], /codex's working files were removed mid-run/);
+  assert.match(lost[1], /grok's working files were removed mid-run/);
+  assert.equal(r.rc, 3, r.err);
+  assert.match(r.err, /fresh-context review, NOT independent/);
 });
 
 // ── Caller-scoped rows, through code-review.ts ────────────────────────
@@ -1122,7 +1585,7 @@ function review(args: string[], env: Record<string, string> = {}): { rc: number 
   const r = spawnSync(process.execPath, ["--experimental-strip-types", REVIEW, ...args], {
     encoding: "utf8",
     env: { ...process.env, ...env },
-    timeout: 300_000,
+    timeout: CHILD_LIMIT_MS,
     maxBuffer: 1 << 26,
   });
   return { rc: r.status, out: r.stdout.replace(/\n+$/, ""), err: r.stderr };

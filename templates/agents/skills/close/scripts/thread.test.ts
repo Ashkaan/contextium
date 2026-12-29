@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "thread.ts");
 const TMP = mkdtempSync(join(tmpdir(), "thread-test-"));
@@ -34,7 +35,7 @@ function run(cwd: string, env: Record<string, string>, args: string[] = []): { c
     encoding: "utf8",
     cwd,
     env: { PATH: process.env.PATH ?? "", ...env },
-    timeout: 30_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
 }
@@ -138,6 +139,55 @@ test("review identity refuses a shared worktree unless the caller supplies its t
     run(WT_A, { ...env, WORKBENCH_THREAD_ID: "thread:child" }, ["--require-unique"]),
   );
   expect("one thread is unambiguous", 0, TID_A, run(WT_A, ENV_OK, ["--require-unique"]));
+
+  // T3 exports each thread's own id as T3CODE_THREAD_ID (Claude and Codex).
+  // When T3 records that thread on this worktree, or
+  // its ledger claims it, the id answers, so every close script in a shared
+  // worktree resolves the thread that is running it.
+  for (const tid of ["parent", "thread:child"])
+    for (const args of [["--id"], ["--require-unique"], ["--id", "--require-unique"]])
+      expect(
+        `T3CODE_THREAD_ID=${tid} names the executing thread (${args.join(" ")})`,
+        0,
+        tid,
+        run(WT_A, { ...env, T3CODE_THREAD_ID: tid }, args),
+      );
+  expect(
+    "…and --worktree reads that thread's row",
+    0,
+    WT_A,
+    run(WT_A, { ...env, T3CODE_THREAD_ID: "thread:child" }, ["--worktree"]),
+  );
+  expect(
+    "…and a satellite its ledger claims resolves to it",
+    0,
+    "parent",
+    run(NOT_A_THREAD, { ...env, HOME: satelliteHome, T3CODE_THREAD_ID: "parent" }, ["--require-unique"]),
+  );
+  expect(
+    "an id T3 records on another worktree is not trusted here",
+    2,
+    "ambiguous",
+    run(WT_A, { ...env, T3CODE_THREAD_ID: TID_B }, ["--require-unique"]),
+  );
+  expect(
+    "an id T3 has no row for is not trusted either",
+    2,
+    "ambiguous",
+    run(WT_A, { ...env, T3CODE_THREAD_ID: "eeeeeeee-0000-0000-0000-000000000000" }, ["--require-unique"]),
+  );
+  expect(
+    "WORKBENCH_THREAD_ID still wins over it",
+    0,
+    "thread:child",
+    run(WT_A, { ...env, T3CODE_THREAD_ID: "parent", WORKBENCH_THREAD_ID: "thread:child" }, ["--id"]),
+  );
+  expect(
+    "a lone thread's own worktree still answers when the id names another worktree's thread",
+    0,
+    TID_A,
+    run(WT_A, { ...ENV_OK, T3CODE_THREAD_ID: TID_B }, ["--require-unique"]),
+  );
 });
 
 // Node 22 prints an ExperimentalWarning to stderr when node:sqlite loads, and
@@ -404,4 +454,242 @@ test("on statev2.sqlite a deleted v2 thread is still no thread", () => {
     "no thread",
     run(TMP, { ...ENV_V2, WORKBENCH_THREAD_ID: "ffffffff-0000-0000-0000-000000000000" }, ["--branch"]),
   );
+});
+
+// A delegated child runs in its parent's worktree and never closes. With no
+// T3CODE_THREAD_ID to say which thread is asking (a harness that does not
+// export it), the cwd lookup answers with the one top-level thread there,
+// whatever order T3 stored the rows in, so the close's journal, gate, verify
+// and land all find the thread that closes.
+test("on statev2.sqlite a shared worktree answers its top-level thread, not a delegated child", () => {
+  const t3 = join(TMP, "t3-v2-shared");
+  const wt = join(TMP, "wt-v2-shared");
+  mkdirSync(join(t3, "userdata"), { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  sh("git", ["-C", wt, "init", "-q"]);
+  sh(process.execPath, [
+    "--disable-warning=ExperimentalWarning",
+    "-e",
+    `
+const { DatabaseSync } = require("node:sqlite");
+const [file, wt] = process.argv.slice(1);
+const v2 = new DatabaseSync(file);
+v2.exec("create table orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)");
+const ins = v2.prepare("insert into orchestration_v2_projection_threads values (?, ?, '2026-12-12T00:00:00Z', null, ?)");
+// Children first, so row order alone would name one of them.
+ins.run("11111111-0000-0000-0000-000000000000", "child", JSON.stringify({ worktreePath: wt, branch: "t3code/top", lineage: JSON.stringify({ parentThreadId: "top-level-thread", relationshipToParent: "subagent" }) }));
+ins.run("thread:delegated-task:abc", "old child", JSON.stringify({ worktreePath: wt, branch: "t3code/top" }));
+ins.run("top-level-thread", "top", JSON.stringify({ worktreePath: wt, branch: "t3code/top", lineage: JSON.stringify({ parentThreadId: null }) }));
+`,
+    join(t3, "userdata/statev2.sqlite"),
+    wt,
+  ]);
+  const env = { HOME: FAKE_HOME, T3CODE_HOME: t3 };
+  expect("--id names the top-level thread", 0, "top-level-thread", run(wt, env, ["--id"]));
+  expect("--branch reads its row", 0, "t3code/top", run(wt, env, ["--branch"]));
+  expect("review identity still refuses the shared worktree", 2, "ambiguous", run(wt, env, ["--require-unique"]));
+  expect(
+    "an exported child id still names the child",
+    0,
+    "11111111-0000-0000-0000-000000000000",
+    run(wt, { ...env, T3CODE_THREAD_ID: "11111111-0000-0000-0000-000000000000" }, ["--id"]),
+  );
+});
+
+// Two top-level threads on one worktree (a probe folder, never a T3 worktree
+// of its own) leave the cwd nothing to choose between: with no exported id the
+// lookup refuses, so no close script acts as the other thread.
+test("on statev2.sqlite two top-level threads on one worktree are refused without an id", () => {
+  const t3 = join(TMP, "t3-v2-two-tops");
+  const wt = join(TMP, "wt-v2-two-tops");
+  mkdirSync(join(t3, "userdata"), { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  sh("git", ["-C", wt, "init", "-q"]);
+  sh(process.execPath, [
+    "--disable-warning=ExperimentalWarning",
+    "-e",
+    `
+const { DatabaseSync } = require("node:sqlite");
+const [file, wt] = process.argv.slice(1);
+const v2 = new DatabaseSync(file);
+v2.exec("create table orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)");
+const ins = v2.prepare("insert into orchestration_v2_projection_threads values (?, ?, '2026-12-12T00:00:00Z', null, ?)");
+ins.run("thread-a", "A", JSON.stringify({ worktreePath: wt, branch: "t3code/a" }));
+ins.run("thread-b", "B", JSON.stringify({ worktreePath: wt, branch: "t3code/b", lineage: JSON.stringify({ parentThreadId: null }) }));
+ins.run("child-of-a", "child", JSON.stringify({ worktreePath: wt, branch: "t3code/a", lineage: JSON.stringify({ parentThreadId: "thread-a" }) }));
+`,
+    join(t3, "userdata/statev2.sqlite"),
+    wt,
+  ]);
+  const env = { HOME: FAKE_HOME, T3CODE_HOME: t3 };
+  for (const args of [["--id"], ["--branch"], ["--worktree"]])
+    expect(`${args[0]} refuses to pick between them`, 2, "ambiguous", run(wt, env, args));
+  expect("an exported id answers", 0, "thread-b", run(wt, { ...env, T3CODE_THREAD_ID: "thread-b" }, ["--id"]));
+  expect("an explicit id answers", 0, "thread-a", run(wt, { ...env, WORKBENCH_THREAD_ID: "thread-a" }, ["--id"]));
+});
+
+// ── A row handed to a fresh thread on the same worktree ──
+
+test("from an adopted satellite, the successor is unique too: its primary worktree's retired threads do not count", async () => {
+  const { newNote, writeNote } = await import("../../implement/scripts/handoff-note.ts");
+  const t3 = join(TMP, "t3-handoff-sat");
+  mkdirSync(join(t3, "userdata"), { recursive: true });
+  const wt = join(TMP, "wt-handoff-sat");
+  const sat = join(TMP, "sat-handoff");
+  for (const d of [wt, sat]) {
+    mkdirSync(d, { recursive: true });
+    sh("git", ["-C", d, "init", "-q"]);
+  }
+  sh(process.execPath, [
+    "--disable-warning=ExperimentalWarning",
+    "-e",
+    `
+const { DatabaseSync } = require("node:sqlite");
+const [dbPath, wt] = process.argv.slice(1);
+const db = new DatabaseSync(dbPath);
+db.exec("create table projection_threads (thread_id TEXT, title TEXT, branch TEXT, worktree_path TEXT, created_at TEXT, deleted_at TEXT)");
+const ins = db.prepare("insert into projection_threads values (?, ?, ?, ?, ?, ?)");
+ins.run("S1", "row", "t3/row", wt, "2026-12-11T01:00:00Z", null);
+ins.run("S2", "row", "t3/row", wt, "2026-12-11T02:00:00Z", null);
+db.close();
+`,
+    join(t3, "userdata/state.sqlite"),
+    wt,
+  ]);
+  const home = join(TMP, "home-handoff-sat");
+  mkdirSync(join(home, ".cache/workbench/threads/S2"), { recursive: true });
+  writeFileSync(join(home, ".cache/workbench/threads/S2/worktrees"), `${sat}\t/shared/x\tt3/S1\n`);
+  const note = newNote({ project: "projects/ai/x", row: "R2", worktree: wt, branch: "t3/row", owner: "S2", now: "t" });
+  note.lineage = ["S1"];
+  writeNote(wt, note);
+  expect("satellite, unique", 0, "S2", run(sat, { HOME: home, T3CODE_HOME: t3 }, ["--id", "--require-unique"]));
+  // Another live thread T3 recorded through a symlink to that primary worktree is on it too.
+  const { symlinkSync } = await import("node:fs");
+  const alias = join(TMP, "wt-handoff-sat-link");
+  symlinkSync(wt, alias);
+  sh(process.execPath, [
+    "--disable-warning=ExperimentalWarning",
+    "-e",
+    `
+const { DatabaseSync } = require("node:sqlite");
+const [dbPath, alias] = process.argv.slice(1);
+new DatabaseSync(dbPath).prepare("insert into projection_threads values (?, ?, ?, ?, ?, ?)").run("S3", "other", "t3/other", alias, "2026-12-11T03:00:00Z", null);
+`,
+    join(t3, "userdata/state.sqlite"),
+    alias,
+  ]);
+  expect(
+    "satellite, its primary shared through a symlink",
+    2,
+    "belongs to 2 threads",
+    run(sat, { HOME: home, T3CODE_HOME: t3 }, ["--id", "--require-unique"]),
+  );
+});
+
+test("on statev2.sqlite a retired or settled predecessor leaves its successor the answer; any other live top-level thread refuses", () => {
+  const t3 = join(TMP, "t3-v2-handoff");
+  const wt = join(TMP, "wt-v2-handoff");
+  mkdirSync(join(t3, "userdata"), { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  sh("git", ["-C", wt, "init", "-q"]);
+  const seed = (rows: Array<[string, string, Record<string, unknown>]>) =>
+    sh(process.execPath, [
+      "--disable-warning=ExperimentalWarning",
+      "-e",
+      `
+const { DatabaseSync } = require("node:sqlite");
+const [file, wt, json] = process.argv.slice(1);
+const v2 = new DatabaseSync(file);
+v2.exec("drop table if exists orchestration_v2_projection_threads");
+v2.exec("create table orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)");
+const ins = v2.prepare("insert into orchestration_v2_projection_threads values (?, ?, '2026-12-12T00:00:00Z', null, ?)");
+for (const [id, title, extra] of JSON.parse(json)) ins.run(id, title, JSON.stringify({ worktreePath: wt, branch: "t3code/row", lineage: JSON.stringify({ parentThreadId: null }), ...extra }));
+`,
+      join(t3, "userdata/statev2.sqlite"),
+      wt,
+      JSON.stringify(rows),
+    ]);
+  const env = { HOME: FAKE_HOME, T3CODE_HOME: t3 };
+  // The predecessor first, so row order alone would name it.
+  seed([
+    ["pred", "demo R2 — x", { settledAt: "2026-12-12T01:00:00Z" }],
+    ["succ", "demo R2 — x", {}],
+  ]);
+  expect("a settled predecessor", 0, "succ", run(wt, env, ["--id"]));
+  seed([
+    ["pred", "\u21aa retired: demo R2 — x", {}],
+    ["succ", "demo R2 — x", {}],
+  ]);
+  expect("a retired-titled predecessor still running", 0, "succ", run(wt, env, ["--id"]));
+  seed([
+    ["pred", "demo R2 — x", { settledOverride: "settled" }],
+    ["succ", "demo R2 — x", {}],
+  ]);
+  expect("settled by hand", 0, "succ", run(wt, env, ["--id"]));
+  // Reopened by hand: T3 keeps the time it settled and the override wins.
+  seed([
+    ["pred", "demo R2 — x", { settledAt: "2026-12-12T01:00:00Z", settledOverride: "active" }],
+    ["succ", "demo R2 — x", {}],
+  ]);
+  for (const args of [["--id"], ["--require-unique"]])
+    expect(`a reopened thread is live (${args[0]})`, 2, "ambiguous", run(wt, env, args));
+  seed([
+    ["pred", "demo R2 — x", {}],
+    ["succ", "demo R2 — x", {}],
+  ]);
+  expect("an unmarked, open predecessor is ambiguous", 2, "ambiguous", run(wt, env, ["--id"]));
+  seed([
+    ["pred", "\u21aa retired: demo R2 — x", { settledAt: "2026-12-12T01:00:00Z" }],
+    ["succ", "demo R2 — x", {}],
+    ["unrelated", "other R9 — y", {}],
+  ]);
+  expect("an unrelated live top-level thread is ambiguous", 2, "ambiguous", run(wt, env, ["--id"]));
+});
+
+test("on statev2.sqlite a live thread recorded through a symlink to the checkout counts, and review identity reads T3's retirement without the note", async () => {
+  const { symlinkSync } = await import("node:fs");
+  const t3 = join(TMP, "t3-v2-alias");
+  const wt = join(TMP, "wt-v2-alias");
+  const alias = join(TMP, "wt-v2-alias-link");
+  mkdirSync(join(t3, "userdata"), { recursive: true });
+  mkdirSync(wt, { recursive: true });
+  sh("git", ["-C", wt, "init", "-q"]);
+  symlinkSync(wt, alias);
+  const seed = (rows: Array<[string, string, string, Record<string, unknown>]>) =>
+    sh(process.execPath, [
+      "--disable-warning=ExperimentalWarning",
+      "-e",
+      `
+const { DatabaseSync } = require("node:sqlite");
+const [file, json] = process.argv.slice(1);
+const v2 = new DatabaseSync(file);
+v2.exec("drop table if exists orchestration_v2_projection_threads");
+v2.exec("create table orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, deleted_at TEXT, payload_json TEXT)");
+const ins = v2.prepare("insert into orchestration_v2_projection_threads values (?, ?, '2026-12-12T00:00:00Z', null, ?)");
+for (const [id, title, path, extra] of JSON.parse(json)) ins.run(id, title, JSON.stringify({ worktreePath: path, branch: "t3code/row", lineage: JSON.stringify({ parentThreadId: null }), ...extra }));
+`,
+      join(t3, "userdata/statev2.sqlite"),
+      JSON.stringify(rows),
+    ]);
+  const env = { HOME: FAKE_HOME, T3CODE_HOME: t3 };
+  seed([
+    ["pred", "↪ retired: demo R2 — x", wt, {}],
+    ["succ", "demo R2 — x", wt, {}],
+    ["unrelated", "other R9 — y", alias, {}],
+  ]);
+  expect("an unrelated live thread under a symlink is ambiguous", 2, "ambiguous", run(wt, env, ["--id"]));
+  seed([
+    ["pred", "↪ retired: demo R2 — x", wt, {}],
+    ["succ", "demo R2 — x", wt, {}],
+  ]);
+  // An unreadable checkpoint does not matter: T3 records the retirement.
+  const gitDir = join(wt, ".git");
+  writeFileSync(join(gitDir, "workbench-handoff.json"), "{not json");
+  expect("review identity with an unreadable note", 0, "succ", run(wt, env, ["--id", "--require-unique"]));
+  // An archived thread is not live, wherever T3 recorded it.
+  seed([
+    ["only", "demo R2 — x", wt, {}],
+    ["old", "older R1 — z", alias, { archivedAt: "2026-12-12T01:00:00Z" }],
+  ]);
+  expect("an archived thread under a symlink does not count", 0, "only", run(wt, env, ["--id"]));
 });

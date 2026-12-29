@@ -1,9 +1,9 @@
 ---
 name: spec-audit
-description: Adversarial review of a freshly written or materially rewritten SPEC or spec folder, for correctness and for fidelity to the user's own words, before it is committed. Run by /spec right after it writes a SPEC, by /implement when it revises one, and by any other caller that writes a SPEC.
+description: Adversarial review of a new or rewritten spec for correctness and fidelity to the user's words; use to review a spec.
 allowed-tools: "Bash(.agents/skills/spec-audit/scripts/*:*) Bash(.agents/skills/review/spec-audit.ts:*) Bash(.agents/skills/review/policy-review.ts:*) Bash(node --experimental-strip-types .agents/skills/spec-audit/scripts/*:*) Bash(node --experimental-strip-types .agents/skills/review/spec-audit.ts:*) Bash(node --experimental-strip-types .agents/skills/review/policy-review.ts:*) Read Edit Task"
 metadata:
-  peers: ".agents/agents/spirit-check.md .agents/skills/review/spec-audit.ts .agents/skills/review/policy-review.ts .agents/skills/spec-audit/scripts/write-audit-line.ts .agents/skills/spec/references/templates/plan.md .agents/skills/spec-audit/scripts/spirit-input.ts"
+  peers: ".agents/agents/spirit-check.md .agents/skills/review/spec-audit.ts .agents/skills/review/policy-review.ts .agents/skills/spec-audit/scripts/write-audit-line.ts .agents/skills/spec/SKILL.md .agents/skills/spec/references/templates/plan.md .agents/skills/spec-audit/scripts/spirit-input.ts"
 ---
 
 # /spec-audit — adversarial SPEC pre-review
@@ -19,6 +19,11 @@ Invoked by `/spec` immediately after it writes the SPEC (UNCONDITIONAL — every
 - **No silent revision.** What step 6 presents MUST be byte-identical to what gets committed. Zero edits between step 6 and `git commit`.
 - **`defer` is forbidden** as an annotation on reviewer findings. If you want to defer a finding, ask the user instead, as a numbered list in the reply, recommendation first.
 - **Materiality is a script result, not a judgment.** Run `scripts/check-materiality.ts` to decide; don't infer from prose.
+- Run the fidelity check, the first review and every follow-up from this
+  thread's own shell, and wait on each process as the
+  [shared review rule](../review/SKILL.md#where-things-are-found) says; never
+  start a child just to run one. The reviewer’s brief file describes the
+  artifact and what to review.
 
 ## Steps
 
@@ -38,15 +43,19 @@ The verbatim quote is the audit trail.
 ### `step-3-spirit-check`
 
 The fidelity check asks whether the SPEC misread the user — a `judgment`
-work-type, which the review policy (`.agents/skills/review/policy.json`) routes
-to a model other than the one that wrote the SPEC
-(model assignment follows the policy). A SPEC judged for misreading by the
-model that wrote it is the weakest possible pairing; the adversarial reviewer already covers
-correctness at step-4, so the fidelity half is where a third perspective pays.
+work-type, whose row in the review policy (`.agents/skills/review/policy.json`)
+excludes the spec's writers exactly as code review does: it never runs on a
+company that wrote the spec. A SPEC judged for misreading by its own writer's
+company is the weakest possible pairing; the adversarial reviewer already
+covers correctness at step-4, so the fidelity half is where a third
+perspective pays. Pass the writers as `.agents/skills/review/SKILL.md`
+§ Where things are found says.
 
 ```bash
 node --experimental-strip-types .agents/skills/spec-audit/scripts/spirit-input.ts <spec-folder | single-file SPEC> <scratch>/spirit-input.md
-node --experimental-strip-types .agents/skills/review/policy-review.ts judgment <scratch>/spirit-input.md <brief-file>
+CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" POLICY_CHAIN_AUTHOR_THREAD_ID="<writing thread id>" \
+  POLICY_CHAIN_AUTHOR_VENDORS="<all writer providers>" \
+  node --experimental-strip-types .agents/skills/review/policy-review.ts judgment <scratch>/spirit-input.md <brief-file>
 ```
 
 `spirit-input.ts` ([source](scripts/spirit-input.ts)) cuts out exactly the
@@ -59,15 +68,30 @@ drift. Exit 1 names a missing section: the SPEC lacks what the check needs, so
 fix the SPEC rather than the input.
 
 The brief demands one of MATCH / DRIFT / AMBIGUOUS from those sections alone;
-`.agents/agents/spirit-check.md` is the SSOT for its wording. Exit 3 (no
-independent judgment vendor answered, or the chain reached the authoring
-model's slot) → dispatch the `spirit-check` subagent in a FRESH context with
-that same `spirit-input.md` instead, and say it answered as a fresh-context
-fallback, NOT independent.
+`.agents/agents/spirit-check.md` is the SSOT for its wording. Exit 3 has two
+causes; tell them apart by the stderr line:
 
-**The fidelity check runs once per `/spec-audit` run.** Never run it again in
-the same run: not after folding its points, not after the user rules on one,
-not "to confirm". A later material rewrite is a new `/spec-audit` run (step-1
+- `reached the claude slot` (the chain reached Claude, which did not write the
+  spec) → brief a Claude reviewer that did not write the spec with that file's
+  body and the same `spirit-input.md` — in T3 Code a Claude child through
+  `delegate_task`, elsewhere the harness's own Claude subagent call — never an
+  agent that inherits the writer's model, and say which reviewer answered. This
+  is an independent check. When no Claude reviewer can be dispatched on this
+  install, run the fresh-context fallback below instead rather than lose the
+  check.
+- `no independent vendor` (no vendor outside the writers answered — usual on an
+  install with one model CLI; the row's fallback) → dispatch the `spirit-check`
+  subagent in a FRESH context with that same `spirit-input.md`, and say it
+  answered as a fresh-context fallback, NOT independent.
+
+Never present a fidelity check run on the writer's own model as independent.
+Exit 1 (no reviewer outside the writers answered, and the row has no fallback)
+→ the check is unavailable: say so and halt for the user. Exit 2 (no writer
+provenance) → supply it and run again.
+
+**One completed fidelity check per `/spec-audit` run.** On a timeout follow the
+[shared review retry instructions](../review/SKILL.md#where-things-are-found).
+After a verdict, do not run the check again in the same run. A later material rewrite is a new `/spec-audit` run (step-1
 decides), and that run gets its own one check. Each DRIFT or AMBIGUOUS point is settled one of two ways: the spec is
 changed back to the user's words and the summary says what changed, or, when settling
 it needs a choice only they can make, it goes to them at `step-6-present-converged`.
@@ -83,12 +107,22 @@ their trust and settles nothing.
 
 ### `step-4-review-round-1`
 
-Supply verified original authors after reading `.agents/skills/review/SKILL.md` § Where things are found (including T3 execution lineage) before adversarial review. Preserve that input in every follow-up and any child brief; include providers that write revisions. Do not infer authorship from the review executor. Missing provenance is a caller error, not permission to assume Claude.
+Supply verified original authors after reading `.agents/skills/review/SKILL.md` § Where things are found before adversarial review. Preserve that input in every follow-up; include providers that write revisions. Do not infer authorship from the thread running the review. Missing provenance is a caller error, not permission to assume Claude.
 
-Run the review — in T3 Code, in the same delegated child as `step-3-spirit-check`: one child runs the fidelity check's command, then this one, and returns both outputs, rather than one child each, which doubles the child threads every spec costs. Give the original writer inputs in the literal command:
+For a roadmap-backed spec, ask in the brief that the reviewer read the row
+named in its `**Roadmap**` line and compare `Depends on` with the dependency
+section from the [spec-writing step](../spec/SKILL.md#step-1-write-spec--write-the-spec-folders).
+Missing entries, incorrect row IDs and copied placeholders are findings.
+
+The [round-one review driver](../review/spec-audit.ts) applies the
+[spec-writing rule for changed service and process boundaries](../spec/SKILL.md#step-1-write-spec--write-the-spec-folders)
+to spec folders. It reports an omitted failure, a missing test task, or a
+test task that fails to establish the observable response.
+
+Run the review from this thread's shell right after `step-3-spirit-check`, the same way: no child for either, since a child that only runs a command and relays its output costs a whole agent context. Give the audit owner (`.agents/skills/review/SKILL.md` § Where things are found, **One audit, one budget**) and the original writer inputs in the command:
 
 ```bash
-POLICY_CHAIN_AUTHOR_THREAD_ID="<writing thread id>" POLICY_CHAIN_AUTHOR_VENDORS="<all writer providers>" \
+CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" POLICY_CHAIN_AUTHOR_THREAD_ID="<writing thread id>" POLICY_CHAIN_AUTHOR_VENDORS="<all writer providers>" \
 node --experimental-strip-types .agents/skills/review/spec-audit.ts <spec-path> <brief>
 ```
 
@@ -102,9 +136,10 @@ Number the findings `F1`, `F2`, … in the order the script printed them. For ea
 
 ### `step-5-follow-up-rounds`
 
-Runs whenever round 1 returned a finding. Write one line per finding still open to a temp file, opening with its ID and disposition, then the finding as printed — `F2 accepted: <what changed in the spec> — <the finding>` or `F3 pushback: <rationale> — <the finding>` — and run, with the same author prefix:
+Runs whenever round 1 returned a finding. Write one line per finding still open to a temp file, opening with its ID and disposition, then the finding as printed — `F2 accepted: <what changed in the spec> — <the finding>` or `F3 pushback: <rationale> — <the finding>` — and run, with the same owner and author prefix:
 
 ```bash
+CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" POLICY_CHAIN_AUTHOR_THREAD_ID="<writing thread id>" POLICY_CHAIN_AUTHOR_VENDORS="<all writer providers>" \
 node --experimental-strip-types .agents/skills/review/spec-audit.ts <spec-path> <brief> --follow-up <file>
 ```
 
@@ -116,7 +151,7 @@ The reviewer re-reads the current spec and returns one `[resolved] F<n>` or `[op
 
 `spec-audit.ts` exiting 3 on a follow-up is the same condition as in round 1 — no independent reviewer answered — and on a machine with one CLI it always will. Dispatch a fresh-context agent of your own (never the context that wrote the pushbacks) with the SPEC path and the follow-up file, and ask for exactly the follow-up shape — one `[resolved] F<n>` or `[open] F<n> <why>` line per ID, plus new `[must-fix]`/`[should-fix]` lines only for defects the accepted edits introduced — then parse it as above, and record the reviewer as `claude-fallback`.
 
-At most 3 follow-ups (four reviews) per spec in one thread: the script counts them and exits 5 on a fourth. At the cap with findings open, settle each yourself: re-read the rule, file or fact each side cites, correct whichever side misread it, and where both concerns are real, revise the spec to address both. A technical choice (a library, a file location, a schema, a transport) is yours: decide it and name the rule applied. Only what the user alone can answer reaches them — their preferences, money, an account in their name, an outbound message, infrastructure they have not allowed. Ask those, and only those, as a numbered list in the reply, recommendation first, each with options `accept the reviewer's finding | accept the agent's pushback | revise to address both`. Count every item you settled as accepted, not escalated, in the `format-trailer.ts` arguments.
+At most 3 follow-ups (four reviews) per spec and audit owner (`CODE_REVIEW_LOOP_ID`, `.agents/skills/review/SKILL.md` § Where things are found, **One audit, one budget**): the script counts them across every shell invocation, and exits 5 on a fourth. Inside T3 a follow-up without `CODE_REVIEW_LOOP_ID` exits 2 before anything is sent. At the cap with findings open, settle each yourself: re-read the rule, file or fact each side cites, correct whichever side misread it, and where both concerns are real, revise the spec to address both. A technical choice (a library, a file location, a schema, a transport) is yours: decide it and name the rule applied. Only what the user alone can answer reaches them — their preferences, money, an account in their name, an outbound message, infrastructure they have not allowed. Ask those, and only those, as a numbered list in the reply, recommendation first, each with options `accept the reviewer's finding | accept the agent's pushback | revise to address both`. Count every item you settled as accepted, not escalated, in the `format-trailer.ts` arguments.
 
 The fidelity check (`step-3-spirit-check`) still runs once per `/spec-audit` run; follow-up rounds never re-run it.
 
@@ -154,7 +189,9 @@ Each has a `*.test.ts` beside it (`node --test --experimental-strip-types .agent
 
 ## Cost
 
-Each review round: 30-90s blocking on the reviewer CLI. Round 1 always runs; a follow-up runs whenever round 1 returned a finding, at most three. Spirit-check: ~10-30s, once. Typical total: ~2-3 minutes; up to ~6 minutes at the cap.
+The fidelity check and each review round follow the
+[shared deadlines and retries](../review/SKILL.md#where-things-are-found).
+The full run can include fallbacks in each call and up to three follow-up rounds.
 
 ## Examples
 
@@ -165,7 +202,7 @@ Each review round: 30-90s blocking on the reviewer CLI. Round 1 always runs; a f
 Actions:
 1. Caller invokes `/spec-audit apps/{example-app}/SPEC.md`.
 2. `check-materiality.ts` → `material:new-file`. Proceed.
-3. Dispatch spirit-check agent → MATCH.
+3. Run the fidelity check → MATCH.
 4. Run review round 1 → 4 findings and 2 ideas; the agent accepts 3, pushes back on 1. One idea serves the ask and goes into the spec; the other goes under `Not covered:` "(raised in review)". Note which vendor answered.
 5. Apply 3 accepts by editing SPEC.
 6. Follow-up 1 with `F1 accepted: …`, `F2 accepted: …`, `F3 pushback: …`, `F4 accepted: …` → the reviewer returns four `[resolved]` lines.
@@ -203,10 +240,14 @@ Actions:
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `check-materiality.ts` returns `non-material` when you expected `material` | Trigger list doesn't cover this change shape | Check the script's heuristics in `scripts/check-materiality.ts`; add a new trigger pattern if the change shape recurs |
+| Review exits 124 | The reviewer chain ended on a timeout | Follow the [shared review retry instructions](../review/SKILL.md#where-things-are-found). |
+| The reviewer script cannot be reached (connection refused) | The host or vendor CLI is unavailable | Inspect stderr to find the unavailable dependency before retrying. |
 | The reviewer script exits 3 | No vendor other than the author answered — every CLI in the row is down, missing, or not signed in | Expected on a machine with only one model: run that round — the audit in round 1, the verdicts in a follow-up — in a fresh context and record it as `claude-fallback`. To get an independent review instead, run each CLI the policy row names by hand to see which fails, fix or install one, and retry |
+| The fidelity check exits 3 (`reached the claude slot`) and no Claude reviewer can be dispatched | The chain reached Claude, which did not write the spec, and this install cannot start a Claude subagent | Only when Claude did not write the spec: brief a Claude reviewer (in T3 Code, a Claude-provider child) with `.agents/agents/spirit-check.md`'s body; if none can start, run the `spirit-check` subagent in a fresh context and record it as the fallback, NOT independent |
 | spirit-check agent not loaded ("agent type not found") | `.agents/agents/spirit-check.md` missing, or the harness does not load that agent type | Confirm the file exists; then dispatch a general-purpose subagent (in T3 Code, a delegated child) with that file's body as its brief, and say so in the step-6 summary |
 | `parse-review-output.ts` returns `verdict: consensus` despite obvious disagreements | The reviewer's output did not use line-anchored `[resolved]`/`[open]` prefixes | Check `.agents/skills/review/spec-audit.ts`'s output contract; if the format shifted, update the parser and its test |
-| `spec-audit.ts` exits 5 | This spec has had its 3 follow-ups in this thread | Settle what is still open yourself per `step-5-follow-up-rounds`; ask the user only what they alone can answer |
+| `spec-audit.ts` exits 5 | This spec has had its 3 follow-ups under this audit owner | Settle what is still open yourself per `step-5-follow-up-rounds`; ask the user only what they alone can answer |
+| `spec-audit.ts` follow-up exits 2 naming `CODE_REVIEW_LOOP_ID` | A follow-up inside T3 was run without the audit owner | Re-run with the audit owner, `CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}"`, in the command, as `step-5-follow-up-rounds` shows; a helper auditing for another thread passes that thread's id instead |
 | `format-trailer.ts` error "invalid non-material reason" | Reason string not in canonical 6-value list | Use one of: typo / formatting / link / wording-polish / section-reorder / clarification |
 | plan.md still holds the `- spec-audit: [...]` placeholder, or reads `spec-audit: spec-audit: …` | step-6 printed the line but did not write it, or it was hand-edited | Re-run `write-audit-line.ts <spec-folder> "<format-trailer.ts output>"` — don't hand-edit the line |
 | `write-audit-line.ts` exits 1 | plan.md lost its `- spec-audit:` item | Restore the item from the plan template, then re-run |

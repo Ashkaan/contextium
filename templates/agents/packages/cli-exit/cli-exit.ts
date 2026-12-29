@@ -28,8 +28,9 @@
 // so there is nothing for a throw to reach. There, set process.exitCode and
 // call `drainThenExit()` directly.
 //
-// Consumers: the skill programs under .agents/skills/*/scripts/ and the checks
-// under .agents/checks/.
+// A caller that already has a cancellation deadline may pass the remaining
+// time. It must stop its own work and complete any required cleanup before
+// requesting exit.
 //
 // Import:
 //   import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";  // .agents/skills/<x>/scripts/
@@ -48,12 +49,67 @@ export function exit(code: number): never {
   throw new Exit(code);
 }
 
+type ExitCode = Parameters<typeof process.exit>[0];
+let exiting = false;
+const cleanups = new Set<() => void>();
+
+/** Run cleanup before draining a controlled exit, or on Node's exit event otherwise. */
+export function registerExitCleanup(cleanup: () => void): void {
+  function once(): void {
+    cleanups.delete(once);
+    process.off("exit", once);
+    cleanup();
+  }
+  cleanups.add(once);
+  process.once("exit", once);
+}
+
 /**
- * End the process with process.exitCode once stdout and stderr have flushed:
- * each write callback runs only after everything written before it.
+ * End with the supplied status (or the current status when omitted) after
+ * both streams flush. A closed or errored pipe is done for this purpose.
+ * The first request owns the status and optional time left to drain.
  */
-export function drainThenExit(): void {
-  process.stdout.write("", () => process.stderr.write("", () => process.exit()));
+export function drainThenExit(...args: [] | [code: ExitCode, timeoutMs?: number]): void {
+  if (exiting) return;
+  if (args.length > 0) process.exitCode = args[0];
+  const code = process.exitCode;
+  exiting = true;
+  for (const cleanup of cleanups) cleanup();
+  drainOutput(() => process.exit(code), args[1]);
+}
+
+/** Relay an actual child signal after stdout and stderr flush. */
+export function drainThenSignal(signal: NodeJS.Signals): void {
+  if (exiting) return;
+  exiting = true;
+  drainOutput(() => {
+    process.removeAllListeners(signal);
+    process.kill(process.pid, signal);
+  });
+}
+
+function drainOutput(finish: () => void, timeoutMs?: number): void {
+  if (timeoutMs === 0) {
+    finish();
+    return;
+  }
+  if (timeoutMs !== undefined) setTimeout(finish, timeoutMs);
+
+  let remaining = 2;
+  for (const stream of [process.stdout, process.stderr]) {
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (--remaining === 0) finish();
+    };
+    // The callback for a failed write can run before the stream emits its
+    // error event. Keep the listener until exit while the other pipe drains.
+    stream.on("error", settle);
+    stream.once("close", settle);
+    if (stream.destroyed || stream.writableFinished) settle();
+    else stream.write("", settle);
+  }
 }
 
 /**
@@ -61,12 +117,15 @@ export function drainThenExit(): void {
  * process after its output has drained. Any other error is re-thrown, and
  * crashes the process as an uncaught error always has.
  */
-export async function runToExit(main: () => void | Promise<void>): Promise<void> {
+export async function runToExit(
+  main: () => void | Promise<void>,
+  { drainOnReturn = true }: { drainOnReturn?: boolean } = {},
+): Promise<void> {
   try {
     await main();
   } catch (e) {
     if (!(e instanceof Exit)) throw e;
-    process.exitCode = e.code;
+    return drainThenExit(e.code);
   }
-  drainThenExit();
+  if (drainOnReturn) drainThenExit();
 }

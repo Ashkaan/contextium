@@ -5,12 +5,14 @@
 //   (1) syntactic check  (2) peer-file co-commit  (3) progress-doc co-commit
 //   (4) checklist gate    (5) journal frontmatter
 //
-// What fires it: a check that must block is a close gate in
+// What fires it: a check that must block, and meets the admission rule in
+// .agents/skills/author/references/hook.md Step 5, is a close gate in
 // .agents/skills/close/scripts/land.ts; until one calls it, it runs by hand
 // from the workbench root. Its test is {{name}}.test.ts beside it.
 //
 // Exit-code contract: takes `--since <ref>` (the files this branch changed
-// since it left <ref>, plus untracked ones — what every land.ts gate passes)
+// since it left <ref>, plus untracked ones — what land.ts passes a gate that
+// names no arguments of its own)
 // or file paths; exit 1 on violation, 2 on a caller error. Errors name the
 // file + line + remediation.
 //

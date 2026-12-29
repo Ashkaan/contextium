@@ -11,11 +11,10 @@
 //
 //   skill → .agents/checks/check-skills.ts (the published Agent Skills
 //           validator + AGENTS.md § Skill shape: the six keys, description
-//           ≤1,024, metadata.peers, state/)               [P1 spec]
+//           ≤120 and one sentence, metadata.peers, state/) [P1 spec]
 //         + description not first-person                 [P1 Anthropic]
 //         + references one level deep (leaf refs)        [P4 context]
-//         No sentence cap and no body cap for skills: the description folds
-//         "when to use it" in, and the body standard is
+//         No body cap for skills: the body standard is
 //         deterministic-where-possible, concise and effective — not a line count.
 //   hook  → a bash hook (`.sh`): shellcheck + `set -euo pipefail`
 //           a TypeScript hook (`.ts`): parses as TypeScript + never calls
@@ -25,9 +24,10 @@
 //           tree-sitter-bash); a hook it cannot parse, or no parser, fails
 //         + non-blocking WARN when no harness hook manifest names a top-level
 //           hook                                     [determinism / visibility]
-//         (a check under .agents/checks/ gets no wiring claim: what fires a
-//         check is a close gate in land.ts, and a WARN against a dispatcher
-//         that does not exist would report every check unwired)
+//         (a check under .agents/checks/ gets no wiring claim: a close gate in
+//         land.ts fires one that meets the admission rule in
+//         references/hook.md and the rest run by hand, and a WARN against a
+//         dispatcher that does not exist would report every check unwired)
 //   agent → 6-field frontmatter SSOT (references/agent.md)
 //         + description not first-person, ONE sentence   [P1 Anthropic, P2 token]
 //         + `tools` is a non-empty scoped list           [P1 best practice, P2 token]
@@ -54,18 +54,20 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
+import { descriptionSentenceCount, skillDescription } from "../../../checks/check-skills.ts";
 
 function err(msg: string): void {
   process.stderr.write(`${msg}\n`);
 }
 
-// A skill's description cap is the Agent Skills spec's 1,024, enforced by
-// check-skills.ts; agents have no documented character cap.
-// Every agent description is always-loaded text: agents are listed to the model
-// on EVERY session, so the description is the one field whose length is paid
-// per session rather than per invocation. One sentence — the job and who
-// dispatches it — is the cap [P2 token, P4 context]. Everything else belongs in
-// the body, which loads only when the artifact runs.
+// A skill's description cap is AGENTS.md § Skill shape's 120 characters,
+// enforced by check-skills.ts; agents have no documented character cap.
+// Every skill and agent description is always-loaded text: both are listed to
+// the model on EVERY session, so the description is the one field whose length
+// is paid per session rather than per invocation. One sentence — for an agent
+// the job and who dispatches it, for a skill its purpose and most common
+// triggers — is the cap [P2 token, P4 context]. Everything else belongs in the
+// body, which loads only when the artifact runs.
 const DESC_MAX_SENTENCES = 1;
 // Agent SSOT field list (mirrors references/agent.md § Frontmatter contract).
 // NB: the agent tool-allowlist field is `tools` (Anthropic), NOT `allowed-tools`
@@ -143,7 +145,7 @@ function frontmatterEndLine(path: string): number {
   let c = 0;
   const lines = fileLines(path);
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i] === "---") {
+    if (lines[i].trimEnd() === "---") {
       c += 1;
       if (c === 2) return i + 1;
     }
@@ -173,11 +175,11 @@ function frontmatterValue(path: string, field: string): string {
   const keyStrip = new RegExp(`^${field}:[ \\t\\n\\v\\f\\r]*`);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    if (i === 0 && line === "---") {
+    if (i === 0 && line.trimEnd() === "---") {
       infm = true;
       continue;
     }
-    if (infm && line === "---") break;
+    if (infm && line.trimEnd() === "---") break;
     if (!infm) continue;
     if (capturing) {
       if (/^[ \t\n\v\f\r]/.test(line) || /^[ \t\n\v\f\r]*-/.test(line)) {
@@ -219,20 +221,6 @@ function descriptionIsFirstPerson(d: string): boolean {
   return /\b(my|me|we|our|us|i'm|i'll|i've)\b/i.test(prose);
 }
 
-// Count sentences in a description. A terminator only counts when a space or the
-// end of the string follows it, and the dots that are NOT sentence ends are
-// neutralized first: dotted names (`claude.ai`, `SKILL.md`, `package.json`),
-// decimals, ellipses, and the stock abbreviations. Without that, one mention of
-// a filename would read as two sentences and the gate would fire on a compliant
-// description.
-function descriptionSentenceCount(desc: string): number {
-  const d = desc
-    .replace(/\.\.\./g, "…")
-    .replace(/\b(e\.g|i\.e|etc|vs|approx)\./g, "$1")
-    .replace(/([A-Za-z0-9])\.([A-Za-z0-9])/g, "$1$2");
-  return (d.match(/[.!?]+["')]*([ \t\n\v\f\r]|$)/g) ?? []).length;
-}
-
 let fail = 0;
 function flag(msg: string): void {
   err(`FAIL — ${msg}`);
@@ -272,7 +260,8 @@ function verifySkill(path: string): void {
   // The conformance check lives at `.agents/checks/`, three levels up from
   // this script and then down, and is the same one land.ts runs before every
   // commit: the published Agent Skills validator (the six keys, name =
-  // folder, description ≤1,024) plus AGENTS.md § Skill shape's local rules.
+  // folder) plus AGENTS.md § Skill shape's local rules, the description cap
+  // among them.
   // It prints its own violation lines; a failure here is one of those.
   const cs = spawnSync(
     process.execPath,
@@ -281,7 +270,9 @@ function verifySkill(path: string): void {
   );
   if (cs.status !== 0) fail = 1;
 
-  const desc = frontmatterValue(path, "description");
+  // The description as the validator decoded it (a trailing YAML comment is
+  // not prose), through the shared checker's reader.
+  const desc = skillDescription(path);
   if (desc === "") {
     flag("skill has no description: — it is the invocation trigger (Anthropic)");
   } else if (descriptionIsFirstPerson(desc)) {
@@ -524,10 +515,11 @@ async function verifyHook(path: string, repoRoot: string): Promise<void> {
   // harness, each in the file that harness reads — Claude Code
   // `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Antigravity
   // `<workbench>/.agents/hooks.json` — so ANY of them naming the hook counts.
-  // A check in `.agents/checks/` gets no claim: what fires it is a close gate
-  // in land.ts. An unresolvable workbench root is not evidence of an unwired
-  // hook either — saying "not wired" with the workbench's own manifest unread
-  // would be a claim about a file this run never opened.
+  // A check in `.agents/checks/` gets no claim: a close gate fires it only when
+  // it meets the admission rule in references/hook.md. An unresolvable
+  // workbench root is not evidence of an unwired hook either — saying "not
+  // wired" with the workbench's own manifest unread would be a claim about a
+  // file this run never opened.
   if (!isCheckPath(path)) {
     if (repoRoot === "") {
       err(`WARN — could not find the workbench, so '${base}' was not checked for`);

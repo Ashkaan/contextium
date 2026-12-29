@@ -33,7 +33,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { CHILD_LIMIT_MS } from "../../../packages/test-limits/test-limits.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, "..", "..", "..");
@@ -84,6 +85,12 @@ for (const f of readdirSync(HERE)) {
   }
 }
 copyFileSync(join(REPO, "packages/cli-exit/cli-exit.ts"), join(CODE, ".agents/packages/cli-exit/cli-exit.ts"));
+// thread.ts, verify.ts and land.ts read the handoff note.
+mkdirSync(join(CODE, ".agents/skills/implement/scripts"), { recursive: true });
+copyFileSync(
+  join(REPO, "skills/implement/scripts/handoff-note.ts"),
+  join(CODE, ".agents/skills/implement/scripts/handoff-note.ts"),
+);
 // roadmap.ts asks packages/calendar-day whether a watch date is a real day.
 mkdirSync(join(CODE, ".agents/packages/calendar-day"), { recursive: true });
 copyFileSync(join(REPO, "packages/calendar-day/calendar-day.ts"), join(CODE, ".agents/packages/calendar-day/calendar-day.ts"));
@@ -174,7 +181,7 @@ function spawnScript(script: string, cwd: string, args: string[], env: NodeJS.Pr
     encoding: "utf8",
     cwd,
     env,
-    timeout: 120_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { out: `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\n+$/, ""), rc: r.status ?? -1 };
 }
@@ -433,8 +440,8 @@ test("a Node warning on thread.ts's stderr is not part of the thread id", () => 
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, "warned slug"], {
     encoding: "utf8",
     cwd: T3_WT,
-    env: { ...ENV, NODE_OPTIONS: `--no-warnings --import ${preload}` },
-    timeout: 120_000,
+    env: { ...ENV, NODE_OPTIONS: `--no-warnings --import ${pathToFileURL(preload).href}` },
+    timeout: CHILD_LIMIT_MS,
   });
   const path = `${T3_WT}/journal/2026-09-13/2015-warned-slug.md`;
   is(`exits 0: ${r.stderr}`, String(r.status), "0");

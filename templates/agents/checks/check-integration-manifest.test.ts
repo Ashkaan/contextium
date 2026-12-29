@@ -570,6 +570,60 @@ test("scan modes", async (t) => {
 
   writeFileSync(join(REPO, "integrations/notes.md"), "not a manifest\n");
   await scan(t, 0, "a non-README file under integrations/ is not a target", "OK — 0 manifest(s) checked").done;
+
+  // A client file added, removed or renamed beside a README nobody edited
+  // still owes that README's typed_client list: its folder's README is a target.
+  newrepo();
+  writeFileSync(join(REPO, "integrations/alpha/extra.ts"), "");
+  const u = scan(t, 1, "an untracked client beside an unedited README is checked", "FAIL — 1 manifest(s) checked");
+  await u.done;
+  await t.test("…and its violation names the unlisted file", () =>
+    assert.ok(u.r.err.includes("integrations/alpha/README.md: (e)"), u.r.err),
+  );
+  rmSync(join(REPO, "integrations/alpha/extra.ts"));
+  git("rm", "-q", "integrations/beta/client.ts");
+  await scan(t, 1, "a deleted listed client fails its unedited README", "FAIL — 1 manifest(s) checked").done;
+  git("checkout", "-q", "HEAD", "--", "integrations/beta/client.ts");
+  appendFileSync(join(REPO, "integrations/alpha/client.ts"), "// edit\n");
+  writeFileSync(join(REPO, "integrations/alpha/client.test.ts"), "");
+  mkdirSync(join(REPO, "integrations/alpha/sub"));
+  writeFileSync(join(REPO, "integrations/alpha/sub/deep.ts"), "");
+  await scan(t, 0, "an edited client marks its README once; tests and subfolders do not", "OK — 1 manifest(s) checked")
+    .done;
+  git("checkout", "-q", "-b", "branch");
+  rmSync(join(REPO, "integrations/alpha/client.test.ts"));
+  rmSync(join(REPO, "integrations/alpha/sub"), { recursive: true });
+  writeFileSync(join(REPO, "integrations/beta/added.ts"), "");
+  git("add", "-A");
+  git("commit", "-q", "-m", "client added on the branch");
+  await scan(t, 1, "a client committed on the branch is checked with --since", "FAIL — 2 manifest(s) checked", [
+    "--since",
+    "main",
+  ]).done;
+  // --changed: the caller's own change list, mapped by the same rule, from any
+  // folder in the repo.
+  const sub = join(REPO, "integrations/alpha");
+  const c1 = run(["--changed", "integrations/beta/added.ts", "integrations/beta/added.ts", "apps/x.ts"], sub);
+  await t.test("--changed checks the README a listed client owes, once", () => {
+    assert.equal(c1.rc, 1, `${c1.out}${c1.err}`);
+    assert.ok(c1.out.includes("FAIL — 1 manifest(s) checked"), c1.out);
+    assert.ok(c1.err.includes("integrations/beta/README.md: (e)"), c1.err);
+  });
+  const c2 = run(["--changed", "integrations/alpha/client.test.ts", "integrations/gone/x.ts", "notes.md"], sub);
+  await t.test("--changed skips tests, missing READMEs and other paths", () => {
+    assert.equal(c2.rc, 0, `${c2.out}${c2.err}`);
+    assert.ok(c2.out.includes("OK — 0 manifest(s) checked"), c2.out);
+  });
+  const c3 = run(["--changed"], sub);
+  await t.test("--changed with no path is a caller error", () => assert.equal(c3.rc, 2, c3.err));
+
+  rmSync(join(REPO, "integrations/beta"), { recursive: true });
+  git("add", "-A");
+  git("commit", "-q", "-m", "integration removed");
+  await scan(t, 0, "a removed integration's clients point at no README", "OK — 1 manifest(s) checked", [
+    "--since",
+    "main",
+  ]).done;
 });
 
 // The starters this repo ships (templates/integrations/, beside this check in

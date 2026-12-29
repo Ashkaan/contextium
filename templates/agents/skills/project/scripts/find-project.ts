@@ -5,7 +5,7 @@
 // and emits the matching path, or "NOT_FOUND" with the nearest matches.
 //
 // Deterministic — single filesystem scan. slugMatches(), the matching rule,
-// is exported for open-active.ts.
+// is exported so another reader of the tree can apply the same one.
 //
 // Usage:
 //   find-project.ts <slug>
@@ -104,8 +104,7 @@ function globMatch(name: string, pattern: string): boolean {
 const base = (p: string): string => p.slice(p.lastIndexOf("/") + 1);
 
 /** Whether a bare `/project <slug>` matches the folder named `name`: the
- *  rule main() applies, exported so open-active.ts counts a shared slug the way
- *  the thread it opens will resolve it. */
+ *  rule main() applies. */
 export function slugMatches(name: string, slug: string): boolean {
   return globMatch(name, `*_${slug}`);
 }

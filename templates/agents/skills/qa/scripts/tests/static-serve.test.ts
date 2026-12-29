@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { waitUntil } from "../../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "static-serve.ts");
 const TMP = mkdtempSync(join(tmpdir(), "qa-static-"));
@@ -54,13 +55,13 @@ test("the command serves HTML and assets from a directory containing spaces", as
   const server = spawn(process.execPath, ["--experimental-strip-types", SCRIPT, ROOT, String(address.port)], { stdio: "ignore" });
   const done = once(server, "exit");
   try {
-    let response: Response | undefined;
-    for (let attempt = 0; attempt < 100 && !response; attempt++) {
+    let response = undefined as Response | undefined;
+    await waitUntil(async () => {
       response = await fetch(`http://127.0.0.1:${address.port}/`, { headers: { Connection: "close" } }).catch(
         () => undefined,
       );
-      if (!response) await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+      return response !== undefined;
+    }, "the static server");
     assert.ok(response, "static server must become reachable");
     assert.equal(await response.text(), "<h1>baseline</h1>");
     const directory = await fetch(`http://127.0.0.1:${address.port}/about?x=1`, { redirect: "manual" });

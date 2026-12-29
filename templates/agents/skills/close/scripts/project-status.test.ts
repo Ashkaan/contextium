@@ -29,59 +29,161 @@ function run(d: string): { rc: number | null; out: string; err: string } {
   return { rc: r.status, out: (r.stdout ?? "").replace(/\n$/, ""), err: r.stderr ?? "" };
 }
 
-test("monitor with planned rows behind the watch: names monitor, full row, count", () => {
+// Waiting is part of Blocked. Work still owed behind a date derives blocked and reads with the day it is due; monitoring is only
+// finished work whose verification checks are still open.
+test("blocked on a dated result with planned rows behind it: the row whole, the day due, the count", () => {
   const d = proj(
     "2026-08-12_site-move",
-    ["status: monitor", 'monitoring-until: "2026-10-30 — R2: The design review sets the next…"'],
+    ["status: blocked", 'blocked-on: "R2: 2026-10-30 the review"'],
     [
       "| R1 | a | i | s | R2 | planned | manual |",
-      "| R2 | The design review sets the next changes | i | s | — | blocked: 2026-10-30 the meeting | — |",
+      "| R2 | The design review sets the next changes | i | s | — | blocked: 2026-10-30 the review | — |",
       "| R3 | c | i | s | R2 | planned | manual |",
     ],
   );
   assert.equal(
     run(d).out,
-    "site-move is **in monitor** until Fri, Oct 30, watching R2: The design review sets the next changes. 2 planned steps wait on it.",
+    "site-move is **blocked** on R2, The design review sets the next changes, due Fri, Oct 30. Waiting for: the review. 2 planned steps wait on it.",
   );
 });
 
-test("monitor with one planned row: singular", () => {
+test("blocked on a dated result with one planned row: singular", () => {
   const d = proj(
     "2026-08-13_one",
-    ["status: monitor", 'monitoring-until: "2026-10-30 — R2: watch"'],
+    ["status: blocked", 'blocked-on: "R2: 2026-10-30 x"'],
     ["| R1 | a | i | s | R2 | planned | manual |", "| R2 | watch | i | s | — | blocked: 2026-10-30 x | — |"],
   );
-  assert.equal(run(d).out, "one is **in monitor** until Fri, Oct 30, watching R2: watch. 1 planned step waits on it.");
+  assert.equal(
+    run(d).out,
+    "one is **blocked** on R2, watch, due Fri, Oct 30. Waiting for: x. 1 planned step waits on it.",
+  );
 });
 
-test("monitor with nothing left behind the watch: names monitor, no count", () => {
+test("blocked on a dated result counts only the planned rows that wait on it", () => {
+  const d = proj(
+    "2026-08-12_permit",
+    ["status: blocked", 'blocked-on: "R1: 2026-12-10 the permit"'],
+    [
+      "| R1 | permit | i | s | — | blocked: 2026-12-10 the permit | — |",
+      "| R2 | quote | i | s | — | blocked: 2026-12-20 the quote | — |",
+      "| R3 | build | i | s | R2 | planned | — |",
+      "| R4 | inspect | i | s | R1 | planned | — |",
+      "| R5 | sign off | i | s | R4 | planned | — |",
+    ],
+  );
+  assert.equal(
+    run(d).out,
+    "permit is **blocked** on R1, permit, due Thu, Dec 10. Waiting for: the permit. 2 planned steps wait on it.",
+  );
+});
+
+test("the planned-step count matches row IDs in any case", () => {
+  const d = proj(
+    "2026-08-12_casing",
+    ["status: blocked", 'blocked-on: "R1: 2026-12-10 the permit"'],
+    [
+      "| R1 | permit | i | s | — | blocked: 2026-12-10 the permit | — |",
+      "| r2 | lower | i | s | R1 | planned | — |",
+      "| R3 | after lower | i | s | R2 | planned | — |",
+    ],
+  );
+  assert.equal(
+    run(d).out,
+    "casing is **blocked** on R1, permit, due Thu, Dec 10. Waiting for: the permit. 2 planned steps wait on it.",
+  );
+});
+
+test("a lowercase row ID in the table still names the blocker and counts what waits on it", () => {
+  const d = proj(
+    "2026-08-12_lower-blocker",
+    ["status: blocked", 'blocked-on: "r1: 2026-12-10 the permit"'],
+    ["| r1 | permit | i | s | — | blocked: 2026-12-10 the permit | — |", "| R2 | build | i | s | R1 | planned | — |"],
+  );
+  assert.equal(
+    run(d).out,
+    "lower-blocker is **blocked** on r1, permit, due Thu, Dec 10. Waiting for: the permit. 1 planned step waits on it.",
+  );
+});
+
+test("a wait worded 'Waits on' is its own words, not another project's row", () => {
+  proj("2026-01-06_shed-build", ["status: active"], ["| R4 | contract | i | s | — | planned | — |"]);
+  const d = proj(
+    "2026-08-12_permit-words",
+    ["status: blocked", 'blocked-on: "R1: Waits on the permit"'],
+    ["| R1 | build | i | s | shed-build R4 | blocked: Waits on the permit | — |"],
+  );
+  assert.equal(run(d).out, "permit-words is **blocked** on R1, build. Waiting for: Waits on the permit.");
+});
+
+test("a blocked row's own lowercase 'waits on' wait is not another project's row", () => {
+  const d = proj(
+    "2026-08-12_permit-lower",
+    ["status: blocked", 'blocked-on: "R1: waits on the permit"'],
+    ["| R1 | build | i | s | shed-build R4 | blocked: waits on the permit | — |"],
+  );
+  assert.equal(run(d).out, "permit-lower is **blocked** on R1, build. Waiting for: waits on the permit.");
+});
+
+test("the planned-step count skips a finished dependency", () => {
+  const d = proj(
+    "2026-08-12_finished-edge",
+    ["status: blocked", 'blocked-on: "R1: 2026-12-10 the permit"'],
+    [
+      "| R1 | permit | i | s | — | blocked: 2026-12-10 the permit | — |",
+      "| R4 | old | i | s | R1 | closed: dropped | — |",
+      "| R5 | quote | i | s | — | blocked: 2026-12-20 the quote | — |",
+      "| R6 | after old | i | s | R4, R5 | planned | — |",
+    ],
+  );
+  assert.equal(run(d).out, "finished-edge is **blocked** on R1, permit, due Thu, Dec 10. Waiting for: the permit.");
+});
+
+test("blocked on a dated result with nothing after the date: the day due alone", () => {
+  const d = proj(
+    "2026-08-20_band",
+    ["status: blocked", 'blocked-on: "R1: 2026-12-01"'],
+    ["| R1 | the jeweller confirms the size | i | s | — | blocked: 2026-12-01 | — |"],
+  );
+  assert.equal(run(d).out, "band is **blocked** on R1, the jeweller confirms the size, due Tue, Dec 1.");
+});
+
+test("monitor with only a verification check: names monitoring, no count", () => {
   const d = proj(
     "2026-08-14_watched",
     ["status: monitor", 'monitoring-until: "2026-11-02 — R1: first run posts a digest"'],
-    ["| R1 | first run posts a digest | i | s | — | blocked: 2026-11-02 x | — |"],
+    ["| R1 | first run posts a digest | i | Verification only: the digest arrives | — | blocked: 2026-11-02 x | — |"],
   );
-  assert.equal(run(d).out, "watched is **in monitor** until Mon, Nov 2, watching R1: first run posts a digest.");
+  assert.equal(run(d).out, "watched is **monitoring** until Mon, Nov 2, watching R1: first run posts a digest.");
+});
+
+test("monitor until a day the calendar lacks prints it as written, never Mon, Mar 2", () => {
+  const d = proj(
+    "2026-08-15_impossible",
+    ["status: monitor", 'monitoring-until: "2026-02-30 — R1: watch"'],
+    ["| R1 | watch | i | Verification only | — | blocked: 2026-02-30 x | — |"],
+  );
+  assert.equal(run(d).out, "impossible is **monitoring** until 2026-02-30, watching R1: watch.");
 });
 
 test("monitor with no date: names no date, never fails", () => {
   const d = proj("2026-08-15_nodate", ["status: monitor"], null);
-  assert.equal(run(d).out, "nodate is **in monitor**.");
+  assert.equal(run(d).out, "nodate is **monitoring**.");
 });
 
-test("monitor with other watches beside the named one: counts them, implies no order", () => {
+test("monitor with other checks beside the named one: counts them, implies no order", () => {
   const d = proj(
     "2026-08-14_meeting",
     ["status: monitor", 'monitoring-until: "2026-10-30 — R4: schedule the meeting"'],
     [
       "| R3 | changelog line | i | s | — | closed: done | — |",
-      "| R4 | schedule the meeting | i | s | — | blocked: 2026-10-30 the release manager books it | — |",
-      "| R5 | four test devices | i | s | R4 | blocked: 2026-10-30 the devices arrive | — |",
-      "| R6 | the meeting, then freeze | i | s | R5 | blocked: 2026-10-30 check and freeze | — |",
+      "| R4 | schedule the meeting | i | Verification only | — | blocked: 2026-10-30 the release manager books it | — |",
+      "| R5 | four test devices | i | Verification only | — | blocked: 2026-10-30 the devices arrive | — |",
+      "| R6 | the meeting, then freeze | i | Verification only | — | blocked: 2026-10-30 check and freeze | — |",
     ],
   );
   assert.equal(
     run(d).out,
-    "meeting is **in monitor** until Fri, Oct 30, watching R4: schedule the meeting. 2 other steps are also being watched.",
+    "meeting is **monitoring** until Fri, Oct 30, watching R4: schedule the meeting. 2 other steps are also being watched.",
   );
 });
 
@@ -162,19 +264,19 @@ test("no argument: usage, exit 2", () => {
   assert.match(r.stderr, /usage/);
 });
 
-test("monitor with one independent watch and planned work: both counts, singular", () => {
+test("blocked on the earliest dated result, a check beside it, planned work behind: one count", () => {
   const d = proj(
     "2026-08-23_beta-launch",
-    ["status: monitor", 'monitoring-until: "2026-12-01 — R2: December release notes go out"'],
+    ["status: blocked", 'blocked-on: "R2: 2026-12-01 send"'],
     [
-      "| R1 | crash-rate watch | i | s | — | blocked: 2026-11-15 ongoing | — |",
+      "| R1 | crash-rate watch | i | Verification only | — | blocked: 2026-11-15 ongoing | — |",
       "| R2 | December release notes go out | i | s | — | blocked: 2026-12-01 send | — |",
       "| R3 | follow-up | i | s | R2 | planned | — |",
     ],
   );
   assert.equal(
     run(d).out,
-    "beta-launch is **in monitor** until Tue, Dec 1, watching R2: December release notes go out. 1 planned step waits on it. 1 other step is also being watched.",
+    "beta-launch is **blocked** on R2, December release notes go out, due Tue, Dec 1. Waiting for: send. 1 planned step waits on it.",
   );
 });
 

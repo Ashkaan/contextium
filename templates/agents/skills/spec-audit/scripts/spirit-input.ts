@@ -13,7 +13,7 @@
 // Usage:
 //   spirit-input.ts <spec-folder | single-file SPEC> <out-file>
 //
-//   A spec folder (holds spec.md and plan.md): spec.md's `**Input**` paragraph,
+//   A spec folder (holds spec.md and plan.md): spec.md's `**Input**` text,
 //     `## Clarifications`, `## User Scenarios & Testing` and `## Requirements`,
 //     then plan.md's `### Simplest shape`.
 //   A single-file SPEC: `## 0.` (the verbatim ask), `## 0a.`, `## 0b.` and `## 1.`.
@@ -46,37 +46,42 @@ const SINGLE: Want[] = [
 
 const level = (line: string): number => /^(#{1,6})\s/.exec(line)?.[1]?.length ?? 0;
 
-const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
+/** One of the template's header fields as some specs write them, without the colon, known by
+ *  the values it takes. */
+const BARE_FIELD =
+  /^\*\*(?:Type\*\* (?:NEW_CAPABILITY|ENHANCEMENT|REFACTOR|BUG_FIX|AUDIT)\s*(?:\||$)|Complexity\*\* (?:LOW|MEDIUM|HIGH)\s*(?:\||$)|Systems Affected\*\* |Roadmap\*\* (?:\[[^\]]*\]\([^)]*ROADMAP\.md[^)]*\)|R\d+\s*(?:[,–—]|$)))/;
+
+/** A row of links to the spec's other documents and nothing else. */
+const DOC_LINKS = /^\[[^\]]+\]\((?:plan|tasks|research)\.md\)(?:\s*·\s*\[[^\]]+\]\([^)]*\))*\s*$/;
+
+/** The first line after the Input: the next `**Field**:` line, or an HTML comment (the template's header block). */
+// The template's own fields only: any other bold label (`**Important**:`) is the user's emphasis and stays.
+const AFTER_INPUT = /^(?:\*\*(?:Type|Complexity|Systems Affected|Roadmap)(?:\*\*:|:\*\*)|<!--)/;
 
 /** The section starting at the first line matching `start`, up to the next
- *  heading of its level or higher; an `**Input**` paragraph ends at a heading
- *  or at a blank line, unless the next non-blank line is a list item, which
- *  keeps a lead line and the list of turns under it together (specs that wrote
- *  "User description, in order:", a blank line, then the quoted turns, kept
- *  only the lead line), or is indented, which
- *  is a list item's own continuation paragraph (a spec that
- *  wrote each turn's answered options as an indented paragraph under it, and the
- *  cut stopped at the first one, so the fidelity check saw 4 of 11 turns). Null
- *  when no line matches. */
+ *  heading of its level or higher. The `**Input**` has no heading: it runs to
+ *  the next heading, labeled field or HTML comment, whatever its quotes are
+ *  written as, less the bare fields and document links it ends with. Those are
+ *  taken off the end only: bold words of the user's can start like a field, and
+ *  what follows them is theirs too. Ending it at a blank line would drop lists,
+ *  block quotes and second paragraphs. Null when no line matches. */
 export function section(text: string, start: RegExp): string | null {
   const lines = text.split("\n");
   const at = lines.findIndex((l) => start.test(l));
   if (at < 0) return null;
   const own = level(lines[at] ?? "");
-  const listFollows = (i: number): boolean => {
-    let j = i;
-    while (j < lines.length && (lines[j] ?? "").trim() === "") j++;
-    const next = lines[j] ?? "";
-    return j < lines.length && (LIST_ITEM.test(next) || /^[ \t]+\S/.test(next));
-  };
   let end = lines.length;
   for (let i = at + 1; i < lines.length; i++) {
     const l = lines[i] ?? "";
     const lv = level(l);
-    if (own === 0 ? (l.trim() === "" && !listFollows(i)) || lv > 0 : lv > 0 && lv <= own) {
+    if (own === 0 ? lv > 0 || AFTER_INPUT.test(l) : lv > 0 && lv <= own) {
       end = i;
       break;
     }
+  }
+  if (own === 0) {
+    const trailing = (l: string): boolean => l.trim() === "" || BARE_FIELD.test(l) || DOC_LINKS.test(l);
+    while (end > at + 1 && trailing(lines[end - 1] ?? "")) end--;
   }
   return lines.slice(at, end).join("\n").trimEnd();
 }

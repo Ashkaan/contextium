@@ -55,14 +55,23 @@ next: DERIVED from ROADMAP.md, never hand-written — the first ready row's ID a
        that row is finished, the landing that finishes it re-derives every
        project waiting on it, so the waiting one reads `active` with nobody
        touching it;
-    3. open rows are `blocked:` on dates → `monitor`, with
+    3. open rows wait on dates, and at least one of them is work still owed —
+       a dated row not marked Verification only (the ROADMAP template's
+       legend), or a `planned` or `in-progress` row queued behind a dated
+       row → `blocked`, with `blocked-on: "<ID>: <what>"` for the earliest
+       dated row that is not a verification check, else the check the work
+       waits behind;
+    4. every open row is a dated verification check → `monitor`, with
        `monitoring-until: "<date> — <ID>: <Sub-feature>"` for the earliest;
-    4. no row is open (no rows at all included) → `completed`.
+    5. no row is open (no rows at all included) → `completed`.
     Open rows none of which is ready or blocked (an unknown Status, a
     dependency cycle) cannot be derived; the sync refuses and names them.
+  - So the status answers "is the work done?": `active` and `blocked` have
+    work left, `monitor` and `completed` do not.
   - So a project is never complete while a row is open, and changing its state
     means changing a row: close a row that will not be done, add a
-    `blocked: <date>` row to watch something, move that date to extend it,
+    `blocked: <date>` row whose Scope boundary is `Verification only` to watch
+    something, move that date to extend it,
     or set a row `blocked: until <date>` to set it aside until then.
 -->
 

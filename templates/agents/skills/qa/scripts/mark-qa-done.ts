@@ -43,14 +43,17 @@
 //   .agents/skills/qa/scripts/tests/qa-targets.test.ts
 //
 // Exit:  0 marked (or path printed); 2 usage; 3 --tree on a served app whose
-//        interaction check has not passed on that tree, or on an email target
-//        with no --delivered (the user's check of a delivered copy on a phone).
+//        interaction check has not passed on that tree, on an email target
+//        with no --delivered (the user's check of a delivered copy on a phone), or
+//        on a target other than cli/email with no sighted review recorded for
+//        that tree (sight-check.ts verify --repo; a served one's must carry the
+//        screenshot manifest).
 
 import { spawnSync } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { qaChangeHash, qaErr, qaInteractionStampPath, qaRepoSlug } from "./lib.ts";
+import { qaChangeHash, qaErr, qaInteractionStampPath, qaRepoSlug, qaSightStampPath } from "./lib.ts";
 import { exit, runToExit } from "../../../packages/cli-exit/cli-exit.ts";
 
 async function main(): Promise<void> {
@@ -82,10 +85,10 @@ async function main(): Promise<void> {
       PRINT_ONLY = true;
       argv.shift();
     } else if (a === "-h" || a === "--help") {
-      // The header comment above, lines 2-48, is the help text.
+      // The header comment above, lines 2-51, is the help text.
       const lines = readFileSync(fileURLToPath(import.meta.url), "utf8")
         .split("\n")
-        .slice(1, 48);
+        .slice(1, 51);
       process.stderr.write(`${lines.join("\n")}\n`);
       exit(0);
     } else if (a.startsWith("--")) {
@@ -181,6 +184,34 @@ async function main(): Promise<void> {
         qaErr(
           `  Run step-3.7: interaction-check.ts --url <url> --pages '<routes>' --repo ${REPO}, fix what it finds, and mark again.`,
         );
+        exit(3);
+      }
+    }
+    // ...and not QA'd until a sighted review saw its shots on THIS tree
+    // (step-4-fresh-review). sight-check.ts verify
+    // --repo writes the record only when every stamped code came back, on the
+    // tree the shots were served from. An email is judged on the user's phone; a CLI
+    // has no picture.
+    if (type !== "cli" && type !== "email") {
+      const sight = qaSightStampPath(REPO, TREE);
+      let rec: { shots?: unknown; manifest?: unknown } | null = null;
+      try {
+        rec = JSON.parse(readFileSync(sight, "utf8"));
+      } catch {
+        rec = null;
+      }
+      if (!rec || !Array.isArray(rec.shots) || rec.shots.length === 0) {
+        qaErr(`mark-qa-done: refusing — no sighted review for tree ${TREE.slice(0, 12)} (${sight}).`);
+        qaErr(
+          "  Run step-4: sight-check.ts stamp --repo --served-tree, the fresh review, verify --repo --manifest; then mark again.",
+        );
+        exit(3);
+      }
+      if (type !== "render" && !rec.manifest) {
+        qaErr(
+          `mark-qa-done: refusing — the review of tree ${TREE.slice(0, 12)} was verified without the screenshot manifest (${sight}).`,
+        );
+        qaErr('  Re-run step-4\'s verify with --manifest "$CAPTURE_DIR/manifest.json"; then mark again.');
         exit(3);
       }
     }

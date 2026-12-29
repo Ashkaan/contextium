@@ -1,20 +1,22 @@
 // serve.test.ts — pin serve.ts up/down offline on a `static` fixture with stub
 // `ss`, `curl` and `node` on PATH: the runfile's contents and the server
 // command that WOULD have run (argv + cwd recorded by the stub), the default
-// port and the hop off a busy one, --port, --mode after's detached worktree and
-// its removal on down, the cli/render refusal (2), an undetectable repo (3), a
+// port and the hop off a busy one, --port, --mode after's detached worktree
+// under the run's HOME and its removal on down and on every early exit, the
+// cli/render refusal (2), an undetectable repo (3), a
 // failed build (4), a server that never answers (5), a foreign listener (5),
-// and --mode live's runfile derived from a pre-seeded Cloudflare registry cache
-// with no `op` and no network. serve-guards.test.ts keeps the pure arg-error
-// rows. The script is spawned, never imported.
+// --mode live's runfile derived from a pre-seeded Cloudflare registry cache
+// with no `op` and no network, and a local database whose migrations or seed
+// fail, which stops the run with 8 before any server starts. serve-guards.test.ts
+// keeps the pure arg-error rows. The script is spawned, never imported.
 //
 // Run: node --test --experimental-strip-types .agents/skills/qa/scripts/tests/serve.test.ts
 //
-// peers: ../serve.ts, ./serve-guards.test.ts
+// peers: ../serve.ts, ./serve-guards.test.ts, ./fixtures/deps/npm-stub.ts
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createPublicKey, verify } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -24,6 +26,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -33,6 +36,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { qaCfAccountCache, qaRepoSlug } from "../lib.ts";
+import { CHILD_LIMIT_MS, waitUntil } from "../../../../packages/test-limits/test-limits.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "serve.ts");
 const TMP = mkdtempSync(join(tmpdir(), "serve-test-"));
@@ -43,6 +47,8 @@ let RUNFILE = "";
  * wrangler's Cloudflare credentials replaced by fake ones: the registry is
  * asked with those, the caches below are seeded fresh so nothing is refreshed,
  * and QA_CF_API points at a port nothing listens on in case something is.
+ * QA_DEPS_ROOT goes too, so a run that does not set it keeps its packages under
+ * its own HOME.
  */
 function hermeticEnv(): NodeJS.ProcessEnv {
   const e: NodeJS.ProcessEnv = { ...process.env };
@@ -54,6 +60,7 @@ function hermeticEnv(): NodeJS.ProcessEnv {
     "QA_LIVE_URL",
     "QA_CF_ACCESS_ID",
     "QA_CF_ACCESS_SECRET",
+    "QA_DEPS_ROOT",
   ])
     delete e[k];
   e.CLOUDFLARE_API_TOKEN = "test-token";
@@ -119,18 +126,20 @@ fi
 echo "build: boom"; exit 1
 `,
 );
-// npx: the vite/wrangler server — record argv and the two variables a local
-// sign-in hands the Worker, then stay up; a command named by STUB_NPX_FAIL
-// ("wrangler") dies at once, as workerd does when it cannot boot
+// npx: the vite/wrangler server — record argv, the two variables a local
+// sign-in hands the Worker and each argument on its own line, then stay up; a
+// command named by STUB_NPX_FAIL ("wrangler", or "astro preview" for its first two words) dies at once, as
+// workerd does when it cannot boot
 stub(
   "npx",
   `#!/bin/sh
-[ -n "\${STUB_NPX_FAIL:-}" ] && [ "$1" = "\${STUB_NPX_FAIL}" ] && exit 1
+[ -n "\${STUB_NPX_FAIL:-}" ] && { [ "$1" = "\${STUB_NPX_FAIL}" ] || [ "$1 $2" = "\${STUB_NPX_FAIL}" ]; } && exit 1
 if [ "$1 $2 $3" = "wrangler d1 migrations" ]; then
   printf '%s cwd=%s\\n' "$*" "$PWD" >> "$STUB_D1_LOG"
   exit \${STUB_D1_RC:-0}
 fi
 printf '%s\\nACCESS_JWKS_URL=%s\\nINCLUDE=%s\\n' "$*" "$ACCESS_JWKS_URL" "$CLOUDFLARE_INCLUDE_PROCESS_ENV" > "$STUB_SERVER_LOG"
+printf 'arg=%s\\n' "$@" >> "$STUB_SERVER_LOG"
 exec sleep ${STUB_SLEEP}
 `,
 );
@@ -184,6 +193,24 @@ const ASTRO_CF = astroSite("astro-cf", {
 const ASTRO_CF_WORKER = astroSite("astro-cf-worker", {
   "wrangler.toml": 'name = "astro-cf-worker"\nmain = "dist/_worker.js/index.js"\n',
 });
+// a site on @astrojs/cloudflare 15: cloudflare.config.ts and no Wrangler config,
+// served by `astro preview`, which runs the build in workerd
+const ASTRO_CF_CONFIG = astroSite("astro-cf-config", {
+  "package.json": '{"dependencies":{"astro":"7","@astrojs/cloudflare":"15","wrangler":"4"}}',
+  "cloudflare.config.ts": "export default {};\n",
+});
+// the same with a D1 database, which only its build names, and migrations for it
+const CF_CONFIG_D1 = astroSite("astro-cf-config-d1", {
+  "package.json": '{"dependencies":{"astro":"7","@astrojs/cloudflare":"15","wrangler":"4"}}',
+  "cloudflare.config.ts": "export default {};\n",
+});
+mkdirSync(join(CF_CONFIG_D1, "migrations"));
+const CF_BUILD = join(CF_CONFIG_D1, ".cloudflare/output/v1/workers/default");
+mkdirSync(CF_BUILD, { recursive: true });
+writeFileSync(
+  join(CF_BUILD, "worker.config.json"),
+  '{"name":"cf-d1","compatibilityDate":"2026-10-01","env":{"DB":{"type":"d1","name":"orders","id":"id-orders"}}}',
+);
 // a Vite Worker behind Cloudflare Access: no network
 const GATED = join(TMP, "gated");
 mkdirSync(GATED);
@@ -240,7 +267,7 @@ function run(args: string[], env: Record<string, string> = {}) {
   const r = spawnSync(process.execPath, ["--experimental-strip-types", SCRIPT, ...args], {
     encoding: "utf8",
     env: { ...ENV, ...env },
-    timeout: 120_000,
+    timeout: CHILD_LIMIT_MS,
   });
   return { rc: r.status, out: `${r.stdout}${r.stderr}`, stdout: r.stdout };
 }
@@ -266,8 +293,9 @@ const alive = (pid: number) => {
   }
 };
 
-// serve.ts hardcodes /tmp/qa-shots and /tmp/qa-worktrees; the slug carries a
-// cksum of this fixture's absolute path, so its run dirs are ours to remove.
+// serve.ts hardcodes /tmp/qa-shots; the slug carries a cksum of this fixture's
+// absolute path, so its run dirs are ours to remove. An --after worktree is under
+// the run's HOME (~/.cache/workbench/qa-worktrees), which is inside TMP here.
 after(() => {
   if (RUNFILE !== "" && existsSync(RUNFILE)) run(["down", "--runfile", RUNFILE]);
   for (const [root, prefix] of [
@@ -276,16 +304,22 @@ after(() => {
     ["/tmp/qa-shots", qaRepoSlug(ASTRO_OK)],
     ["/tmp/qa-shots", qaRepoSlug(ASTRO_CF)],
     ["/tmp/qa-shots", qaRepoSlug(ASTRO_CF_WORKER)],
+    ["/tmp/qa-shots", qaRepoSlug(ASTRO_CF_CONFIG)],
+    ["/tmp/qa-shots", qaRepoSlug(CF_CONFIG_D1)],
     ["/tmp/qa-shots", qaRepoSlug(GATED)],
     ["/tmp/qa-shots", qaRepoSlug(D1APP)],
     ["/tmp/qa-shots", qaRepoSlug(CLI)],
     ["/tmp/qa-shots", qaRepoSlug(NONE)],
     ["/tmp/qa-shots", qaRepoSlug(ODD_APP)],
     ["/tmp/qa-shots", qaRepoSlug(join(ODD, "apps", "new"))],
-    ["/tmp/qa-worktrees", `${qaRepoSlug(SITE)}-`],
-    ["/tmp/qa-worktrees", `${qaRepoSlug(ODD_APP)}-`],
     ["/tmp/qa-shots", qaRepoSlug(DEPS)],
-    ["/tmp/qa-worktrees", `${qaRepoSlug(DEPS)}-`],
+    ["/tmp/qa-shots", qaRepoSlug(LOCKED)],
+    ["/tmp/qa-shots", qaRepoSlug(LOCKED_WT)],
+    ["/tmp/qa-shots", qaRepoSlug(join(TMP, "locked-wt-fail"))],
+    ["/tmp/qa-shots", qaRepoSlug(LINKED)],
+    ["/tmp/qa-shots", qaRepoSlug(BROKEN)],
+    ["/tmp/qa-shots", qaRepoSlug(UNBORN)],
+    ["/tmp/qa-shots", qaRepoSlug(MOVED)],
   ] as const) {
     for (const d of existsSync(root) ? readdirSync(root) : []) {
       if (d.startsWith(prefix)) rmSync(join(root, d), { recursive: true, force: true });
@@ -479,13 +513,23 @@ test("after, an app directory HEAD does not have → 2, named, no worktree left"
 });
 
 // ── --mode after: a detached worktree of HEAD, removed on down ──
+/** Where an --after run of `repo` builds, under the HOME the run was given. */
+const treeOf = (repo: string, runId: string, home = join(TMP, "home")) =>
+  join(home, ".cache", "workbench", "qa-worktrees", `${qaRepoSlug(repo)}-${runId}`);
+/** Neither the run's folder nor git's record of it is left. */
+function assertNoTree(repo: string, runId: string, home?: string) {
+  const tree = treeOf(repo, runId, home);
+  assert.equal(existsSync(tree), false, `left ${tree}`);
+  const list = git(repo, "worktree", "list");
+  assert.equal(list.includes(`qa-worktrees/${qaRepoSlug(repo)}-${runId}`), false, `left git's record:\n${list}`);
+}
 let wt = "";
-test("after → worktree at /tmp/qa-worktrees/<slug>-<run-id>", () => {
+test("after → worktree at ~/.cache/workbench/qa-worktrees/<slug>-<run-id>", () => {
   const r = run(["up", "--repo", SITE, "--mode", "after", "--run-id", "r6"]);
   RUNFILE = runfileOf(r.out);
   wt = rf("QA_WORKTREE");
   assert.equal(r.rc, 0, r.out);
-  assert.match(wt, /^\/tmp\/qa-worktrees\/site-.*-r6$/);
+  assert.equal(wt, treeOf(SITE, "r6"));
   assert.ok(existsSync(join(wt, "dist")));
 });
 test("served from the worktree's dist/", () => {
@@ -516,7 +560,7 @@ test("down reads a runfile in the earlier double-quoted format", () => {
 
 // ── --mode after builds against the checkout's dependencies ──
 // An app worktree may keep its packages one directory up, in a cache beside the
-// worktrees; the HEAD worktree under /tmp has neither, and its build found none.
+// worktrees; the HEAD worktree has neither, and its build found none.
 const CACHE = join(TMP, "cache");
 const DEPS = join(CACHE, "app");
 mkdirSync(join(CACHE, "node_modules/vite"), { recursive: true });
@@ -561,6 +605,240 @@ test("after: the search stops short of $HOME", () => {
 test("after: down removes the link and leaves the dependencies it pointed at", () => {
   upDepsLink("d4");
   assert.ok(existsSync(join(CACHE, "node_modules")), "down followed the link into the cache");
+});
+
+// ── a build runs on the packages its worktree's lockfile names ──
+// deps.ts links the worktree to the cache folder for its lockfile's hash before
+// any build; the deps stub npm (fixtures/deps/npm-stub.ts) installs offline.
+const DEPS_FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "deps");
+const DEPS_BIN = join(TMP, "deps-bin");
+mkdirSync(DEPS_BIN);
+writeFileSync(
+  join(DEPS_BIN, "npm"),
+  `#!/bin/sh\nexec '${process.execPath}' --experimental-strip-types --no-warnings '${join(DEPS_FIX, "npm-stub.ts")}' "$@"\n`,
+);
+chmodSync(join(DEPS_BIN, "npm"), 0o755);
+const LOCKED = astroSite("locked", {});
+writeFileSync(join(LOCKED, "package-lock.json"), readFileSync(join(DEPS_FIX, "a-1.0.0", "package-lock.json")));
+git(LOCKED, "init", "-q");
+git(LOCKED, "add", "-A");
+git(LOCKED, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init");
+const LOCKED_WT = join(TMP, "locked-wt");
+git(LOCKED, "worktree", "add", "-q", "--detach", LOCKED_WT, "HEAD");
+const LOCKED_ROOT = join(TMP, "deps-root");
+const LOCKED_FOLDER = join(
+  LOCKED_ROOT,
+  `locked-${createHash("sha256")
+    .update(readFileSync(join(LOCKED, "package-lock.json")))
+    .digest("hex")
+    .slice(0, 12)}`,
+);
+/** Environment for a run whose npm is the deps stub, logging to `log`. */
+const depsEnv = (log: string, extra: Record<string, string> = {}) => {
+  writeFileSync(log, "");
+  return { PATH: `${DEPS_BIN}:${ENV.PATH}`, STUB_NPM_LOG: log, QA_DEPS_ROOT: LOCKED_ROOT, ...extra };
+};
+const npmCalls = (log: string) => readFileSync(log, "utf8").split("\n").filter(Boolean);
+test("deps: before on a linked worktree installs the lockfile's packages before the build", () => {
+  const log = join(TMP, "npm-before.log");
+  const r = run(["up", "--repo", LOCKED_WT, "--mode", "before", "--run-id", "k1"], depsEnv(log));
+  RUNFILE = runfileOf(r.stdout);
+  assert.equal(r.rc, 0, r.out);
+  assert.ok(r.out.includes(`deps: ${LOCKED_FOLDER} (installed)`), r.out);
+  const calls = npmCalls(log);
+  const ci = calls.findIndex((c) => c.startsWith("ci "));
+  const build = calls.findIndex((c) => c.startsWith("run build"));
+  assert.ok(ci >= 0 && build > ci, `npm ci before npm run build: ${calls.join(" | ")}`);
+  assert.equal(readlinkSync(join(LOCKED_WT, "node_modules")), join(LOCKED_FOLDER, "node_modules"));
+  const d = down();
+  assert.equal(d.rc, 0, d.out);
+});
+test("deps: an install that fails stops the run with 4 before any build", () => {
+  const log = join(TMP, "npm-fail.log");
+  const wt = join(TMP, "locked-wt-fail");
+  git(LOCKED, "worktree", "add", "-q", "--detach", wt, "HEAD");
+  const r = run(
+    ["up", "--repo", wt, "--mode", "before", "--run-id", "k2"],
+    depsEnv(log, { STUB_NPM_MODE: "fail", QA_DEPS_ROOT: join(TMP, "deps-root-fail") }),
+  );
+  assert.equal(r.rc, 4, r.out);
+  assert.match(r.out, /deps: install failed — /);
+  assert.equal(
+    npmCalls(log).some((c) => c.startsWith("run build")),
+    false,
+    "no build ran",
+  );
+  assert.equal(serverLog().includes("k2"), false);
+});
+test("deps: after links the HEAD worktree to the lockfile's folder; down removes the link, not the folder", () => {
+  const log = join(TMP, "npm-after.log");
+  const r = run(["up", "--repo", LOCKED, "--mode", "after", "--run-id", "k3"], depsEnv(log));
+  RUNFILE = runfileOf(r.stdout);
+  assert.equal(r.rc, 0, r.out);
+  const tree = rf("QA_WORKTREE");
+  assert.ok(r.out.includes(`deps: ${LOCKED_FOLDER} (reused)`), r.out);
+  assert.equal(readlinkSync(join(tree, "node_modules")), join(LOCKED_FOLDER, "node_modules"));
+  const d = down();
+  assert.equal(d.rc, 0, d.out);
+  assert.equal(existsSync(tree), false);
+  assert.ok(existsSync(join(LOCKED_FOLDER, "node_modules", "dep-a")), "down left the cache folder");
+});
+
+// ── --mode after builds beside the packages it links, and leaves nothing ──
+// Astro 7 reads a package path that shares no top-level folder with the site as
+// one inside the site, so a build in /tmp with packages linked from the home
+// folder failed. LINKED_NPM's `npm run build` stands in for that rule.
+/** An `up` that must be refused. One that gets through is torn down here, so a
+ *  failing case leaves no server and no folder behind. */
+function upRefused(args: string[], env: Record<string, string> = {}) {
+  const r = run(["up", ...args], env);
+  if (r.rc === 0) run(["down", "--runfile", runfileOf(r.stdout)]);
+  return r;
+}
+/** An `up` that must serve: `check` reads the run, and it is torn down whatever `check` finds. */
+async function upServed(args: string[], env: Record<string, string>, check: (tree: string) => void | Promise<void>) {
+  const r = run(["up", ...args], env);
+  RUNFILE = runfileOf(r.stdout);
+  try {
+    assert.equal(r.rc, 0, r.out);
+    await check(rf("QA_WORKTREE"));
+  } finally {
+    if (r.rc === 0) assert.equal(down().rc, 0, "down failed");
+    RUNFILE = "";
+  }
+}
+const commit = (dir: string) => {
+  git(dir, "init", "-q");
+  git(dir, "add", "-A");
+  git(dir, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init");
+  return dir;
+};
+const LINKED = commit(
+  astroSite("linked", {
+    "package-lock.json": readFileSync(join(DEPS_FIX, "a-1.0.0", "package-lock.json"), "utf8"),
+  }),
+);
+const LINKED_NPM = join(TMP, "linked-npm");
+mkdirSync(LINKED_NPM);
+writeFileSync(
+  join(LINKED_NPM, "npm"),
+  `#!/bin/sh
+set -eu
+[ "$1" = ci ] && exec '${join(DEPS_BIN, "npm")}' "$@"
+root="$(realpath "$HOME/.cache/workbench")/"
+for p in "$(realpath node_modules)" "$(pwd -P)"; do
+  case "$p/" in "$root"*) ;; *) echo "build: $p is outside $root"; exit 1 ;; esac
+done
+echo built > dist/built.txt
+`,
+);
+chmodSync(join(LINKED_NPM, "npm"), 0o755);
+test("after: a build that needs its folder and its packages under one root passes; down keeps the packages", async () => {
+  const home = join(TMP, "linked-home");
+  mkdirSync(home);
+  let packages = "";
+  const env = { HOME: home, PATH: `${LINKED_NPM}:${ENV.PATH}` };
+  await upServed(["--repo", LINKED, "--mode", "after", "--run-id", "w1"], env, (tree) => {
+    assert.equal(tree, treeOf(LINKED, "w1", home));
+    packages = readlinkSync(join(tree, "node_modules"));
+    assert.ok(packages.startsWith(join(home, ".cache", "workbench", "deps")), packages);
+    assert.ok(existsSync(join(tree, "dist/built.txt")), "the build never ran");
+  });
+  assertNoTree(LINKED, "w1", home);
+  assert.ok(existsSync(join(packages, "dep-a")), "down removed the package folder's contents");
+});
+// The folder is under HOME now, so HOME reaches wrangler's command line.
+for (const [shape, repo, runId] of [
+  ["wrangler pages dev", ASTRO_CF, "w9"],
+  ["wrangler dev", ASTRO_CF_WORKER, "w10"],
+] as const) {
+  commit(repo);
+  test(`after: a home folder with a space reaches \`${shape}\` as one path`, async () => {
+    const home = join(TMP, "home of qa user");
+    mkdirSync(home, { recursive: true });
+    await upServed(["--repo", repo, "--mode", "after", "--run-id", runId], { HOME: home }, (tree) => {
+      assert.equal(tree, treeOf(repo, runId, home));
+      const args = serverLog()
+        .split("\n")
+        .filter((l) => l.startsWith("arg="));
+      assert.equal(args[args.indexOf("arg=--persist-to") + 1], `arg=${tree}/.wrangler/qa-state`, args.join("\n"));
+    });
+    assertNoTree(repo, runId, home);
+  });
+}
+const BROKEN = astroSite("broken", {});
+rmSync(join(BROKEN, ".build-ok"));
+commit(BROKEN);
+test("after: a failed build → 4 with the log tail, no worktree left", () => {
+  const r = upRefused(["--repo", BROKEN, "--mode", "after", "--run-id", "w2"]);
+  assert.equal(r.rc, 4, r.out);
+  assert.match(r.out, /build: boom/);
+  assertNoTree(BROKEN, "w2");
+});
+test("after: an uncommitted edit is not in the served page", async () => {
+  const page = join(SITE, "dist/index.html");
+  const committed = readFileSync(page, "utf8");
+  writeFileSync(page, "<h1>edited, not committed</h1>\n");
+  try {
+    // The real static server, port check and probe: the stubs serve no page.
+    const env = { PATH: process.env.PATH ?? "" };
+    await upServed(["--repo", SITE, "--mode", "after", "--run-id", "w3"], env, async () => {
+      const res = await fetch(rf("QA_URL"), { headers: { Connection: "close" } });
+      assert.equal(await res.text(), committed);
+    });
+  } finally {
+    writeFileSync(page, committed);
+  }
+  assertNoTree(SITE, "w3");
+});
+test("after: a build folder that cannot be created → non-zero naming the path, no build, no server", () => {
+  const home = join(TMP, "blocked-home");
+  mkdirSync(join(home, ".cache"), { recursive: true });
+  writeFileSync(join(home, ".cache", "workbench"), "a file, not a folder\n");
+  const log = join(TMP, "npm-blocked.log");
+  writeFileSync(SERVER_LOG, "");
+  const r = upRefused(["--repo", LOCKED, "--mode", "after", "--run-id", "w4"], depsEnv(log, { HOME: home }));
+  assert.notEqual(r.rc, 0, r.out);
+  assert.ok(r.out.includes(join(home, ".cache", "workbench")), r.out);
+  assert.deepEqual(npmCalls(log), []);
+  assert.equal(serverLog(), "");
+  assertNoTree(LOCKED, "w4", home);
+});
+const UNBORN = astroSite("unborn", {});
+git(UNBORN, "init", "-q");
+test("after: a repo with no commit → git's own refusal, no build, no folder left", () => {
+  const log = join(TMP, "npm-unborn.log");
+  const r = upRefused(["--repo", UNBORN, "--mode", "after", "--run-id", "w5"], depsEnv(log));
+  assert.notEqual(r.rc, 0, r.out);
+  assert.match(r.out, /^fatal: /m);
+  assert.deepEqual(npmCalls(log), []);
+  assertNoTree(UNBORN, "w5");
+});
+test("after: packages that cannot be installed → 4 with the deps line, no worktree left", () => {
+  const log = join(TMP, "npm-after-fail.log");
+  const r = upRefused(
+    ["--repo", LOCKED, "--mode", "after", "--run-id", "w6"],
+    depsEnv(log, { STUB_NPM_MODE: "fail", QA_DEPS_ROOT: join(TMP, "deps-root-after-fail") }),
+  );
+  assert.equal(r.rc, 4, r.out);
+  assert.match(r.out, /deps: install failed — /);
+  assertNoTree(LOCKED, "w6");
+});
+test("after: a server that never starts → 5, no worktree left", () => {
+  const r = upRefused(["--repo", SITE, "--mode", "after", "--run-id", "w7"], { STUB_DOWN: "1", STUB_DIE: "1" });
+  assert.equal(r.rc, 5, r.out);
+  assert.match(r.out, /server never came up/);
+  assertNoTree(SITE, "w7");
+});
+const MOVED = commit(astroSite("moved", {}));
+test("down: git cannot remove the worktree → the folder is deleted anyway, 0", async () => {
+  let folder = "";
+  await upServed(["--repo", MOVED, "--mode", "after", "--run-id", "w8"], {}, (tree) => {
+    folder = tree;
+    assert.ok(existsSync(tree), tree);
+    renameSync(MOVED, `${MOVED}-away`);
+  });
+  assert.equal(existsSync(folder), false, `left ${folder}`);
 });
 
 // ── --mode live from a seeded registry cache: no server, no op, no network ──
@@ -720,6 +998,9 @@ test("astro-cf: `wrangler pages dev` asks the system for its devtools port", () 
 test("astro-cf: a Worker's `wrangler dev` asks the system for its devtools port", () => {
   assert.match(serverCommandOf(ASTRO_CF_WORKER, "i2"), /^wrangler dev --port 8813 .*--inspector-port 0(?: |$)/);
 });
+test("astro-cf: a cloudflare.config.ts site is served by `astro preview`, not wrangler", () => {
+  assert.equal(serverCommandOf(ASTRO_CF_CONFIG, "i3"), "astro preview --port 8813 --host --ignore-lock");
+});
 test("astro-cf: the astro dev fallback runs with --ignore-lock", () => {
   writeFileSync(SERVER_LOG, "");
   const r = run(["up", "--repo", ASTRO_CF, "--mode", "before", "--run-id", "a2"], { STUB_NPX_FAIL: "wrangler" });
@@ -727,6 +1008,19 @@ test("astro-cf: the astro dev fallback runs with --ignore-lock", () => {
   assert.equal(r.rc, 0, r.out);
   assert.equal(serverLine(1), "astro dev --port 8813 --host --ignore-lock");
   assert.match(rf("QA_LABEL"), /astro dev fallback/);
+  down();
+});
+test("astro-cf: a cloudflare.config.ts site's astro dev fallback is not labelled as having no CF bindings", () => {
+  // Cloudflare's Vite plugin gives `astro dev` the Worker's bindings on adapter 15.
+  writeFileSync(SERVER_LOG, "");
+  const r = run(["up", "--repo", ASTRO_CF_CONFIG, "--mode", "before", "--run-id", "a3"], {
+    STUB_NPX_FAIL: "astro preview",
+  });
+  RUNFILE = runfileOf(r.out);
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(serverLine(1), "astro dev --port 8813 --host --ignore-lock");
+  assert.match(rf("QA_LABEL"), /astro dev fallback/);
+  assert.doesNotMatch(rf("QA_LABEL"), /no CF bindings/);
   down();
 });
 
@@ -762,13 +1056,13 @@ test("gated: the Worker is told where the key set is, and the key set verifies t
   assert.equal(serverLine(3), "INCLUDE=true");
   const url = serverLine(2).replace("ACCESS_JWKS_URL=", "");
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/jwks\.json$/);
-  let keys: { keys: JsonWebKey[] } | undefined;
-  for (let i = 0; i < 50 && keys === undefined; i++) {
+  let keys = undefined as { keys: JsonWebKey[] } | undefined;
+  await waitUntil(async () => {
     keys = await fetch(url)
       .then((x) => x.json() as Promise<{ keys: JsonWebKey[] }>)
       .catch(() => undefined);
-    if (keys === undefined) await new Promise((res) => setTimeout(res, 100));
-  }
+    return keys !== undefined;
+  }, "the JWKS server");
   const jwt = readFileSync(rf("QA_AUTH_JWT_FILE"), "utf8");
   const [h, p, sig] = jwt.split(".");
   const key = createPublicKey({
@@ -862,5 +1156,20 @@ test("d1: no D1 binding → no wrangler d1 call", () => {
   RUNFILE = runfileOf(r.stdout);
   assert.equal(r.rc, 0, r.out);
   assert.equal(readFileSync(D1_LOG, "utf8"), "");
+  down();
+});
+test("d1: a cloudflare.config.ts site's database gets its migrations through a config written from its build", () => {
+  writeFileSync(D1_LOG, "");
+  const r = run(["up", "--repo", CF_CONFIG_D1, "--mode", "before", "--run-id", "d5"]);
+  RUNFILE = runfileOf(r.stdout);
+  assert.equal(r.rc, 0, r.out);
+  const line = readFileSync(D1_LOG, "utf8").split("\n")[0] ?? "";
+  const m = /^wrangler d1 migrations apply DB --config (\S+) --local --persist-to (\S+) cwd=/.exec(line);
+  assert.equal(m?.[2], join(CF_CONFIG_D1, ".cloudflare/state"), line);
+  const config = JSON.parse(readFileSync(m?.[1] ?? "", "utf8"));
+  assert.deepEqual(config.d1_databases, [
+    { binding: "DB", database_name: "orders", database_id: "id-orders", migrations_dir: join(CF_CONFIG_D1, "migrations") },
+  ]);
+  assert.match(serverLine(1), /^astro preview /);
   down();
 });

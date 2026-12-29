@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createPublicKey, verify } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -30,19 +30,30 @@ import {
   qaBrowsers,
   qaCfAccountCache,
   qaContextOptions,
+  qaCfServes,
+  qaCfStateDir,
+  qaCfWranglerJson,
   qaD1Migrations,
   qaEnvCfAccess,
+  qaInteractionStampPath,
   qaIsGoodRegistry,
   qaLocalAccess,
-  qaPlaywrightNodeModules,
+  qaExpectedStatuses,
+  qaWranglerName,
+  qaWranglerRoutes,
+  qaRouteUrl,
   qaReadJwtFile,
+  qaRepoSlug,
   qaResolvePages,
+  qaShotSlug,
+  qaSightStampPath,
   qaSlugRoute,
   qaWranglerVar,
   type QaPausedRequest,
   QA_TOUCH_BROWSER_ARGS,
   QA_TOUCH_MAX_WIDTH,
 } from "../lib.ts";
+import { CHILD_LIMIT_MS } from "../../../../packages/test-limits/test-limits.ts";
 
 // ── qaContextOptions / qaBrowsers: the phone width is a touchscreen ──
 test("context: touch at the phone threshold and below, a mouse above it", () => {
@@ -97,11 +108,44 @@ test("slug distinct-queries", () => assert.notEqual(qaSlugRoute("/a?b=1"), qaSlu
 // length cap at 60
 test("slug length-cap", () => assert.ok(qaSlugRoute(`/${"x".repeat(80)}`).length <= 60));
 
+// ── qaShotSlug: every shot a run takes is named by route, and two routes never share a name ──
+test("shot slug starts with the route slug and a dash", () => {
+  for (const r of ["/", "/index", "/a/b", "/talk?x=1"]) assert.ok(qaShotSlug(r).startsWith(`${qaSlugRoute(r)}-`), r);
+});
+test("shot slug is twelve hex digits after the route slug", () =>
+  assert.match(qaShotSlug("/"), /^index-[0-9a-f]{12}$/));
+// Pinned: a changed slug or hash renames every shot and every deck slide.
+test("shot slug of / is index-8a5edab28263", () => assert.equal(qaShotSlug("/"), "index-8a5edab28263"));
+test("shot slug of /index is index-3f750c643c26", () => assert.equal(qaShotSlug("/index"), "index-3f750c643c26"));
+test("shot slug: / and /index differ though both slug to index", () =>
+  assert.notEqual(qaShotSlug("/"), qaShotSlug("/index")));
+test("shot slug: the empty route and / differ though both slug to index", () =>
+  assert.notEqual(qaShotSlug(""), qaShotSlug("/")));
+test("shot slug: /a/b and /a_b differ though both slug to a_b", () =>
+  assert.notEqual(qaShotSlug("/a/b"), qaShotSlug("/a_b")));
+test("shot slug: /a?b=1 and /a?b=2 differ", () => assert.notEqual(qaShotSlug("/a?b=1"), qaShotSlug("/a?b=2")));
+test("shot slug: two routes over 60 characters sharing their first 60 differ", () => {
+  const a = `/${"x".repeat(61)}`;
+  const b = `/${"x".repeat(60)}y`;
+  assert.equal(qaSlugRoute(a), qaSlugRoute(b));
+  assert.notEqual(qaShotSlug(a), qaShotSlug(b));
+});
+test("shot slug: two routes that slug alike past their punctuation differ", () => {
+  assert.equal(qaSlugRoute("/deck~a~b/c.d/e.f/g"), qaSlugRoute("/deck.a_b_c/d~e.f_g"));
+  assert.notEqual(qaShotSlug("/deck~a~b/c.d/e.f/g"), qaShotSlug("/deck.a_b_c/d~e.f_g"));
+});
+test("shot slug is the same for the same route", () => assert.equal(qaShotSlug("/talk"), qaShotSlug("/talk")));
+
 // ── qaResolvePages ──
 test("pages explicit", () => assert.equal(qaResolvePages("a b", "x y"), "a b"));
 test("pages config", () => assert.equal(qaResolvePages("", "x y"), "x y"));
 test("pages default", () => assert.equal(qaResolvePages("", ""), "/"));
 test("pages ws-only", () => assert.equal(qaResolvePages("   ", ""), "/"));
+// A tab- or newline-only list is empty too: it used to pass through and split to
+// zero routes, so nothing was shot.
+test("pages tab-only → /", () => assert.equal(qaResolvePages("\t", ""), "/"));
+test("pages newline+tab-only → /", () => assert.equal(qaResolvePages("\n \t", ""), "/"));
+test("pages tab-only explicit falls back to config", () => assert.equal(qaResolvePages("\t", "x y"), "x y"));
 
 // ── cksum: the number POSIX cksum prints, which every slug and marker key was written with ──
 test("cksum of empty input is 4294967295 (the change-set key of a clean tree)", () =>
@@ -226,6 +270,21 @@ test("QA_CF_ACCESS_ID / QA_CF_ACCESS_SECRET: a pair only when both are set", () 
   }
 });
 
+test("an op call that hangs reads as no pair, at its limit", () => {
+  const dir = join(TMPL, "hung-op");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "op"), "#!/bin/sh\nexec /bin/sleep 600\n");
+  chmodSync(join(dir, "op"), 0o755);
+  const code = `import { qaResolveCfAccess } from ${JSON.stringify(LIB)};
+process.stdout.write(String(await qaResolveCfAccess("item", "id", "secret")));`;
+  const r = spawnSync(
+    process.execPath,
+    ["--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", code],
+    { encoding: "utf8", env: { PATH: dir, HOME: dir, OP_CLI_TIMEOUT_MS: "200" }, timeout: CHILD_LIMIT_MS },
+  );
+  assert.equal(r.stdout, "undefined", r.stderr);
+});
+
 // ── local runs: vars, token ──
 // The registry reads need wrangler's credentials; fake ones, and an API base
 // nothing listens on, so a refresh can never reach Cloudflare.
@@ -280,6 +339,109 @@ test("D1 migrations from wrangler.jsonc", () => {
   ]);
 });
 test("no wrangler config → no D1 databases", () => assert.deepEqual(qaD1Migrations(join(LOCAL, "none")), []));
+
+// A site on @astrojs/cloudflare 15 has cloudflare.config.ts and no Wrangler
+// config; its bindings and vars are read from the build's worker.config.json.
+const cfRepo = (name: string, built: unknown) => {
+  const d = repo(name, "cloudflare.config.ts", "export default { worker: {} };\n");
+  if (built !== undefined) {
+    const out = join(d, ".cloudflare", "output", "v1", "workers", "default");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "worker.config.json"), JSON.stringify(built));
+  }
+  return d;
+};
+const CF_BUILT = {
+  name: "site-example-com",
+  compatibilityDate: "2026-10-01",
+  compatibilityFlags: ["nodejs_compat"],
+  env: {
+    SITE_DB: { type: "d1", name: "site-orders", id: "id-n" },
+    ACCESS_AUD: { type: "text", value: "aud-cf" },
+    ASSETS: { type: "assets" },
+  },
+};
+test("cloudflare.config.ts repo: D1 bindings and vars come from the built worker.config.json", () => {
+  const d = cfRepo("cf-built", CF_BUILT);
+  assert.equal(qaCfServes(d), true);
+  assert.deepEqual(qaD1Migrations(d), [{ binding: "SITE_DB", dir: "migrations", remote: false }]);
+  assert.equal(qaWranglerVar(d, "ACCESS_AUD"), "aud-cf");
+  assert.equal(qaWranglerVar(d, "MISSING"), "");
+});
+test("cloudflare.config.ts repo before its build: no bindings yet, and no Wrangler-config fallback", () => {
+  const d = cfRepo("cf-unbuilt", undefined);
+  assert.equal(qaCfServes(d), true);
+  assert.deepEqual(qaD1Migrations(d), []);
+});
+test("cloudflare.config.ts repo with an old wrangler.toml beside it: every reader takes the site's own config", () => {
+  const d = cfRepo("cf-stale-toml", { ...CF_BUILT, domains: ["site.example.com"] });
+  writeFileSync(
+    join(d, "wrangler.toml"),
+    'name = "old"\nroute = "old.example.com/*"\nmain = "old.ts"\n[vars]\nACCESS_AUD = "old"\n',
+  );
+  assert.equal(qaWranglerName(d), CF_BUILT.name);
+  assert.deepEqual(qaWranglerRoutes(d), ["site.example.com"]);
+  assert.equal(qaWranglerVar(d, "ACCESS_AUD"), "aud-cf");
+  assert.deepEqual(
+    qaD1Migrations(d).map((b) => b.binding),
+    [Object.keys(CF_BUILT.env)[0]],
+  );
+});
+test("cloudflare.config.ts repo: a D1 binding the build marks remote is remote, in the written wrangler.json too", () => {
+  const db = { type: "d1", name: "n", id: "id-n" };
+  const d = cfRepo("cf-remote", {
+    ...CF_BUILT,
+    env: { A: { ...db, dev: { remote: true } }, B: { ...db, dev: { remote: false } }, C: { ...db, dev: {} }, D: db },
+  });
+  assert.deepEqual(
+    qaD1Migrations(d).map((b) => [b.binding, b.remote]),
+    [
+      ["A", true],
+      ["B", false],
+      ["C", false],
+      ["D", false],
+    ],
+  );
+  const written = JSON.parse(readFileSync(qaCfWranglerJson(d, LOCAL), "utf8"));
+  assert.equal(written.d1_databases[0].remote, true);
+});
+test("qaCfStateDir: an absolute persistState path is that folder, not one under the repo", () => {
+  const d = cfRepo("cf-state-absolute", undefined);
+  writeFileSync(
+    join(d, "astro.config.ts"),
+    'export default defineConfig({ adapter: cloudflare({ persistState: { path: "/tmp/qa-state" } }) });\n',
+  );
+  assert.equal(qaCfStateDir(d), "/tmp/qa-state");
+});
+test("qaCfStateDir: the adapter's default .cloudflare/state, or the persistState path astro.config names", () => {
+  const plain = cfRepo("cf-state-default", undefined);
+  assert.equal(qaCfStateDir(plain), join(plain, ".cloudflare", "state"));
+  const kept = cfRepo("cf-state-kept", undefined);
+  writeFileSync(
+    join(kept, "astro.config.ts"),
+    'export default defineConfig({\n  // persistState: { path: "commented" },\n  adapter: cloudflare({ persistState: { path: ".wrangler/state" } }),\n});\n',
+  );
+  assert.equal(qaCfStateDir(kept), join(kept, ".wrangler", "state"));
+  const blocked = cfRepo("cf-state-block-comment", undefined);
+  writeFileSync(
+    join(blocked, "astro.config.ts"),
+    'export default defineConfig({\n  /* persistState: { path: ".wrangler/state" } */\n  adapter: cloudflare(),\n});\n',
+  );
+  assert.equal(qaCfStateDir(blocked), join(blocked, ".cloudflare", "state"), "a block-commented setting is not read");
+});
+test("a Wrangler-config repo is not a cloudflare.config.ts repo", () => {
+  assert.equal(qaCfServes(repo("wr-only", "wrangler.jsonc", "{}")), false);
+});
+test("qaCfWranglerJson: a wrangler.json for wrangler d1 migrations, naming the built D1 databases and the site's migrations", () => {
+  const d = cfRepo("cf-json", CF_BUILT);
+  const c = JSON.parse(readFileSync(qaCfWranglerJson(d, LOCAL), "utf8"));
+  assert.equal(c.name, "site-example-com");
+  assert.equal(c.compatibility_date, "2026-10-01");
+  assert.deepEqual(c.d1_databases, [
+    { binding: "SITE_DB", database_name: "site-orders", database_id: "id-n", migrations_dir: join(d, "migrations") },
+  ]);
+  assert.throws(() => qaCfWranglerJson(cfRepo("cf-json-unbuilt", undefined), LOCAL), /run the build first/);
+});
 test("a wrangler var: the first active line, not a commented one", () => {
   const d = repo("vars", "wrangler.toml", '[vars]\n# ACCESS_AUD = "old"\nACCESS_AUD = "a1,a2"\n');
   assert.equal(qaWranglerVar(d, "ACCESS_AUD"), "a1,a2");
@@ -574,3 +736,56 @@ test("a registry answer must have the shape its endpoint returns", () => {
   assert.equal(qaIsGoodRegistry({ success: false, result: [] }, named), false);
 });
 
+// ── qaSightStampPath: the sighted review's record, beside the interaction stamp ──
+test("qaSightStampPath is sighted-<slug>-<tree> under QA_DONE_DIR, apart from the interaction stamp", () => {
+  const prev = process.env.QA_DONE_DIR;
+  process.env.QA_DONE_DIR = "/d";
+  try {
+    assert.equal(qaSightStampPath("/x/app", "abc"), `/d/sighted-${qaRepoSlug("/x/app")}-abc`);
+    assert.notEqual(qaSightStampPath("/x/app", "abc"), qaInteractionStampPath("/x/app", "abc"));
+  } finally {
+    if (prev === undefined) delete process.env.QA_DONE_DIR;
+    else process.env.QA_DONE_DIR = prev;
+  }
+});
+// One rule joins a route to the base for every script that loads pages.
+test("route URLs: under the base's path, the base's query dropped, a whole or scheme-relative URL as it is", () => {
+  assert.equal(qaRouteUrl("http://localhost:8813", "/about"), "http://localhost:8813/about");
+  assert.equal(qaRouteUrl("http://localhost:8813/", "about"), "http://localhost:8813/about");
+  assert.equal(qaRouteUrl("http://localhost:8813/qa/", "/gone"), "http://localhost:8813/qa/gone");
+  assert.equal(qaRouteUrl("http://localhost:8813/qa", "gone?x=1#y"), "http://localhost:8813/qa/gone?x=1#y");
+  assert.equal(qaRouteUrl("http://localhost:8813/qa/?preview=1", "/gone"), "http://localhost:8813/qa/gone");
+  // ".." is resolved on the joined path, as a browser resolves the string join.
+  assert.equal(qaRouteUrl("http://localhost:8813/qa/", "/nested/../../qa/gone"), "http://localhost:8813/qa/gone");
+  assert.equal(qaRouteUrl("http://localhost:8813/qa/", "/nested/../gone?x=1"), "http://localhost:8813/qa/gone?x=1");
+  assert.equal(qaRouteUrl("http://localhost:8813/", "/"), "http://localhost:8813/");
+  assert.equal(qaRouteUrl("http://localhost:8813", "//127.0.0.1:8814/gone"), "http://127.0.0.1:8814/gone");
+  assert.equal(qaRouteUrl("http://localhost:8813", "http://127.0.0.1:8814/x"), "http://127.0.0.1:8814/x");
+});
+
+// An app's not-found screen answers 404 at any unknown address, drawn in its own frame.
+test("expected statuses: none, several routes each with its code, and a malformed entry throws", () => {
+  assert.deepEqual([...qaExpectedStatuses("")], []);
+  assert.deepEqual(
+    [...qaExpectedStatuses(" /no-such-page=404\t/sales/reviews/x=404 /boom=503 ")],
+    [
+      ["/no-such-page", 404],
+      ["/sales/reviews/x", 404],
+      ["/boom", 503],
+    ],
+  );
+  for (const bad of [
+    "/ok=200",
+    "/moved=301",
+    "no-slash=404",
+    "/x=4044",
+    "/x=",
+    "/x",
+    "//=404",
+    "//evil.example/x=404",
+    "/\\=404",
+    "/\\evil.example=404",
+    "/a\\b=404",
+  ])
+    assert.throws(() => qaExpectedStatuses(bad), /--expect-status: .* is not <route>=<4xx or 5xx code>/, bad);
+});

@@ -88,6 +88,31 @@ test("the real check behind it: a refusal passes through as exit 2 with the reas
   assert.equal(run(HOOK, payload("Done."), home, env).rc, 0, "no --harness: allowed");
 });
 
+test("a missed preflight on an older checkout warns once and records the visible question", () => {
+  const home = join(ROOT, "older-home");
+  const tid = "older";
+  const state = join(home, ".cache", "workbench", "threads", tid);
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, "review.json"), "{}");
+  const env = { WORKBENCH_THREAD_ID: tid, WORKBENCH_REVIEW_SLOT: "", T3CODE_HOME: home };
+  const cwd = mkdtempSync(join(ROOT, "older-"));
+  const stop = (second: boolean) =>
+    run(
+      HOOK,
+      JSON.stringify({ cwd, stop_hook_active: second, last_assistant_message: "1. Pay?\n\na. Yes\n\nb. No" }),
+      home,
+      env,
+      "--harness",
+      "codex",
+    );
+  const first = stop(false);
+  assert.equal(first.rc, 2, first.err);
+  assert.match(first.err, /--before-ask/);
+  assert.doesNotMatch(first.err, /merge origin|re-run the step/i);
+  for (const file of ["asked", "reopened"]) assert.ok(existsSync(join(state, file)));
+  assert.equal(stop(true).rc, 0);
+});
+
 test("a missing check: allowed, said on stderr and logged", () => {
   const t = tree(null);
   const r = run(t.hook, "{}", t.home, {}, "--harness", "claude");

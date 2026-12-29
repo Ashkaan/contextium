@@ -1,15 +1,15 @@
 ---
 name: qa
-description: Looks at the real running product of any app in your workbench, finds its design problems, fixes them, and explains what changed. Use after a UI change, when asked to QA, screenshot, fix or visually verify a web app, or to confirm a portal renders correctly at desktop, tablet and phone.
+description: Finds and fixes design problems in a running web app; use after a UI change or to QA or screenshot.
 metadata:
-  peers: ".agents/skills/qa/scripts/detect-app.ts .agents/skills/qa/scripts/discover-routes.ts .agents/skills/qa/scripts/serve.ts .agents/skills/qa/scripts/static-serve.ts .agents/skills/qa/scripts/screenshot.ts .agents/skills/qa/scripts/sight-check.ts .agents/skills/qa/scripts/sight-stamp.ts .agents/skills/qa/scripts/sight-validate.ts .agents/skills/qa/scripts/a11y.ts .agents/skills/qa/scripts/gen-design-md.ts .agents/skills/qa/scripts/design-authority.ts .agents/skills/qa/scripts/design-frontmatter.ts .agents/skills/qa/scripts/element-scan.ts .agents/skills/qa/scripts/interaction-check.ts .agents/skills/qa/scripts/interaction-check.browser.ts .agents/skills/qa/scripts/system-drift.ts .agents/skills/qa/scripts/impeccable-detect.ts .agents/skills/qa/scripts/lib.ts .agents/skills/qa/scripts/ensure-playwright.ts .agents/skills/qa/scripts/mark-qa-done.ts .agents/skills/qa/scripts/qa-targets.ts .agents/skills/qa/scripts/import-map.ts .agents/skills/qa/references/server-lifecycle.md .agents/skills/qa/references/review-rubric.md .agents/skills/review/policy-review.ts .agents/skills/close/references/auto-close-gate.md"
+  peers: ".agents/skills/qa/scripts/detect-app.ts .agents/skills/qa/scripts/discover-routes.ts .agents/skills/qa/scripts/serve.ts .agents/skills/qa/scripts/deps.ts .agents/skills/qa/scripts/static-serve.ts .agents/skills/qa/scripts/screenshot.ts .agents/skills/qa/scripts/deck-phone-fit.ts .agents/skills/qa/scripts/sight-check.ts .agents/skills/qa/scripts/sight-stamp.ts .agents/skills/qa/scripts/sight-validate.ts .agents/skills/qa/scripts/a11y.ts .agents/skills/qa/scripts/gen-design-md.ts .agents/skills/qa/scripts/design-authority.ts .agents/skills/qa/scripts/design-frontmatter.ts .agents/skills/qa/scripts/element-scan.ts .agents/skills/qa/scripts/interaction-check.ts .agents/skills/qa/scripts/interaction-check.browser.ts .agents/skills/qa/scripts/system-drift.ts .agents/skills/qa/scripts/impeccable-detect.ts .agents/skills/qa/scripts/lib.ts .agents/skills/qa/scripts/ensure-playwright.ts .agents/skills/qa/scripts/mark-qa-done.ts .agents/skills/qa/scripts/qa-targets.ts .agents/skills/qa/scripts/import-map.ts .agents/skills/qa/references/server-lifecycle.md .agents/skills/qa/references/review-rubric.md .agents/skills/review/policy-review.ts .agents/skills/review/code-review.ts .agents/skills/close/references/auto-close-gate.md"
 ---
 
 # /qa — see the real running product
 
 ## Critical
 
-- **`/implement` REQUIRES this, and will not close without it.** `/implement` phase-4.8 runs `scripts/qa-targets.ts` over its diff. Every web target it prints gets a full `/qa` — impeccable on `@latest` (step-2.6), its fixes (step-2.7), screenshots, sight-check, fresh-context visual review; an email target gets the user's check of a delivered copy instead (step-5c-email) — and `validate.ts --require-qa` then refuses the close until each one has a marker for the tree that is about to ship. "Fully" is not a posture here, it is the gate's definition: a `/qa` that stopped after impeccable writes no marker, and the session does not close. `scripts/mark-qa-done.ts --tree <sha>` writes that marker, only at step-6-teardown, only after the review passed — never by hand, and never early.
+- **`/implement` REQUIRES this, and will not close without it.** `/implement` phase-4.8 runs `scripts/qa-targets.ts` over its diff. Every web target it prints gets a full `/qa` — impeccable on `@latest` (step-2.6), its fixes (step-2.7), screenshots, sight-check, fresh-context visual review; an email target gets the user's check of a delivered copy instead (step-5c-email) — and `validate.ts --require-qa` then refuses the close until each one has a marker for the tree that is about to ship. "Fully" is not a posture here, it is the gate's definition: a `/qa` that stopped after impeccable writes no marker, and the session does not close. `scripts/mark-qa-done.ts --tree <sha>` writes that marker, only at step-6-teardown, only after the review passed — never by hand, and never early — and refuses any target but a CLI or email one until `sight-check.ts verify --repo` has recorded a sighted review of that exact tree (step-4).
 - **The automatic trigger is `/implement`, not a hook.** Phase 4.8 runs `validate.ts --phase qa-list` and `--require-qa`, so a session that changed a web app cannot close without a finished `/qa`. Invoking `/qa` by hand is the manual override.
 - **Tools install on first use; a missing tool is a skip, never a pass.** Playwright and Chromium (`ensure-playwright.ts`), impeccable (`impeccable-detect.ts`, which also upgrades it when a newer version is published) and the axe packages for `--a11y` install the first time they are needed — nothing at install time. When one cannot be installed (offline, no npm, `QA_NO_INSTALL=1`), the script prints `qa: skipped — Playwright unavailable (<reason>)` or `impeccable: detector unavailable — <reason>`; repeat that line to the user word for word and write no marker. The sight stamp uses ImageMagick (`magick`) when installed and Playwright otherwise, so it needs nothing extra. Node 22.18+ is assumed (every script here is TypeScript that Node runs directly).
 - **A design authority that contains no design is a P1, not a pass.** `/qa` delegates the entire look question to the app's own `DESIGN.md` — correct — but a delegated file can hold no design. `gen-design-md.ts` writes a token inventory on a repo's first run, the `design-system-*` checks run against it, and the result is clean forever; that is how a portal passes `/qa` while its owner finds it plainly bad. `design-authority.ts` (step-2.5) now raises the missing system as the run's first finding, and `system-drift.ts` (step-2.6b) counts how far the source has drifted from whatever the app DID declare. Neither adds a design opinion to this skill: the rubric still prescribes no type ramp, palette or spacing scale.
@@ -31,7 +31,7 @@ metadata:
 
 ## step-0-resolve-target
 
-In T3 Code, reuse the audit-owner thread id supplied by `/implement`. For standalone QA, use this executing thread’s own id from its T3 context; the capabilities tool returns its caller under `parentThreadId`. Do not substitute the lineage parent from a thread record. Fill that literal value in snapshot/interaction commands; a fresh child does not inherit local shell variables. Outside T3 Code the id is optional.
+In T3 Code the audit owner is the thread that will close the reviewed work: this thread, under `/implement` or standalone, so every snapshot, interaction and sight command below carries `CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}"` (`.agents/skills/review/SKILL.md` § Where things are found, which also says how to check the id once). A helper thread running QA for another thread's build sets `CODE_REVIEW_LOOP_ID` to the build's id instead and keeps its own as `WORKBENCH_THREAD_ID`. Run each of those commands in this thread's shell. Outside T3 Code both are empty, which the commands accept.
 
 Args: `target` (an app directory — a repo, or an app folder inside one; default = the repo of cwd). `page ...` = routes (default = auto-discovered from `src/pages/` by `discover-routes.ts`). Flags: `--before` (default) | `--after` | `--live [--live-url <url>]`, `--keep`, `--a11y`, `--viewports W,W,W`.
 
@@ -72,6 +72,24 @@ fields for their output and the same final teardown as served targets.
 
 ## step-2-serve
 
+**On `--before` without `--dist`, take the served tree first.** Those shots
+become the sighted record of a tree (step-4), so the tree must already hold
+what this run adds before the build: if the target has no `DESIGN.md`, run
+step-2.5's `gen-design-md.ts` now (it reads only the repo's tokens). Then,
+right before the serve:
+
+```bash
+SERVED_TREE=$(CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" CODEX_REVIEW_REPO="<owned repo root>" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot)
+```
+
+Take it again right before every later build the shots show — each restart
+step 2.7 or 4.5 requires, each working-tree candidate they start with
+`--mode before`, each `qa:render` pass (step 5b). An edit between that build
+and the stamp moves the tree, and the stamp refuses. Never on `--after`,
+`--live` or `--dist`: those serve HEAD, production or a prebuilt folder, which
+a local snapshot does not name, so their reviews write no record and cannot
+mark a tree.
+
 ```bash
 node --experimental-strip-types "$S/serve.ts" up --repo "$TARGET" --mode "$MODE" --run-id "$RUN_ID" $LIVE_URL_ARG
 ```
@@ -81,7 +99,10 @@ page arguments win; otherwise use `QA_PAGES`. An empty page list without
 explicit routes halts here, as step 1 requires. Keep the runfile path for every
 subsequent status, restart and teardown command.
 
-`--before` serves the working tree; `--after` builds a clean `git worktree` of HEAD so uncommitted edits don't leak into the shot, linking in the nearest `node_modules` at or above the checkout (below `$HOME`), since a worktree under `/tmp` has none; `--live` hits the deployed URL and skips the build.
+`--before` serves the working tree; `--after` builds a clean `git worktree` of HEAD so uncommitted edits don't leak into the shot, under `~/.cache/workbench/qa-worktrees/`, beside the packages it links, because Astro cannot resolve packages from a folder outside the home folder; `--live` hits the deployed URL and skips the build.
+
+**A build uses the packages its worktree's lockfile names.** Before any `--before` or `--after` build (or `node-server` serve), `serve.ts` runs `scripts/deps.ts` on the served folder. In a linked worktree with a `package-lock.json`, it links `node_modules` to `~/.cache/workbench/deps/<repo>-<lockfile hash>`, installing that folder once per lockfile version, and prints one `deps:` line naming the folder and `installed`, `reused`, `adopted`, `own` or `replaced own`. When the packages cannot be made to match (a failed or hung `npm ci`, a malformed lockfile, an unwritable path, a hand-made folder at that name that does not match), the run stops with exit 4 and that line, before any build. A main checkout, an npm workspaces repo, a lockfile naming a local package, or a folder with no lockfile prints `deps: skipped — <why>` and builds as before; an `--after` worktree there links the nearest `node_modules` at or above the checkout (below `$HOME`). Without it a worktree builds on whatever `node_modules` is nearest, and an adapter one major version behind the lockfile serves a site with no data and no error.
+A shared folder whose packages have changed since it was installed is installed again.
 
 **`/qa` is zero-config — every repo runs with no per-repo config file.** Astro / Vite / static targets get convention defaults. For `--live`, `--live-url <url>` (or `QA_LIVE_URL`) names the deployed site; without it, `serve.ts` resolves the URL from a Cloudflare Pages registry lookup (`qaDeriveLiveUrlFromCf` in `lib.ts`, using wrangler's `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`) that matches the repo against each project's `source.config.repo_name` and returns that project's custom domain — cached 6h per account at `/tmp/qa-cf-pages-cache.<account id>.json`. That is a lookup in an authoritative registry, not inference from the directory name; the two genuinely differ (a repo named `site-web` deploying to `example.com`), which is why the heuristic would be wrong and the API is not. A site behind Cloudflare Access gets a service token when you name its 1Password item in `QA_ACCESS_OP_ITEM` (or set `QA_CF_ACCESS_ID` / `QA_CF_ACCESS_SECRET`). The only per-repo declaration `/qa` ever reads is a `qa:*` script in `package.json` for the non-convention types (`node-server`, `cli`, `render`), plus an optional `qa:seed` for local D1 rows (below); a CF-deployed Astro app needs nothing. Build/serve failures halt with the log tail. If detection returned `render`/`cli`, skip to `step-5b-render`/`step-5-cli`.
 
@@ -89,7 +110,7 @@ subsequent status, restart and teardown command.
 
 **A gated local Worker gets a signed-in person.** If the wrangler config of an `astro-cf` or `vite` target names `PROBE_ACTS_AS` and `ACCESS_AUD`, `serve.ts` on `--before`/`--after` stands in for Cloudflare Access. It signs a token for that person with a key made for the run. The issuer is the app's own `ACCESS_ISSUER` var when its wrangler config declares one, so signing in needs no Cloudflare account; otherwise it is read from the account's Access organization (which needs wrangler's `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`). It serves the matching key set on loopback beside the server and hands the Worker its URL as `ACCESS_JWKS_URL`, which such an app should trust only on a loopback request. It names the token's file as `QA_AUTH_JWT_FILE`, and the scripts below send it as `Cf-Access-Jwt-Assertion`. Exit 8 means the sign-in failed: a local server that answers every page with 401 is not a QA target. An app that declares neither key gets none of this.
 
-For an `astro-cf` target, serve.ts tries `wrangler pages dev` first (real CF bindings) and, if workerd won't boot, automatically falls back to `astro dev` (Vite, serves source, **no** CF bindings — `QA_LABEL` says so). The fallback server renders layout faithfully but has no production data; verify real DATA against the production store directly, not this server (§ Cloudflare portal recipe).
+For an `astro-cf` target with a `cloudflare.config.ts` (`@astrojs/cloudflare` 15 and later, no Wrangler config), serve.ts serves the build with `astro preview`, which runs it in workerd with its bindings through Cloudflare's Vite plugin; its D1 bindings and vars come from the build's `worker.config.json`, its migrations from `migrations/`, and its local state is `.cloudflare/state`, or the `persistState` path its `astro.config` names (`qaCfStateDir` in `lib.ts`). Any other `astro-cf` target: serve.ts tries `wrangler pages dev` first (real CF bindings) and, if workerd won't boot, automatically falls back to `astro dev` (Vite, serves source, **no** CF bindings — `QA_LABEL` says so). The fallback server renders layout faithfully but has no production data; verify real DATA against the production store directly, not this server (§ Cloudflare portal recipe).
 
 ## step-2.5-design-md
 
@@ -99,7 +120,7 @@ For an `astro-cf` target, serve.ts tries `wrangler pages dev` first (real CF bin
 
 The frontmatter follows the published DESIGN.md format (`google-labs-code/design.md`), which impeccable reads; `npx @google/design.md lint DESIGN.md` checks a file against it, and a token map outside its five keys (`colors`, `typography`, `rounded`, `spacing`, `components`) is ignored by that tooling. A `spacing` map or a `components` section changes nothing impeccable reports (probed against page fixtures); those sections serve the published schema and `system-drift.ts`, which reads `spacing` and `components.control-*` heights when the older `spacingScale`/`controlHeights` keys are absent.
 
-If the repo has no `DESIGN.md`, generate one from the tokens already in the repo. Token extraction is data, not judgment, so it's a script, not an LLM pass — ONE file, no `.impeccable/` sidecar:
+If the repo has no `DESIGN.md`, generate one from the tokens already in the repo (on `--before` without `--dist` step 2 already did, before the serve, and this exits 3). Token extraction is data, not judgment, so it's a script, not an LLM pass — ONE file, no `.impeccable/` sidecar:
 
 ```bash
 node --experimental-strip-types "$S/gen-design-md.ts" "$TARGET"   # exit 3 = already exists (skip); exit 4 = no tokens found
@@ -221,7 +242,8 @@ scan can see, even when every finding is correct.
 Impeccable pinpoints each finding by rule + file + line. Fix them right there — no subagent, no hunting. Several are near-mechanical: swap a dated easing curve, bump sub-floor text to the size floor, drop a gradient-fill on text, remove a one-side accent border. Skip the two false positives above.
 
 **Recheck the edited working tree.** For an ordinary `--mode before` preview
-without `--dist`, restart its recorded run to rebuild the edits:
+without `--dist`, take `SERVED_TREE` again (step 2's command), then restart its
+recorded run to rebuild the edits:
 
 ```bash
 node --experimental-strip-types "$S/serve.ts" restart --runfile "$QA_RUNFILE"
@@ -230,7 +252,9 @@ node --experimental-strip-types "$S/serve.ts" restart --runfile "$QA_RUNFILE"
 For `--after`, `--live` or `--dist`, restart would repeat unchanged HEAD,
 production or prebuilt bytes. Keep that baseline's runfile and evidence, and
 start a separate candidate from the working tree containing the edits (the
-original target, not a baseline or HEAD worktree named by `QA_SRC`):
+original target, not a baseline or HEAD worktree named by `QA_SRC`), taking
+`SERVED_TREE` right before it (step 2's command); its shots are a working-tree
+serve, so they are stamped with it:
 
 ```bash
 node --experimental-strip-types "$S/serve.ts" up --repo "$TARGET" --mode before --run-id <unique-candidate-id>
@@ -273,7 +297,7 @@ Read the manifest's output directory as `$CAPTURE_DIR` for stamping and review.
 For the initial pass it is `QA_CAPTURE_DIR`; a replacement pass has its own
 nested directory, as step 4.5 describes.
 
-Before each shot the page is scroll-walked, its late-loading images are switched to load at once, and the shot waits up to 10 s for every image to load and decode; an image still missing then is named on stderr (`still loading`), because it will show as an empty box. Without that wait, a home page's lazy-loaded photos were shot as white boxes. Before the motion burst, and again after the scroll-walk and before the page is measured, the shot waits up to 5 s for the web fonts the page is using. A font that failed to download or parse, a font stylesheet that failed, a font still loading at the deadline, or a font state the browser could not report becomes a `font: <route> @<width> <motion|still> — typography may differ: …` line after the manifest table and a `fontNotes` list on that row of `manifest.json` or `motion/manifest.json`; the shot is kept, drawn in whatever the browser could show. Without that line, phone shots drawn in a machine's fallback font led a reviewer to judge line breaks the page never has. Prints the manifest table (route · width · path · bytes · http-status). A page taller than 3,000px comes back as `-part1`, `-part2`, … shots, top to bottom, because the reviewer's image reader shrinks a picture to about 2,000px on its long side: a 20,000px page reached it at a tenth of its size, text and sight code unreadable. The reviewer reads the parts as one page; a run of more than about 20 shots goes to several fresh reviewers, each given a share, and their replies are joined into one file for `sight-check.ts verify`. Label the block with `QA_LABEL` (`working tree` / `HEAD worktree` / `live URL <url>`) so the user knows which revision they're seeing.
+Before each shot the page is scroll-walked. At the page's foot the walk waits until no more rows arrive (half a second with no growth and no request open), and scrolls on when they do. A list that keeps loading stops 9,000px below the height the page opened at, the same place every run. One request is waited for at most 10 s and the whole walk ends at 60 s. A still that stopped part way down a list, or was taken while rows may still have been loading, gets one `list: <route> @<width> — cut: …` or `— still loading: …` line on stderr and the same text in a `listNote` on each of its rows of `manifest.json`; the exit is unchanged. Without the wait, a long list comes out with blank rows at its foot, and in a different number of parts each run. The page's late-loading images are switched to load at once, and the shot waits up to 10 s for every image to load and decode; an image still missing then is named on stderr (`still loading`), because it will show as an empty box. Without that wait, a home page's lazy-loaded photos were shot as white boxes. Before the motion burst, and again after the scroll-walk and before the page is measured, the shot waits up to 5 s for the web fonts the page is using. A font that failed to download or parse, a font stylesheet that failed, a font still loading at the deadline, or a font state the browser could not report becomes a `font: <route> @<width> <motion|still> — typography may differ: …` line after the manifest table and a `fontNotes` list on that row of `manifest.json` or `motion/manifest.json`; the shot is kept, drawn in whatever the browser could show. Without that line, phone shots drawn in a machine's fallback font led a reviewer to judge line breaks the page never has. A container starting or stopping on this machine makes Chrome drop every file it is loading, and a sound page then shoots as broken and is graded P0. When Chrome reports that one error for any file of a page, the route is captured again at that width after 2, 15 and 45 seconds, with one progress line on stderr each time, and only the kept capture leaves shots, rows and lines. When all four tries were cut, the last is kept with one `network: <route> @<width> — …` line on stderr and the same text in a `networkNote` on its rows of `manifest.json` and `motion/manifest.json`; the exit is unchanged. No other error is retried. Prints the manifest table (route · width · path · bytes · http-status). A page taller than 3,000px comes back as `-part1`, `-part2`, … shots, top to bottom, because the reviewer's image reader shrinks a picture to about 2,000px on its long side: a 20,000px page reached it at a tenth of its size, text and sight code unreadable. The parts are cut from the height the capture itself sees: Chromium lays a page out again when it captures below the window, which can make every line holding monospace text 1px taller, so parts cut from the height measured before it stop short and the last one ends at a heading without the row under it. A throwaway shot of the first part comes first, and the page is measured after it. When the parts may still not reach the page's foot — a height read after any part differs from the one they were cut from, a part's PNG is shorter than its rows, or the parts add up to less than the page — the run prints `height: <route> @<width> — the parts may not reach the page's foot: …` on stderr and puts the same text in a `heightNote` on each of that still's rows of `manifest.json`; the shot is kept and the exit is unchanged. Each row's `rows` is its PNG's own height. The reviewer reads the parts as one page; a run of more than about 20 shots goes to several fresh reviewers, each given a share, and each reply gets its own `--response` input to `sight-check.ts verify`. Label the block with `QA_LABEL` (`working tree` / `HEAD worktree` / `live URL <url>`) so the user knows which revision they're seeing.
 
 Every run also writes `motion/` — see `step-3.6-motion`. The stills are the
 settled end state; they are not evidence about motion and never were.
@@ -281,6 +305,48 @@ settled end state; they are not evidence about motion and never were.
 **Exit 6 = identical shots, HALT.** The script sha256s every PNG and refuses to hand back evidence where two distinct routes rendered byte-identical at the same width. A green `200` on every row proves nothing on its own: CF Access serves its login page with status 200, and a dead client router or a catch-all does the same. Do NOT proceed to review — diagnose first (`curl -sI <url>/<route> | head -3` shows the 302). On `--live`, attach a service token (§ Cloudflare portal recipe), or switch to `--before` to bypass the gate entirely. Without this gate a `--live` run against an auth-gated site produces six shots of the login wall and a clean manifest, and the reviewer grades a login page.
 
 **Exit 7 = Playwright unavailable, or an off-origin redirect** — the stderr line says which. `qa: skipped — Playwright unavailable (<reason>)` means no screenshots exist: report the skip, never a pass.
+
+## step-3.8-deck
+
+A slide deck shows one slide at a time, so step 3's shot of a deck's page is
+its first slide only, and a 53-slide deck reviewed from that one picture is 52
+slides unchecked. Step 3 counts each page's `.slide` elements into its
+manifest row; a page with two or more is a deck, and this step walks every
+slide of it the way the audience does, with the deck's own forward key. Ask
+which pages are decks; it reads only the manifest:
+
+```bash
+node --experimental-strip-types "$S/deck-phone-fit.ts" decks "$CAPTURE_DIR/manifest.json" --base "$QA_URL" --app "$TARGET"
+# -> PW=<playwright dir>, then one DECK=<url> SLIDES=<n> SLUG=<slug> per deck
+```
+
+No `DECK=` line means no deck, and this step is done. For each `DECK=` line,
+substitute its literal values (and step 3's `$AUTH` flags, which sign only the
+deck's own origin), shoot every slide at the projector and phone shapes into
+the same folder step 4 stamps, then run the rubric's measured deck checks
+(`references/review-rubric.md` § Presentation decks, "Phone shapes"):
+
+```bash
+node --experimental-strip-types "$S/deck-phone-fit.ts" capture "<PW>" "<url>" --slides <n> --prefix deck-<SLUG>- "$CAPTURE_DIR" 1280x720 390x844 $AUTH
+node --experimental-strip-types "$S/deck-phone-fit.ts" fit "<PW>" "<url>" --slides <n> --number auto $AUTH 390x844 844x390
+node --experimental-strip-types "$S/deck-phone-fit.ts" fit "<PW>" "<url>" --slides <n> --number auto --content-edge --contrast --floor 18 $AUTH 1280x720 1440x900 1920x1080
+node --experimental-strip-types "$S/deck-phone-fit.ts" fit "<PW>" "<url>" --slides <n> --number auto --content-edge --contrast $AUTH 1024x768
+```
+
+Add `820x1180 1023x768` to the phone-shape `fit` for a deck whose phone layer
+reaches 1023 wide, as the rubric says. `--number auto` measures the first of
+`#counter` and `.slide footer` on the deck and prints which; when it exits 2
+naming `--number`, read the deck's slide-number element from its source and
+pass it as `--number '<selector>'`. Each `fit` prints a line per failure and a
+summary; every failure is **P1** and is fixed in step 4.5. A `capture` or `fit`
+that names the slide count (the page has 0 `.slide` elements) loaded a login
+page: pass step 3's `$AUTH` flags. A deck of more than about 20 shots goes to
+several fresh reviewers in step 4, each given a share, as step 3 says for long
+pages.
+
+Step 4's stamp refuses (exit 4) a folder whose manifest lists a deck without
+every one of its `deck-<SLUG>-<WxH>-<NNN>.png` shots, so a walk that was
+skipped or cut short halts the review rather than passing on slide 1.
 
 ## step-3.6-motion
 
@@ -330,7 +396,7 @@ and the page is loaded once more at a real phone height to ask whether every
 item on it can be reached.
 
 ```bash
-CODE_REVIEW_LOOP_ID="<audit-owner thread id>" \
+CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" \
 node --experimental-strip-types "$S/interaction-check.ts" --url "$QA_URL" --pages "$PAGES" --repo "$TARGET" $AUTH
 ```
 
@@ -362,6 +428,15 @@ step-4.5 like any other:
   this when their lines sit closer than their grown areas (a list of stacked
   titles then opens the neighbouring item). Nothing is pressed for it.
 - `unloadable` — the route did not load; the run exits 1.
+  `unloadable this machine's network changed during all 4 tries …` is not a
+  finding about the page: a container starting or stopping here cut its files on
+  every try, so that load was not judged and the route's later checks did not
+  run. Run the command again. A load cut fewer times is loaded again by itself
+  and leaves only a progress line on stderr.
+  `unloadable the page was still loading after 90 s, so it was not checked: …`
+  names the file it was waiting for, or says its buttons kept changing. Run it
+  again on a quieter machine. The same address again is a fault in the page:
+  fix the page.
 
 `--checks cut-off` runs that check alone: nothing is pressed and no stamp is
 written, so it may point at a deployed site. That is how a live page is checked
@@ -400,11 +475,16 @@ design. `aria-hidden` with no modal open exempts nothing, since it hides a
 button from a screen reader and not from a mouse, and an overlay without that
 marking is still an `unpressed` finding.
 
-Each load is settled before anything is counted or pressed: past network quiet,
-until the buttons and the text stop changing for 1.2 s (capped at 8 s). A client
-app can fetch, go quiet, and only then draw its buttons; counted at network
-quiet, such a page has one button, and the run presses nothing on one pass and
-reaches for buttons not yet drawn on the next.
+Each load is settled before anything is counted or pressed: for 1.2 s, no page,
+script, stylesheet or data request of the page's own was on its way, and the
+buttons and the text held still. Images, fonts and embedded frames are not
+waited for. Text that alone never stops changing is accepted 8 s after the last
+request. A load not settled 90 s after it began is `unloadable`, and its route
+is checked no further. A page that shows no button to press is loaded and listed
+once more, 8 s after it answers, before that is believed. Both halves of the wait are needed: a client
+app can go quiet and only then draw its buttons, and on a busy machine a loading
+screen holds still while its scripts are on their way, so either half alone
+passes a page with none of its buttons pressed.
 
 A clean run (exit 0) stamps the tree, and `mark-qa-done.ts --tree` refuses a
 served app without that stamp (exit 3), so step-6 cannot mark a tree whose
@@ -433,20 +513,32 @@ Read the per-page axe findings and fix confirmed, ready issues. An automated sca
 
 So the brief is not the gate. Burn a random code into the pixels of every shot and make the reviewer hand it back:
 
+Run ONE of these two, once per shot folder. A second stamp adds a second strip
+and removes the first one's record:
+
 ```bash
+# Under /implement, shots of a working-tree build (--before without --dist, a --mode before candidate, a qa:render pass):
+CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" node --experimental-strip-types "$S/sight-check.ts" stamp \
+  --dir "$CAPTURE_DIR" --repo "$TARGET" --served-tree "$SERVED_TREE"
+# Every other run (--after, --live, --dist, or any standalone run): no --repo, so no record and no marker
 node --experimental-strip-types "$S/sight-check.ts" stamp --dir "$CAPTURE_DIR"
 # -> QA_SIGHT_CODES=<path>  QA_SIGHT_COUNT=<n>
 ```
 
+With `--repo` the stamp exits 7 when the target's tree has moved since
+`SERVED_TREE` was taken (an edit after the build): rebuild, re-shoot, stamp again.
+
 A 6-character code per shot, appended in a strip BELOW the image so every y-coordinate in the page is unchanged and the reviewer's geometry stays valid. The code exists in the pixels and nowhere else — not in the DOM, not in the served HTML, not in the PNG's bytes as text, and **not in the run dir**: `QA_SIGHT_CODES` deliberately points outside it, because a codes file sitting next to the PNGs is a text answer to a picture question. Never paste the codes into the brief.
 
-The stamp is drawn by ImageMagick when `magick` is installed and by Playwright (`sight-stamp.ts`) when it is not — the same strip either way. This step HALTS on exit 3 (neither ImageMagick nor Playwright available) or 4 (no PNGs, or the stamp rendered blank because no font resolved). A review that cannot be proven sighted must not be dispatched at all — an unstampable run is a broken harness, not a run to push through.
+The stamp is drawn by ImageMagick when `magick` is installed and by Playwright (`sight-stamp.ts`) when it is not — the same strip either way. This step HALTS on exit 3 (neither ImageMagick nor Playwright available) or 4 (no PNGs, the stamp rendered blank because no font resolved, or a deck the manifest lists is missing slide shots — it names the route and each missing file: run `step-3.8-deck` into this folder, then stamp again). A review that cannot be proven sighted must not be dispatched at all — an unstampable run is a broken harness, not a run to push through.
 
 Both halves run outside the model (Node, and a headless browser when there is no ImageMagick), so this gate still fires when the ORCHESTRATOR's own image `Read` is dead — which is the condition it exists for.
 
 ## step-4-fresh-review
 
-Dispatch a fresh-context reviewer (in T3 Code, its `delegate_task`; in Claude Code, the `Task` tool; elsewhere, the harness's subagent or a new session). Its brief MUST demand geometry and measured numbers, not presence. Paste [references/review-rubric.md](references/review-rubric.md) into the brief verbatim — a reviewer catches only what it has thresholds for, and "looks fine" is the failure mode the rubric exists to prevent.
+Dispatch a fresh-context reviewer (in T3 Code, its `delegate_task`; in Claude Code, the `Task` tool; elsewhere, the harness's subagent or a new session). Choose a vendor that neither wrote nor fixed the change, where one that can open images is available: establish the writer set first, every provider that wrote the pages or their fixes, as `.agents/skills/review/SKILL.md` § Original authors says, and make that choice again for every later dispatch, step-4.5's re-check and every render fix iteration included, with whoever wrote the fix added to the set. A machine with one model CLI uses a fresh context of that model, and the report says the reviewer was not independent of the author.
+
+The brief MUST demand geometry and measured numbers, not presence. Paste [references/review-rubric.md](references/review-rubric.md) into the brief verbatim — a reviewer catches only what it has thresholds for, and "looks fine" is the failure mode the rubric exists to prevent.
 
 ```
 You are a visual-QA reviewer. Open each PNG under <run-dir> with your harness’s image-viewing tool.
@@ -455,8 +547,8 @@ SIGHT CODE — do this first, per shot. Each PNG carries a dark strip along its
 bottom edge reading "QA SIGHT CODE  XXXXXX". Transcribe that 6-character code
 for EVERY shot, as `<filename> = <code>`, before any finding. It is harness
 chrome: never a finding, never a contrast or collision defect, and it is not
-part of the page under review. If you cannot open an image — Read failing, a
-hook timing out, anything — SAY SO AND STOP. Do not substitute pixel arithmetic
+part of the page under review. If you cannot open an image, write
+`UNREADABLE <filename>` for it and report the failure. Do not substitute pixel arithmetic
 run from Bash: it produces exactly the report shape asked for below and it is
 not a visual review. Reporting one as the other is the failure this instruction
 exists to stop.
@@ -472,7 +564,7 @@ Rubric (thresholds, severity ladder, edge-state axes, known false positives):
 <paste references/review-rubric.md>
 
 MOTION. `<run-dir>/motion/manifest.json` lists what each route DECLARED
-(name, target, duration, delay) and `<run-dir>/motion/<route>-<width>-t*.png` is
+(name, target, duration, delay) and `<run-dir>/motion/<qaShotSlug(route)>-<width>-t*.png` is
 a frame burst at 0/120/260/520ms with animations running. Work the rubric's
 Motion section against both; its severities are the only ones that apply.
 
@@ -481,6 +573,26 @@ capture phase (motion frames or the settled still). Work the rubric's Font
 evidence section for each one listed; every other shot was captured with its
 fonts loaded.
 <paste every `font:` line the screenshot run printed, or "none">
+
+HEIGHT EVIDENCE. These stills' parts may not reach the page's foot, by route and
+width. Work the rubric's Height evidence section for each one listed. For every
+other still the run saw no height change and no short part (on a still the
+list evidence calls "cut", none above the cut); a page that stopped
+reporting its height partway is not listed, so content missing at a foot is
+still judged on its own.
+<paste every `height:` line the screenshot run printed, or "none">
+
+LIST EVIDENCE. These stills stop part way down a list that keeps loading
+("cut"), or were taken while rows may still have been arriving ("still
+loading"), by route and width. Work the rubric's List evidence section for each
+one listed; no other still was cut or ran out of time.
+<paste every `list:` line the screenshot run printed, or "none">
+
+NETWORK EVIDENCE. This machine's network changed during every try at these
+captures, so files of the page were dropped before it was drawn, by route and
+width. Work the rubric's Network evidence section for each one listed, on its
+still and its motion frames; no other capture lost a file this way.
+<paste every `network:` line the screenshot run printed, or "none">
 
 Design intent: <paste the SPEC/design or describe the page's purpose>.
 
@@ -495,31 +607,55 @@ value that justifies it, and a drift classification where it applies.
 Zero findings is a permitted answer; do not pad.
 ```
 
-**Then verify the reply before you read a word of it.** Write the reviewer's answer to a file and run the gate:
+### Verify the review
+
+Verify the still codes before accepting any findings. Save one file per reply
+and pass one `--response` per file. A denial about an image applies only to the
+reply that contains it. The gate combines positive evidence across replies.
 
 ```bash
-node --experimental-strip-types "$S/sight-check.ts" verify --codes "$QA_SIGHT_CODES" --response /tmp/qa-review-$RUN_ID.txt
+# Stamped with --repo: record the sighted review mark-qa-done.ts reads (a render pass writes no manifest — drop --manifest)
+CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" node --experimental-strip-types "$S/sight-check.ts" verify \
+  --codes "$QA_SIGHT_CODES" --response "$QA_FIRST_REPLY" --response "$QA_SECOND_REPLY" \
+  --repo "$TARGET" --manifest "$CAPTURE_DIR/manifest.json"
+# Stamped without --repo (--after, --live, --dist, standalone):
+node --experimental-strip-types "$S/sight-check.ts" verify \
+  --codes "$QA_SIGHT_CODES" --response "$QA_FIRST_REPLY" --response "$QA_SECOND_REPLY"
 ```
 
-Exit 0 prints `SIGHTED — n/n codes transcribed`. Exit 6 means the codes did not come back and the findings, however well-formed, were computed rather than seen. Exit 5 means no codes exist at all, so nothing about the reply is proven — absence is never a pass. **Either one HALTS the review. MUST NOT report a visual pass on an unverified reply**, and MUST NOT read past a "degraded"/"could not open the image" line in the reviewer's own text: that is exactly the line that gets read past.
+Exit 0 prints `SIGHTED — n/n images verified`. The verifier matches replies
+to their filenames and accepts one wrong character only if the answer is
+consistent with exactly one stamped image. It reports any such corrections
+without printing the expected codes. With `--repo` it prints
+`recorded sighted-<slug>-<tree>`. Exit 7 means the tree moved since the stamp,
+or the shots were stamped without `--repo` or for another target; exit 8 means
+a shot the manifest lists was never stamped, so never proven seen. Both write no
+record and halt like 6. Exit 6 means one or more images still need independent evidence. Exit 5 means no usable stamps exist. **Either one holds the release.** Treat any reviewer report of degraded or unreadable images as a failure of visual coverage, even if other images verify.
 
-**When it fails, route around it — the fallback is the review chain on another vendor, not a retry.** `adversarial-review` puts the review on a different vendor from the author — the independence the review gate wants anyway. The brief names the PNG paths the reviewer must open. Two settings make the chain able to look, and both are load-bearing: `POLICY_CHAIN_GROK_TOOLS=read_file` lets Grok open the PNGs (its default path reads no local files and answers "cannot see", exit 0), and `POLICY_CHAIN_VALIDATOR` runs `sight-validate.ts` on every vendor's answer before the chain accepts it, so a vendor that did not see is passed over for the next one instead of ending the walk.
+**Recover it yourself, in this order.** Repair missing captures or files first. For an incomplete visual reply, send only the images still outstanding to a fresh reviewer that did not write the change, keep the findings already checked, and save the new reply in its own file: it is another `--response` when the verifier runs again. Never send the expected codes to any reviewer.
 
-The chain also needs the UI's authors, as every adversarial review does (the review skill's § Original authors): `POLICY_CHAIN_AUTHOR_VENDORS` names every provider that wrote the pages or their fixes, and in T3 Code `POLICY_CHAIN_AUTHOR_THREAD_ID` names the original writing thread. In T3 Code put the following command in the reviewer child’s task, not the parent’s shell.
+**When it fails, route around it — the fallback is the review chain on another vendor, not a retry.** Use it when the reviewer you dispatched cannot open images at all. `adversarial-review` puts the review on a different vendor from the author — the independence the review gate wants anyway. The brief names the PNG paths the reviewer must open. Two settings make the chain able to look, and both are load-bearing: `POLICY_CHAIN_GROK_TOOLS=read_file` lets Grok open the PNGs (its default path reads no local files and answers "cannot see", exit 0), and `POLICY_CHAIN_VALIDATOR` runs `sight-validate.ts` on every vendor's answer before the chain accepts it, so a vendor that did not see is passed over for the next one instead of ending the walk. One wrong character in a code still counts, when it is given for the right file name and only one stamp could match.
+
+The chain also needs the UI's authors, as every adversarial review does (the review skill's § Original authors): `POLICY_CHAIN_AUTHOR_VENDORS` names every provider that wrote the pages or their fixes, and in T3 Code `POLICY_CHAIN_AUTHOR_THREAD_ID` names the original writing thread. Run it in this thread's own shell and wait for it to exit: the program picks the independent reviewer.
 
 The artifact it reviews is the list of PNG paths in `$CAPTURE_DIR` — the directory this pass stamped, which a served run, a replacement pass, a `cli` run and a render pass all have; only a served screenshot run also writes a manifest.
 
 ```bash
+BATCH=1 # the next number for each further batch
 find "$CAPTURE_DIR" -maxdepth 1 -name '*.png' | sort > /tmp/qa-shots-$RUN_ID.txt
 POLICY_CHAIN_AUTHOR_THREAD_ID="<writing thread id>" POLICY_CHAIN_AUTHOR_VENDORS="<all writer providers>" \
 POLICY_CHAIN_GROK_TOOLS=read_file POLICY_CHAIN_VALIDATOR="$S/sight-validate.ts" QA_SIGHT_CODES="$QA_SIGHT_CODES" \
 node --experimental-strip-types .agents/skills/review/policy-review.ts adversarial-review \
   /tmp/qa-shots-$RUN_ID.txt /tmp/qa-brief-$RUN_ID.txt \
-  > /tmp/qa-review-$RUN_ID.txt
-node --experimental-strip-types "$S/sight-check.ts" verify --codes "$QA_SIGHT_CODES" --response /tmp/qa-review-$RUN_ID.txt
+  > /tmp/qa-review-$RUN_ID-$BATCH.txt
+node --experimental-strip-types "$S/sight-check.ts" verify --codes "$QA_SIGHT_CODES" --response /tmp/qa-review-$RUN_ID-$BATCH.txt
 ```
 
-The brief file carries the same text as the subagent brief above — rubric, sight-code instruction, font evidence, design intent, and the absolute path of every PNG to open — and still never the codes. A run split between reviewers or batches gives each one that same filled brief, its font evidence included. Max **8 images per call**; a bigger run is batched — each batch's list file names only its own PNGs — and each batch is checked against a codes file holding only its own shots' rows (`grep` them out of `$QA_SIGHT_CODES`, and pass that file as `QA_SIGHT_CODES` to both commands). A vendor that cannot open an image cannot return the codes, so the same gate refuses its answer: when no reviewer in the chain can see, the chain exits non-zero with an empty reply, the review HALTS, and the report says the visual review did not happen.
+The brief file carries the same text as the subagent brief above — rubric, sight-code instruction, font, height, list and network evidence, design intent, and the absolute path of every PNG to open — and still never the codes. A run split between reviewers or batches gives each one that same filled brief, its evidence sections included. Max **8 images per call**; a bigger run is batched, each batch with its own `BATCH` number and so its own reply file; each batch's list file names only its own PNGs and each batch is checked against a codes file holding only its own shots' rows (`grep` them out of `$QA_SIGHT_CODES`, and pass that file as `QA_SIGHT_CODES` to both commands). A vendor that cannot open an image cannot return the codes, so the same gate refuses its answer: when no reviewer in the chain can see, the chain exits non-zero with an empty reply, the review HALTS, and the report says the visual review did not happen.
+
+The block's own `verify` proves this one reply. Then run the recorded `verify` above with every reply this pass collected, one `--response` each, so the record covers every image; for a render pass omit `--manifest`, and for a pass stamped without `--repo` omit both.
+
+If recovery still fails, leave the QA marker absent, report the reviewer or capture failure and what it leaves unchecked, and carry on with the checks that can run without it. Never ask the user to read codes back or to stand in for the review.
 
 Adjudicate every finding against the app’s actual design intent. Fix each confirmed, ready finding in this session, including P2/P3. Reject a false positive or unsupported taste suggestion with its reason; severity alone is not a deferral. Under `/implement` every confirmed finding goes back to the row being built and is fixed there before it lands — never to a new roadmap row such as "fixes from R4's QA"; a finding on a page outside that row's outcome follows `.agents/skills/implement/SKILL.md` § findings-stay-in-row. A standalone `/qa` adds no row either: it fixes what it confirms in this session.
 
@@ -535,15 +671,18 @@ follow step 2.7's mode-aware rebuild/candidate sequence, then **re-run
 keep the server's run ID and use `env QA_SHOTS_ROOT=<QA_CAPTURE_DIR>/passes/<unique-pass>`
 before the screenshot command. This preserves earlier evidence inside the same
 owned run directory. Read the new capture directory from the manifest and use
-it for stamping and review; do not stamp or review the old directory.
-**Re-run `step-4-stamp-sight` on the new shots**, then dispatch a **fresh**
-visual-QA subagent — not the one that reviewed the first pass — to confirm the
-fixes and check for regressions. Re-stamping is not optional: fresh PNGs carry
-no codes, and reusing the first pass's codes would let a reviewer pass this
-round by quoting what it read last round. Its reply passes `sight-check.ts
-verify` against the new codes, with the same halt and the same review-chain
-fallback. Skip this step only when no accepted finding remains and interaction
-checks pass.
+it for stamping and review; do not stamp or review the old directory. Run
+`step-3.8-deck` again with that directory as `$CAPTURE_DIR`, so a deck's
+replacement shots and `fit` checks come from the fixed build.
+**Re-run `step-4-stamp-sight` on the new shots** (with the `SERVED_TREE` taken
+before the rebuild), then dispatch a **fresh** visual-QA reviewer — not the one
+that reviewed the first pass, and not the vendor that wrote the fix where
+another can see — to confirm the fixes and check for regressions. Re-stamping is
+not optional: fresh PNGs carry no codes, and reusing the first pass's codes
+would let a reviewer pass this round by quoting what it read last round. Its
+reply passes `sight-check.ts verify` against the new codes with the same
+`--repo`/`--manifest` flags, the same halt and the same recovery. Skip this
+step only when no accepted finding remains and interaction checks pass.
 
 ## step-4.7-explain
 
@@ -572,10 +711,15 @@ Say "no UI surface — captured command output instead."
 For `render` targets — anything with a visual output that isn't a served web page (TRMNL Liquid, HTML-to-image). The repo declares its `qa:render` script in `package.json`; it produces the PNG(s) itself, reading `$QA_OUT`. Every render pass, the first and each fix iteration, writes into a new directory of its own beneath `QA_CAPTURE_DIR`; substitute a literal pass name not used before in this run (`render-1`, `render-2`, …):
 
 ```bash
+SERVED_TREE=$(CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" CODEX_REVIEW_REPO="<owned repo root>" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot)
 export QA_OUT="$QA_CAPTURE_DIR/passes/<render-pass>"
 mkdir -p "$QA_OUT"
 (cd "$TARGET" && npm run --silent qa:render)
 ```
+
+Take `SERVED_TREE` right before every render pass, as above: step 4 stamps the
+pass with `--repo "$TARGET" --served-tree "$SERVED_TREE"` and verifies with
+`--repo "$TARGET"` and no `--manifest` (a render pass writes none).
 
 The PNG(s) under `$QA_OUT` ARE the screenshots — no serve, no `screenshot.ts`.
 Use that directory as `$CAPTURE_DIR`, continue through `step-4-stamp-sight`,
@@ -656,7 +800,7 @@ findings are handled, write the marker:
 node --experimental-strip-types "$S/mark-qa-done.ts" "$TARGET"
 
 # Under /implement, snapshot the owned repo root containing TARGET after all QA fixes.
-POST_QA=$(CODE_REVIEW_LOOP_ID="<audit-owner thread id>" CODEX_REVIEW_REPO="<owned repo root>" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot)
+POST_QA=$(CODE_REVIEW_LOOP_ID="${CODE_REVIEW_LOOP_ID:-${T3CODE_THREAD_ID:-}}" WORKBENCH_THREAD_ID="${T3CODE_THREAD_ID:-}" CODEX_REVIEW_REPO="<owned repo root>" node --experimental-strip-types .agents/skills/review/code-review.ts --snapshot)
 node --experimental-strip-types .agents/skills/qa/scripts/mark-qa-done.ts --tree "$POST_QA" "$TARGET"
 
 # An email target adds the user's words on the delivered copy (step-5c-email):
@@ -665,7 +809,7 @@ node --experimental-strip-types .agents/skills/qa/scripts/mark-qa-done.ts --tree
 
 With `--tree` it writes `/tmp/qa-done/<slug>-<tree-sha>`, which is what `validate.ts --require-qa` reads. The change-set key both forms also write is legacy and unread. The tree key exists because a tree SHA names the bytes QA looked at, survives the commit, and moves when a later `/qa` edits source, so an earlier target's marker stops matching and that target runs again.
 
-**Write the marker only here, and only after the review passed.** `mark-qa-done.ts --tree` itself refuses a served app whose interaction check has not passed on that exact tree. It is the single piece of evidence `/implement` accepts that a UI was actually looked at. A marker touched early — or by hand to get past a gate — is the gate lying, and the next thing that happens is a UI shipping on a green run that nobody saw.
+**Write the marker only here, and only after the review passed.** `mark-qa-done.ts --tree` itself refuses a served app whose interaction check has not passed on that exact tree, and any target but a CLI or email one with no sighted review recorded on that exact tree (a served one's verified with `--manifest`). So the last `verify --repo` must run after the last source edit: an edit after it moves the tree, and the marker refuses until the shots are retaken, stamped and reviewed again. It is the single piece of evidence `/implement` accepts that a UI was actually looked at. A marker touched early — or by hand to get past a gate — is the gate lying, and the next thing that happens is a UI shipping on a green run that nobody saw.
 
 ## Standalone finish
 
@@ -701,7 +845,9 @@ capture cleanup; do not leave the user only paths to deleted files.
 | `qa: BLANK CAPTURES` (exit 8) | the shot is (near-)uniform — almost always sections that fade in on scroll, since a `fullPage` shot does not scroll | the capture now scroll-walks the page and forces `[data-animate]`/`[data-aos]`/`[data-reveal]`/`.reveal`/`.fade-in`/`.animate-on-scroll` visible before shooting, and draws content the browser skips until scrolled to (`content-visibility: auto`), so a list that scrolls in its own box low on the page is drawn; if a site hides content under some OTHER selector, add it to that rule in `scripts/screenshot.ts`. A genuinely near-empty page (bare 404, one-line confirmation) is the false positive — re-run with `QA_INK_FLOOR=0`. Never review a shot the gate rejected: a reviewer handed a white image critiques the whitespace and returns confident findings about nothing. |
 | blank screenshots that survive the gate | SPA needs a wait/selector | the Node capture uses `networkidle`; add a mask or raise the timeout |
 | `qa: IDENTICAL SHOTS` (exit 6) | every route rendered the same image — auth wall, dead client routing, or a catch-all | `curl -sI <url>/<route> \| head -3` to see the redirect. On `--live`, attach an Access service token (§ Cloudflare portal recipe) — otherwise `--before` bypasses the gate. Never review the shots as-is. |
-| `qa: UNSUCCESSFUL RESPONSES` (exit 9) | a route answered 4xx/5xx or not at all — a gated app's machine 403 carries a full page of ink, so the blank and identical-shot gates cannot see it | a 403 on a gated app: pass `--auth-act-as` (the "service tokens cannot access this page" row below); anything else: fix the route. Never review the shots |
+| `qa: UNSUCCESSFUL RESPONSES` (exit 9) | a route answered 4xx/5xx or not at all — a gated app's machine 403 carries a full page of ink, so the blank and identical-shot gates cannot see it | a 403 on a gated app: pass `--auth-act-as` (the "service tokens cannot access this page" row below); a page that answers its error by design (an app's not-found screen at an unknown address answers 404, drawn in its own frame): name it to `screenshot.ts` and `interaction-check.ts` with `--expect-status "<route>=<code>"`, which allows that code on that route only; anything else: fix the route. Never review the shots |
+| `INTERACTION <route> unloadable this machine's network changed …` (exit 1, no stamp), `a11y … network changed …; not graded`, or `<WxH>: this machine's network changed …` from `deck-phone-fit.ts` | containers kept starting or stopping on this machine, and Chrome dropped the page's files on all four tries over about a minute | nothing is wrong with the page and nothing was checked: run the same command again. A `network:` line from `screenshot.ts` is the same cause, and the reviewer reads it by the rubric's Network evidence section |
+| `INTERACTION <route> unloadable the page was still loading after 90 s, so it was not checked: …` (exit 1, no stamp) | the machine was too busy for the page to finish, or the page asks for something that never answers, polls without a pause, or never stops changing its buttons | the page was not checked: run the same command again on a quieter machine. A repeat on the same address is a fault in the page, fixed there. Never raise the limit to get past it |
 | `qa: REDIRECTED OFF-ORIGIN` (exit 7) | navigation landed on a different origin (CF Access / Google sign-in) — catches the single-page case exit 6 structurally cannot | Attach an Access service token (§ Cloudflare portal recipe), or use `--before`. |
 | `qa: skipped — Playwright unavailable (<reason>)` (exit 7) | no Playwright could be found or installed — offline, no npm, or `QA_NO_INSTALL=1` | report the skip, never a pass. Fix the reason (network, npm) and re-run; `node --experimental-strip-types .agents/skills/qa/scripts/ensure-playwright.ts` installs it on its own |
 | `impeccable: detector unavailable — …` | impeccable is missing and could not be installed, or it crashed | report it as not checked; `npm install -g impeccable@latest` by hand, then re-run step-2.6 |

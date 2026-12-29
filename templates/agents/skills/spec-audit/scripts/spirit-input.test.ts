@@ -126,11 +126,100 @@ test("an indented paragraph inside an Input list item, after a blank line, stays
   assert.ok(!got.includes("SECRET-SYSTEMS"), "the paragraph after the list leaked into the input");
 });
 
-test("an Input paragraph followed by a blank line and a non-list paragraph stops at the blank line", () => {
+test("block quotes and later paragraphs of the Input stay, up to the next field or comment", () => {
+  const lead =
+    '**Input**: User description, Robin 2026-11-07: "make it faster"\nand a second line of the same paragraph\n';
+  const words =
+    '**Input**: The user\'s words:\n\n> "make it faster"\n\nTheir reply, 2026-11-08: "1a 2b"\n\n**They later said** "and quieter"\n';
+  for (const [name, after] of [
+    ["field", ""],
+    ["comment", "\n<!-- workbench: header -->\n"],
+  ] as const) {
+    const out = join(TMP, `out-quotes-${name}.md`);
+    const r = run(folder(SPEC.replace(lead, words + after)), out);
+    assert.equal(r.code, 0, r.err);
+    const got = readFileSync(out, "utf8");
+    assert.ok(got.startsWith(`=== spec.md § Input ===\n${words}\n=== spec.md § Clarifications`), got.slice(0, 400));
+  }
+});
+
+test("the template's header written without colons, and the row of links to the other documents, end the Input", () => {
+  const lead =
+    '**Input**: User description, Robin 2026-11-07: "make it faster"\nand a second line of the same paragraph\n';
+  const words =
+    '**Input**: Robin: "make it faster"\n\n**Type** this command exactly.\nKeep the quotes.\n\n**Complexity** worries them\n\n**Roadmap** first, they said\n\n[Plan](plan.md) is what they called it\n';
+  for (const [name, after] of [
+    ["type", "**Type** BUG_FIX"],
+    ["complexity", "**Complexity** MEDIUM"],
+    ["systems", "**Systems Affected** Example App"],
+    ["roadmap", "**Roadmap** [ROADMAP.md](../../ROADMAP.md) row R1"],
+    ["roadmap-row", "**Roadmap** R1"],
+    ["links", "[Plan](plan.md) · [Tasks and tests](tasks.md) · [Research](research.md)"],
+  ] as const) {
+    const out = join(TMP, `out-end-${name}.md`);
+    const r = run(folder(SPEC.replace(lead, `${words}\n${after}\n`)), out);
+    assert.equal(r.code, 0, r.err);
+    const got = readFileSync(out, "utf8");
+    assert.ok(
+      got.startsWith(`=== spec.md § Input ===\n${words}\n=== spec.md § Clarifications`),
+      `${name}: ${got.slice(0, 400)}`,
+    );
+  }
+});
+
+test("bold words that only start like a colonless field stay, and so does what follows them", () => {
+  const lead =
+    '**Input**: User description, Robin 2026-11-07: "make it faster"\nand a second line of the same paragraph\n';
+  for (const [name, words] of [
+    ["type", "**Type** this command exactly.\nKeep the quotes."],
+    ["roadmap-link", "**Roadmap** [the migration](migration.md) first.\nKeep the quotes."],
+    ["complexity-word", "**Complexity** HIGH-level estimates are enough.\nKeep the quotes."],
+    ["last-line", "**Roadmap** [the migration](migration.md) first."],
+    ["last-word", "**Complexity** HIGH-level estimates are enough."],
+    ["field-then-words", "**Roadmap** R1\n\nKeep the quotes."],
+  ] as const) {
+    const input = `**Input**: First\n\n${words}`;
+    const out = join(TMP, `out-words-${name}.md`);
+    const r = run(folder(SPEC.replace(lead, `${input}\n\n**Roadmap** R1\n`)), out);
+    assert.equal(r.code, 0, r.err);
+    const got = readFileSync(out, "utf8");
+    assert.ok(
+      got.startsWith(`=== spec.md § Input ===\n${input}\n\n=== spec.md § Clarifications`),
+      `${name}: ${got.slice(0, 400)}`,
+    );
+  }
+});
+
+test("an Input paragraph followed by a blank line and a labeled field stops at the blank line", () => {
   const out = join(TMP, "out-stop.md");
   const r = run(folder(), out);
   assert.equal(r.code, 0, r.err);
   assert.ok(!readFileSync(out, "utf8").includes("SECRET-SYSTEMS"));
+});
+
+test("a bold label of the user's own stays in the Input; only the template's fields end it", () => {
+  const ask = "**Input**: Migrate the records.\n**Important**: Keep every original.\nPreserve timestamps.";
+  for (const [name, words] of [
+    ["same-paragraph", ask],
+    ["own-paragraph", "**Input**: Migrate the records.\n\n**Do not:** drop a record.\n\n**Order**: oldest first"],
+  ] as const) {
+    for (const field of [
+      "**Type**: REFACTOR",
+      "**Complexity:** LOW",
+      "**Systems Affected**: the importer",
+      "**Roadmap**: R1",
+    ]) {
+      const out = join(TMP, `out-label-${name}.md`);
+      const spec = SPEC.replace(/^\*\*Input\*\*:.*\n.*\n/m, `${words}\n\n${field}\n`);
+      const r = run(folder(spec), out);
+      assert.equal(r.code, 0, r.err);
+      const got = readFileSync(out, "utf8");
+      assert.ok(
+        got.startsWith(`=== spec.md § Input ===\n${words}\n\n=== spec.md § Clarifications`),
+        `${name}, ${field}: ${got.slice(0, 400)}`,
+      );
+    }
+  }
 });
 
 test("a single-file SPEC: § 0, 0a, 0b and 1, and nothing after", () => {

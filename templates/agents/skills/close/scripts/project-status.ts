@@ -16,16 +16,18 @@
 // another project's row (`waits on <slug> <ID>`) names that row whole
 // too, from listRows' dependency results.
 //
-// The sentence names the README's own status word (active, blocked, monitor,
-// completed), in bold so it stands out in the report. A monitor project used
-// to read "on hold" or "built and being watched", neither of which is a
+// The sentence names the status in bold so it stands out in the report: the
+// README's own word (active, blocked, completed), and **monitoring** for a
+// monitor project: that is only finished work being checked, and work still
+// owed behind a date reads blocked, with the day it is due. A monitor project
+// used to read "on hold" or "built and being watched", neither of which is a
 // status, and "built" was false whenever more watched steps followed the
 // first: a reader could not tell whether the project was closed, active or in
 // monitor, so the word is the status itself, in bold.
 //
 // Usage:  project-status.ts <project-folder>
 // Output: one line on stdout, e.g.
-//   checkout-flow is **in monitor** until Fri, Oct 30, watching R1: The beta feedback sets the next changes. 3 planned steps wait on it.
+//   checkout-flow is **blocked** on R1, The beta feedback sets the next changes, due Fri, Oct 30. 3 planned steps wait on it.
 //   portal is **active**. Next is R4: the sales page.
 // Exit:   0 always once the folder has a README; 2 on a usage error or no README.
 //
@@ -34,9 +36,11 @@
 //   .agents/skills/close/scripts/roadmap.ts   (the table's one parser)
 //   .agents/skills/close/scripts/land.ts      (prints the line)
 
+import { drainThenExit } from "../../../packages/cli-exit/cli-exit.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type DepResult, listRows, releaseDate } from "./roadmap.ts";
+import { datedCheck, type DepResult, listRows, releaseDate } from "./roadmap.ts";
+import { isInstant } from "../../../packages/calendar-day/calendar-day.ts";
 
 function main(): number {
   const argv = process.argv.slice(2);
@@ -70,23 +74,48 @@ function main(): number {
   if (existsSync(join(dir, "ROADMAP.md"))) {
     const r = listRows(join(dir, "ROADMAP.md"));
     r.rows.forEach(([id = "", status = "", , , feature = ""], i) => {
-      if (id) rows.set(id, { status, feature, deps: r.deps[i] ?? [] });
+      if (id) rows.set(id.toUpperCase(), { status, feature, deps: r.deps[i] ?? [] });
     });
   }
 
   /** `R1: text cut at 60…` → `R1: the row's full Sub-feature`. */
   const expand = (value: string): string => {
-    const m = /^(R\d+):\s*/.exec(value);
-    const row = m?.[1] ? rows.get(m[1]) : undefined;
+    const m = /^(R\d+):\s*/i.exec(value);
+    const row = m?.[1] ? rows.get(m[1].toUpperCase()) : undefined;
     return m?.[1] && row?.feature ? `${m[1]}: ${row.feature}` : value;
   };
   const day = (iso: string): string => {
     const d = new Date(`${iso}T12:00:00Z`);
-    return Number.isNaN(d.getTime())
+    return !isInstant(`${iso}T12:00:00Z`)
       ? iso
       : d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
   };
   const waiting = [...rows.values()].filter((r) => /^(planned|in-progress)$/i.test(r.status)).length;
+  /** Planned or in-progress rows that wait on `id`, through this table's dependencies. */
+  const behind = (id: string): number => {
+    // IDs match whatever their case, as roadmap.ts resolves them, and only an
+    // open edge counts: a row whose dependency is already finished waits on
+    // nothing through it.
+    const seen = new Set<string>([id.toUpperCase()]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const [rid, r] of rows) {
+        const key = rid.toUpperCase();
+        if (seen.has(key)) continue;
+        if (r.deps.some((x) => x.project === "" && x.state === "open" && seen.has(x.id.toUpperCase()))) {
+          seen.add(key);
+          grew = true;
+        }
+      }
+    }
+    return [...rows].filter(
+      ([rid, r]) =>
+        rid.toUpperCase() !== id.toUpperCase() &&
+        seen.has(rid.toUpperCase()) &&
+        /^(planned|in-progress)$/i.test(r.status),
+    ).length;
+  };
   const steps = (n: number): string => (n === 1 ? "1 planned step waits on it" : `${n} planned steps wait on it`);
   const watched = (n: number): string =>
     n === 1 ? "1 other step is also being watched" : `${n} other steps are also being watched`;
@@ -104,26 +133,35 @@ function main(): number {
       const on = fm.get("blocked-on") ?? "";
       // `blocked-on:` is `<ID>: <what the row waits on>`, cut at 60; the row
       // gives both halves whole.
-      const id = /^(R\d+):/.exec(on)?.[1] ?? "";
-      const row = rows.get(id);
+      const id = /^(R\d+):/i.exec(on)?.[1] ?? "";
+      const row = rows.get(id.toUpperCase());
       const why = row?.status.replace(/^blocked:\s*/i, "") ?? "";
       // A wait with an end date names the day the row starts again.
       const release = releaseDate(row?.status ?? "");
+      // A dated result still owed: the day it is due and what it waits for.
+      const due = datedCheck(row?.status ?? "");
+      const queued = due ? behind(id) : 0;
+      const tail = queued > 0 ? ` ${steps(queued)}.` : "";
       const after = why.replace(/^until\s+\S+[\s,;:—-]*/i, "");
       // A wait on another project's row: each open one, named whole.
-      const foreign = /^R\d+: waits on /.test(on)
-        ? (row?.deps ?? []).filter((x) => x.project !== "" && x.state === "open")
-        : [];
+      // Only a row that is not itself blocked can be waiting on another
+      // project's row; a `blocked:` row's words are its own wait, whatever they say.
+      const foreign =
+        row && !/^blocked:/i.test(row.status) && /^[Rr]\d+: waits on /.test(on)
+          ? (row?.deps ?? []).filter((x) => x.project !== "" && x.state === "open")
+          : [];
       out =
         row && foreign.length > 0
           ? `${slug} is **blocked** on ${id}, ${row.feature.replace(/[.…]$/, "")} — waiting for ${foreign.map((x) => `${x.project} ${x.id}, ${x.feature.replace(/[.…]$/, "")}`).join("; and ")}.`
-          : row && release
-            ? `${slug} is **blocked** on ${id}, ${row.feature.replace(/[.…]$/, "")}, until ${day(release)}, when it can be unblocked through /project triage blocked.${after ? ` Waiting for: ${end(after)}` : ""}`
-            : row && why
-              ? `${slug} is **blocked** on ${id}, ${row.feature.replace(/[.…]$/, "")}. Waiting for: ${end(why)}`
-              : on
-                ? `${slug} is **blocked** on ${end(on)}`
-                : `${slug} is **blocked**.`;
+          : row && due
+            ? `${slug} is **blocked** on ${id}, ${row.feature.replace(/[.…]$/, "")}, due ${day(due.date)}.${due.what ? ` Waiting for: ${end(due.what)}` : ""}${tail}`
+            : row && release
+              ? `${slug} is **blocked** on ${id}, ${row.feature.replace(/[.…]$/, "")}, until ${day(release)}, when it can be unblocked through /project triage blocked.${after ? ` Waiting for: ${end(after)}` : ""}`
+              : row && why
+                ? `${slug} is **blocked** on ${id}, ${row.feature.replace(/[.…]$/, "")}. Waiting for: ${end(why)}`
+                : on
+                  ? `${slug} is **blocked** on ${end(on)}`
+                  : `${slug} is **blocked**.`;
       break;
     }
     case "monitor": {
@@ -131,11 +169,11 @@ function main(): number {
       const m = /^(\d{4}-\d{2}-\d{2})\s*(?:—|-)?\s*(.*)$/.exec(until);
       const date = m?.[1] ?? "";
       const what = expand(m?.[2] ?? "");
-      const watchedId = /^(R\d+):/.exec(what)?.[1] ?? "";
+      const watchedId = (/^(R\d+):/i.exec(what)?.[1] ?? "").toUpperCase();
       const otherWatches = [...rows.entries()].filter(
         ([id, r]) => id !== watchedId && /^blocked:/i.test(r.status),
       ).length;
-      const head = `${slug} is **in monitor**${date ? ` until ${day(date)}` : ""}${what ? `, watching ${what.replace(/[.…]$/, "")}` : ""}.`;
+      const head = `${slug} is **monitoring**${date ? ` until ${day(date)}` : ""}${what ? `, watching ${what.replace(/[.…]$/, "")}` : ""}.`;
       const tail = [waiting > 0 ? `${steps(waiting)}.` : "", otherWatches > 0 ? `${watched(otherWatches)}.` : ""];
       out = [head, ...tail].filter(Boolean).join(" ");
       break;
@@ -150,4 +188,4 @@ function main(): number {
   return 0;
 }
 
-process.exit(main());
+drainThenExit(main());
